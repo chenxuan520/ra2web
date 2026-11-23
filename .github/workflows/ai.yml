@@ -6,8 +6,6 @@ on:
     paths: ['ts-redalert2/**', '.github/workflows/ai.yml', '.github/scripts/**', 'docs/ai-vanilla-evaluation-plan.json']
   pull_request:
     paths: ['ts-redalert2/**', '.github/workflows/ai.yml', '.github/scripts/**', 'docs/ai-vanilla-evaluation-plan.json']
-  schedule:
-    - cron: '0 3 * * 1'
   workflow_dispatch:
     inputs:
       full_matrix:
