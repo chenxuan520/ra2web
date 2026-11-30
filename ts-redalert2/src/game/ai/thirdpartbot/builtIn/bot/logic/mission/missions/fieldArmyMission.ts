@@ -13,6 +13,7 @@ import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
 import { canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, getBrutalEffectiveGiFloor, getBrutalFirstKirovPriority, getMemoryAdjustedEnemyCounts, isPassableGroundSearchTile, shouldAllowBrutalSupportRequest, shouldHoldTrickleAssault, shouldKeepBrutalAirAssaultWhenDecimated, shouldLiftAirPlanTankCap } from "./brutalAssaultBrain";
 import { isArmedEnemyStructure } from "../../common/enemyIntel";
+import { findHarvesterRaidThreat } from "./minerEscortMission";
 
 const location = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry);
 
@@ -60,6 +61,10 @@ export class FieldArmyMission extends Mission {
             .map(id => game.getUnitData(id)).filter((unit): unit is UnitData => !!unit);
         const homeThreats = enemies.filter(enemy => enemy.rules.isSelectableCombatant && !enemy.rules.harvester &&
             anchors.some(base => location(base).distanceTo(location(enemy)) <= sp(game, player.name, 'pressure.armyHomeThreatRadius')));
+        const minerRaider = context.difficulty === "brutal" ? findHarvesterRaidThreat(game, player.name, enemies) : undefined;
+        if (minerRaider && !homeThreats.some(t => t.id === minerRaider.id)) {
+            homeThreats.push(minerRaider);
+        }
         const approachThreats = enemies.filter(enemy => enemy.rules.isSelectableCombatant && !enemy.rules.harvester &&
             anchors.some(base => {
                 const d = location(base).distanceTo(location(enemy));

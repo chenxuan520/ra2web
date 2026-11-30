@@ -4,6 +4,7 @@ import { ObjectType, OrderType, UnitData, Vector2 } from "../../../../game-api";
 import { SupabotContext } from "../../common/context";
 import { getInfantryCrushPoint } from "./squads/infantryCrushing";
 import { distributeBrutalMiners, type MinerOrderMemory } from "../../building/minerDistribution";
+import { evacuateLiveDamagedMiners } from "./minerEscortMission";
 
 /** Briefly use one nearby armored miner to break an infantry rush, then resume income. */
 export class MinerDefence {
@@ -71,27 +72,20 @@ export class MinerDefence {
             }
         }
 
-        // Harvester safety: if an endangered harvester (< 50% HP) is under direct hostile threat, dock at nearest safe refinery
+        // Harvester safety & Gem Balancing
         if (tick % 30 === 0) {
             const allMiners = game.getVisibleUnits(player.name, "self", rules => rules.harvester)
                 .map(id => game.getUnitData(id)).filter((unit): unit is UnitData => !!unit && unit.canMove && !unit.isWarpedOut);
-            for (const m of allMiners) {
-                if (m.hitPoints < m.maxHitPoints * sp(game, player.name, 'defense.minerRetreatHpRatio')) {
-                    const nearbyHostiles = enemies.filter(e => e.rules.isSelectableCombatant && !e.rules.harvester &&
-                        new Vector2(e.tile.rx, e.tile.ry).distanceTo(new Vector2(m.tile.rx, m.tile.ry)) <= sp(game, player.name, 'defense.minerRetreatThreatRadius'));
-                    if (nearbyHostiles.length > 0) {
-                        const refinery = game.getVisibleUnits(player.name, "self", rules => rules.refinery)
-                            .map(id => game.getUnitData(id)).filter((unit): unit is UnitData => !!unit && !enemies.some(enemy =>
-                                enemy.rules.isSelectableCombatant && !enemy.rules.harvester &&
-                                (enemy.tile.rx - unit.tile.rx) ** 2 + (enemy.tile.ry - unit.tile.ry) ** 2 <= sp(game, player.name, 'defense.safeRefineryThreatRadius') ** 2))
-                            .sort((a, b) => (a.tile.rx - m.tile.rx) ** 2 + (a.tile.ry - m.tile.ry) ** 2 -
-                                ((b.tile.rx - m.tile.rx) ** 2 + (b.tile.ry - m.tile.ry) ** 2) || a.id - b.id)[0];
-                        if (refinery) {
-                            player.actions.orderUnits([m.id], OrderType.Dock, refinery.id);
-                        }
-                    }
-                }
-            }
+            evacuateLiveDamagedMiners(
+                game,
+                player.name,
+                player.actions,
+                allMiners,
+                enemies,
+                sp(game, player.name, 'defense.minerRetreatHpRatio'),
+                sp(game, player.name, 'defense.minerRetreatThreatRadius'),
+                sp(game, player.name, 'defense.safeRefineryThreatRadius'),
+            );
 
             // Active Gem Prioritization & Multi-Patch Harvester Balancing
             distributeBrutalMiners(game, player.name, player.actions, allMiners, enemies, this.gemOrderMemory, this.active?.id);

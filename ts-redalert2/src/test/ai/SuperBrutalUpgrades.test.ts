@@ -36,7 +36,9 @@ import {
 } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/brutalEconomyBoost";
 import { chooseTacticalTarget } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/tacticalTargeting";
 import { raidTargetIsSafe } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/strategicTargets";
-import { ArmoredHeistMission, ArmoredHeistMissionFactory, planArmoredHeist } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/armoredHeistMission";
+import { ArmoredHeistMission, ArmoredHeistMissionFactory, planArmoredHeist, selectForwardBunkerDropTile } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/armoredHeistMission";
+import { findHarvesterRaidThreat, MinerEscortMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/minerEscortMission";
+import { MultiProngMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/multiProngMission";
 import { ActionBatcher } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher";
 import { CombatSquad } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/combatSquad";
 import { MissionController } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
@@ -896,7 +898,17 @@ describe("Super-Brutal AI upgrades", () => {
         expect(capturedIdRecorded).toBe(500);
 
         const factory = new ArmoredHeistMissionFactory();
-        (factory as any).capturedWatch.set(500, 6330);
+        (factory as any).capturedWatch.set(500, { capTick: 6330, bunkersPlaced: 0 });
+        const enemyRefinery: any = {
+            id: 601,
+            name: "NAREFN",
+            owner: "enemy",
+            type: ObjectType.Building,
+            hitPoints: 1000,
+            maxHitPoints: 1000,
+            tile: { rx: 76, ry: 50 },
+            rules: { name: "NAREFN", type: ObjectType.Building, refinery: true },
+        };
         const closingEnemyTank: any = {
             id: 600,
             name: "HTNK",
@@ -907,25 +919,241 @@ describe("Super-Brutal AI upgrades", () => {
             tile: { rx: 74, ry: 50 },
             rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true },
         };
+        const placedBunkers: [string, number, number][] = [];
+        let readyPillbox = true;
+
+        // First cycle after capture: READY Pillbox slams right onto enemy Refinery (`rx >= 73`), BEFORE selling the ConYard!
         factory.maybeCreateMissions(
             {
                 difficulty: "brutal",
                 game: {
                     ...planGame,
+                    canPlaceBuilding: () => true,
                     getCurrentTick: () => 6360,
-                    getPlayerData: () => ({ name: "bot", credits: 500, power: { isLowPower: false } }),
-                    getVisibleUnits: (_n: string, rel: string) => (rel === "enemy" ? [600] : [500]),
-                    getUnitData: (id: number) => (id === 500 ? enemyConYard : id === 600 ? closingEnemyTank : undefined),
+                    getPlayerData: () => ({ name: "bot", credits: 500, country: { name: "Americans" }, power: { isLowPower: false } }),
+                    getVisibleUnits: (_n: string, rel: string) => (rel === "enemy" ? [600, 601] : [500]),
+                    getUnitData: (id: number) =>
+                        id === 500 ? enemyConYard : id === 600 ? closingEnemyTank : id === 601 ? enemyRefinery : undefined,
+                },
+                player: {
+                    name: "bot",
+                    actions: {
+                        placeBuilding: (name: string, rx: number, ry: number) => {
+                            placedBunkers.push([name, rx, ry]);
+                            readyPillbox = false;
+                        },
+                        sellBuilding: (bId: number) => soldBuildings.push(bId),
+                    },
+                    production: {
+                        getAvailableObjects: () => [],
+                        getQueueData: () =>
+                            readyPillbox
+                                ? { status: QueueStatus.Ready, items: [{ rules: { name: "GAPILL", type: ObjectType.Building } }] }
+                                : { status: QueueStatus.Idle, items: [] },
+                    },
+                },
+            } as any,
+            controller,
+            () => {},
+        );
+        expect(placedBunkers).toHaveLength(1);
+        expect(placedBunkers[0][0]).toBe("GAPILL");
+        expect(placedBunkers[0][1]).toBeGreaterThanOrEqual(73);
+        expect(soldBuildings).toEqual([]);
+
+        // Second cycle (6 ticks later): with offensive Pillbox placed and enemy tank closing in, ConYard sells for +$1500!
+        factory.maybeCreateMissions(
+            {
+                difficulty: "brutal",
+                game: {
+                    ...planGame,
+                    canPlaceBuilding: () => true,
+                    getCurrentTick: () => 6366,
+                    getPlayerData: () => ({ name: "bot", credits: 500, country: { name: "Americans" }, power: { isLowPower: false } }),
+                    getVisibleUnits: (_n: string, rel: string) => (rel === "enemy" ? [600, 601] : [500]),
+                    getUnitData: (id: number) =>
+                        id === 500 ? enemyConYard : id === 600 ? closingEnemyTank : id === 601 ? enemyRefinery : undefined,
                 },
                 player: {
                     name: "bot",
                     actions: { sellBuilding: (bId: number) => soldBuildings.push(bId) },
-                    production: { getAvailableObjects: () => [] },
+                    production: {
+                        getAvailableObjects: () => [],
+                        getQueueData: () => ({ status: QueueStatus.Idle, items: [] }),
+                    },
                 },
             } as any,
             controller,
             () => {},
         );
         expect(soldBuildings).toEqual([500]);
+    });
+
+    test("Multi-prong feint hit-and-pull lure, active Harvester tank escort rescue, and wide concave formation", () => {
+        // 1. MinerEscort detects real enemy tank/Terror Drone raiding our Harvester while ignoring harmless scout dogs
+        const miner: any = {
+            id: 1,
+            name: "CMIN",
+            owner: "bot",
+            type: ObjectType.Vehicle,
+            hitPoints: 900,
+            maxHitPoints: 1000,
+            isWarpedOut: false,
+            tile: { rx: 30, ry: 20 },
+            rules: { name: "CMIN", harvester: true },
+        };
+        const enemyDog: any = {
+            id: 50,
+            name: "DOG",
+            owner: "enemy",
+            type: ObjectType.Infantry,
+            hitPoints: 100,
+            maxHitPoints: 100,
+            tile: { rx: 31, ry: 20 },
+            rules: { name: "DOG", type: ObjectType.Infantry, isSelectableCombatant: true, primary: "DogJaw" },
+        };
+        const enemyDrone: any = {
+            id: 51,
+            name: "TERROR",
+            owner: "enemy",
+            type: ObjectType.Vehicle,
+            hitPoints: 100,
+            maxHitPoints: 100,
+            tile: { rx: 35, ry: 20 },
+            rules: { name: "TERROR", type: ObjectType.Vehicle, isSelectableCombatant: true, primary: "DroneJump" },
+        };
+        const escortGame: any = {
+            getCurrentTick: () => 5000,
+            getPlayerData: () => ({ name: "bot", startLocation: new Vector2(10, 10) }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? [50, 51] : pred(miner.rules) ? [1] : [],
+            getUnitData: (id: number) => [miner, enemyDog, enemyDrone].find((u) => u.id === id),
+        };
+        expect(findHarvesterRaidThreat(escortGame, "bot", [enemyDog])).toBeUndefined();
+        expect(findHarvesterRaidThreat(escortGame, "bot", [enemyDog, enemyDrone])?.id).toBe(51);
+
+        // 2. MultiProng Feint squad switches from engaging to 8-tile pull-back luring the instant >= 2 enemy tanks chase!
+        const feintTanks: any[] = [1, 2].map((id) => ({
+            id,
+            name: "MTNK",
+            owner: "bot",
+            type: ObjectType.Vehicle,
+            zone: ZoneType.Ground,
+            hitPoints: 300,
+            maxHitPoints: 300,
+            canMove: true,
+            isIdle: true,
+            isFiring: false,
+            isWarpedOut: false,
+            tile: { rx: 50, ry: 50 + id },
+            rules: { name: "MTNK", type: ObjectType.Vehicle, isSelectableCombatant: true, speedType: SpeedType.Track },
+        }));
+        const chasers: any[] = [80, 81].map((id, i) => ({
+            id,
+            name: "HTNK",
+            owner: "enemy",
+            type: ObjectType.Vehicle,
+            zone: ZoneType.Ground,
+            hitPoints: 400,
+            maxHitPoints: 400,
+            tile: { rx: 56, ry: 50 + i },
+            rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true, harvester: false },
+        }));
+        const feintMission = new MultiProngMission(
+            "feint_test",
+            "feint",
+            [1, 2],
+            new Vector2(10, 50),
+            new Vector2(50, 50),
+            new Vector2(70, 50),
+            5000,
+            () => false,
+            () => {},
+        );
+        feintMission.addUnit(1);
+        feintMission.addUnit(2);
+
+        const feintOrders: any[][] = [];
+        const batcher = new ActionBatcher();
+        const feintGame: any = {
+            getCurrentTick: () => 5030,
+            getVisibleUnits: (_n: string, rel: string) => (rel === "enemy" ? [80, 81] : [1, 2]),
+            getUnitData: (id: number) => [...feintTanks, ...chasers].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [...feintTanks, ...chasers].find((u) => u.id === id),
+            mapApi: {
+                getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }),
+                hasBridgeOnTile: () => false,
+                isPassableTile: () => true,
+            },
+        };
+        // First step transitions claiming -> engaging; second step sees 2 chasing Rhinos -> switches to `feint:luring` pull-back!
+        feintMission.onAiUpdate({
+            difficulty: "brutal",
+            game: feintGame,
+            actionBatcher: batcher,
+            player: { name: "bot" },
+            matchAwareness: { getHostilesNearPoint2d: () => [] },
+        } as any);
+        feintMission.onAiUpdate({
+            difficulty: "brutal",
+            game: feintGame,
+            actionBatcher: batcher,
+            player: { name: "bot" },
+            matchAwareness: { getHostilesNearPoint2d: () => [] },
+        } as any);
+        batcher.resolve({ orderUnits: (...args: any[]) => feintOrders.push(args) } as any);
+        expect(feintMission.getState()).toBe("feint:luring");
+        expect(feintOrders.some((o) => o[1] === OrderType.Move && o[2] < 50)).toBe(true);
+
+        // 3. MultiProng Pincer wing marches wide via flankWaypoint, then dynamically enters `pincer:luring` if locally outnumbered!
+        const pincerMission = new MultiProngMission(
+            "pincer_test",
+            "pincer",
+            [1, 2],
+            new Vector2(10, 50),
+            new Vector2(45, 70),
+            new Vector2(70, 55),
+            5000,
+            () => true,
+            () => {},
+        );
+        pincerMission.addUnit(1);
+        pincerMission.addUnit(2);
+        const thirdChaser: any = { ...chasers[0], id: 82, tile: { rx: 55, ry: 52 } };
+        let currentEnemies = [chasers[0]]; // Only 1 enemy tank (not outnumbered -> keeps advancing along flank!)
+        const pincerBatcher = new ActionBatcher();
+        const pincerGame: any = {
+            ...feintGame,
+            getVisibleUnits: (_n: string, rel: string) => (rel === "enemy" ? currentEnemies.map((e) => e.id) : [1, 2]),
+            getUnitData: (id: number) => [...feintTanks, ...chasers, thirdChaser].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [...feintTanks, ...chasers, thirdChaser].find((u) => u.id === id),
+        };
+        pincerMission.onAiUpdate({
+            difficulty: "brutal",
+            game: pincerGame,
+            actionBatcher: pincerBatcher,
+            player: { name: "bot" },
+            matchAwareness: { getHostilesNearPoint2d: () => [] },
+        } as any);
+        expect(pincerMission.getState()).toBe("pincer:advancing");
+        pincerMission.onAiUpdate({
+            difficulty: "brutal",
+            game: pincerGame,
+            actionBatcher: pincerBatcher,
+            player: { name: "bot" },
+            matchAwareness: { getHostilesNearPoint2d: () => [] },
+        } as any);
+        expect(pincerMission.getState()).toBe("pincer:advancing");
+
+        // Now 3 enemy Rhinos converge on our 2-tank flank wing -> immediately switches to `pincer:luring` guerrilla pull-back!
+        currentEnemies = [...chasers, thirdChaser];
+        pincerMission.onAiUpdate({
+            difficulty: "brutal",
+            game: pincerGame,
+            actionBatcher: pincerBatcher,
+            player: { name: "bot" },
+            matchAwareness: { getHostilesNearPoint2d: () => [] },
+        } as any);
+        expect(pincerMission.getState()).toBe("pincer:luring");
     });
 });

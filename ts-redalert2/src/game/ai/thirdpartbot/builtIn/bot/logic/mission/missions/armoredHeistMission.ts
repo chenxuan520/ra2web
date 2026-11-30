@@ -1,5 +1,5 @@
 import { isObservedLivingUnit } from "../../common/observedUnit";
-import { GameApi, ObjectType, OrderType, QueueType, SpeedType, TechnoRules, Tile, UnitData, Vector2 } from "../../../../game-api";
+import { GameApi, ObjectType, OrderType, QueueStatus, QueueType, SpeedType, TechnoRules, Tile, UnitData, Vector2 } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
 import { DebugLogger, isOwnedByNeutral } from "../../common/utils";
 import { BatchableAction } from "../actionBatcher";
@@ -11,6 +11,88 @@ import { getCombatWeapon } from "./squads/tacticalTargeting";
 import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
+
+const activeHeistHoldUntil = new WeakMap<GameApi, Map<string, number>>();
+
+export function markHoldingHeistBunker(game: GameApi, playerName: string, untilTick: number): void {
+    let byPlayer = activeHeistHoldUntil.get(game);
+    if (!byPlayer) {
+        byPlayer = new Map();
+        activeHeistHoldUntil.set(game, byPlayer);
+    }
+    byPlayer.set(playerName, Math.max(byPlayer.get(playerName) ?? 0, untilTick));
+}
+
+export function clearHoldingHeistBunker(game: GameApi, playerName: string): void {
+    activeHeistHoldUntil.get(game)?.delete(playerName);
+}
+
+/**
+ * Hold a pre-built `GAPILL` / `NALASR` at `QueueStatus.Ready` in pocket while our Heist Engineer
+ * is seconds away from capturing an enemy base structure so we can slam it onto the enemy's Refinery!
+ */
+export function isHoldingHeistBunker(game: GameApi, playerName: string, buildingName: string): boolean {
+    if (buildingName !== "GAPILL" && buildingName !== "NALASR") return false;
+    const until = activeHeistHoldUntil.get(game)?.get(playerName) ?? 0;
+    return game.getCurrentTick() < until;
+}
+
+/**
+ * Find the deadliest legal placement tile around a newly captured enemy building to drop an offensive
+ * `GAPILL` / `NALASR` / `GTGCAN` / `TESLA` / `ATESLA` right onto enemy Refineries, Harvesters, or Barracks!
+ */
+export function selectForwardBunkerDropTile(
+    game: GameApi,
+    playerName: string,
+    capturedBuilding: UnitData,
+    bunkerName: string,
+    enemies: UnitData[],
+): { rx: number; ry: number } | undefined {
+    const cx = capturedBuilding.tile.rx;
+    const cy = capturedBuilding.tile.ry;
+    const gunRange = bunkerName === "GTGCAN" ? 15 : bunkerName === "TESLA" || bunkerName === "ATESLA" ? 8 : 6;
+
+    let bestTile: { rx: number; ry: number } | undefined;
+    let bestScore = -Infinity;
+
+    for (let dx = -7; dx <= 9; dx++) {
+        for (let dy = -7; dy <= 9; dy++) {
+            const rx = cx + dx;
+            const ry = cy + dy;
+            const tile = game.mapApi.getTile(rx, ry);
+            if (!tile) continue;
+            if (!game.canPlaceBuilding(playerName, bunkerName, { rx, ry })) continue;
+
+            const pt = new Vector2(rx, ry);
+            let score = 0;
+            for (const e of enemies) {
+                const d = pt.distanceTo(posOf(e));
+                if (e.rules.harvester) {
+                    score += d <= gunRange ? 240 - d * 8 : Math.max(0, 90 - (d - gunRange) * 12);
+                } else if (e.rules.refinery) {
+                    score += d <= gunRange + 1.5 ? 210 - d * 6 : Math.max(0, 80 - (d - gunRange) * 10);
+                } else if (e.rules.barracks) {
+                    score += d <= gunRange + 1 ? 165 - d * 6 : Math.max(0, 60 - (d - gunRange) * 8);
+                } else if (e.rules.weaponsFactory) {
+                    score += d <= gunRange + 1.5 ? 145 - d * 5 : Math.max(0, 50 - (d - gunRange) * 6);
+                } else if ((e.rules.power ?? 0) > 0) {
+                    score += d <= gunRange + 1 ? 115 - d * 4 : 0;
+                } else if ((e.type as any) === ObjectType.Infantry) {
+                    score += d <= gunRange ? 70 : 0;
+                }
+            }
+            if (
+                score > bestScore ||
+                (score === bestScore && bestTile && (rx < bestTile.rx || (rx === bestTile.rx && ry < bestTile.ry)))
+            ) {
+                bestScore = score;
+                bestTile = { rx, ry };
+            }
+        }
+    }
+
+    return bestScore > 0 ? bestTile : bestTile;
+}
 
 export interface HeistPlan {
     targetId: number;
@@ -288,6 +370,10 @@ export class ArmoredHeistMission extends Mission<string> {
         return this.stage;
     }
 
+    getDropPosition(): Vector2 {
+        return this.plan.dropTile.clone();
+    }
+
     getGlobalDebugText(): string {
         return `armored heist ${this.stage} -> #${this.plan.targetId}`;
     }
@@ -298,6 +384,30 @@ export class ArmoredHeistMission extends Mission<string> {
         if (!prev || !prev.action.isSameAs(action) || (unit.isIdle && tick >= prev.tick + 30)) {
             context.actionBatcher.push(action);
             this.lastOrder.set(unit.id, { action, tick });
+        }
+    }
+
+    private tryPrechargeOffensiveBunker(context: MissionContext, holdUntilTick: number) {
+        const { game, player } = context;
+        if (!player.production?.getQueueData || !game.getPlayerData) return;
+        const playerData = game.getPlayerData(player.name);
+        const armoryQueue = player.production.getQueueData(QueueType.Armory);
+        const bunkerName = this.engineerName === "SENGINEER" ? "NALASR" : "GAPILL";
+        if (armoryQueue.status === QueueStatus.Ready && armoryQueue.items[0]?.rules.name === bunkerName) {
+            markHoldingHeistBunker(game, player.name, holdUntilTick);
+            return;
+        }
+        if (armoryQueue.status === QueueStatus.Active && armoryQueue.items[0]?.rules.name === bunkerName) {
+            markHoldingHeistBunker(game, player.name, holdUntilTick);
+            return;
+        }
+        if (armoryQueue.status === QueueStatus.Idle && playerData.credits >= 500) {
+            const availArmory = player.production.getAvailableObjects(QueueType.Armory);
+            const bunkerRule = availArmory.find((r) => r.name === bunkerName);
+            if (bunkerRule) {
+                player.actions.queueForProduction(QueueType.Armory, bunkerRule.name, bunkerRule.type, 1);
+                markHoldingHeistBunker(game, player.name, holdUntilTick);
+            }
         }
     }
 
@@ -465,9 +575,16 @@ export class ArmoredHeistMission extends Mission<string> {
             }
 
             const currentWp = this.plan.waypoints[this.wpIndex];
+            const distToDrop = posOf(transport).distanceTo(this.plan.dropTile);
+
+            // Pre-build 1 offensive bunker (`GAPILL` / `NALASR`) in Armory pocket once within 28 tiles of the back door!
+            if (distToDrop <= 28) {
+                this.tryPrechargeOffensiveBunker(context, tick + 240);
+            }
+
             const atDropZone =
                 this.wpIndex === this.plan.waypoints.length - 1 &&
-                posOf(transport).distanceTo(this.plan.dropTile) <= 2.4;
+                distToDrop <= 2.4;
 
             if (atDropZone) {
                 if (!isObservedLivingUnit(target)) {
@@ -484,8 +601,10 @@ export class ArmoredHeistMission extends Mission<string> {
 
         if (this.stage === "unloading" || this.stage === "capturing") {
             if (!isObservedLivingUnit(target)) {
+                clearHoldingHeistBunker(game, player.name);
                 return disbandMission("target-destroyed");
             }
+            this.tryPrechargeOffensiveBunker(context, tick + 240);
             if (engineer && engineer.hitPoints > 0) {
                 this.stage = "capturing";
                 const prev = this.lastOrder.get(engineer.id);
@@ -535,7 +654,7 @@ export class ArmoredHeistMissionFactory {
     private lastCheck = -Infinity;
     private nextAllowedTick = 4200;
     private paidAttempts = 0;
-    private capturedWatch = new Map<number, number>(); // buildingId -> capturedTick
+    private capturedWatch = new Map<number, { capTick: number; bunkersPlaced: number }>();
 
     maybeCreateMissions(
         context: SupabotContext,
@@ -548,17 +667,19 @@ export class ArmoredHeistMissionFactory {
         const { game, player } = context;
         const tick = game.getCurrentTick();
 
-        // Post-capture management ("危险秒卖 $1500 vs 安全留存双阵营科技"):
-        // Check any stolen enemy core buildings every 12 ticks!
-        if (this.capturedWatch.size > 0 && tick % 12 === 0) {
+        // Post-capture combo ("偷基地 -> 秒拍进攻地堡骑脸敌矿场/矿车 -> 危险态再秒卖 $1500"):
+        // Check stolen enemy core buildings every 6 ticks so ready bunkers slam down on the very first frame!
+        if (this.capturedWatch.size > 0 && tick % 6 === 0) {
             const playerData = game.getPlayerData(player.name);
+            const soviet = isSovietCountry(playerData.country?.name);
+            const bunkerName = soviet ? "NALASR" : "GAPILL";
             const enemies = game
                 .getVisibleUnits(player.name, "enemy")
                 .map((id) => game.getUnitData(id))
                 .filter((e): e is UnitData => isObservedLivingUnit(e) && !isOwnedByNeutral(e));
 
-            for (const [bId, capTick] of this.capturedWatch) {
-                if (tick - capTick > 1200) {
+            for (const [bId, watch] of this.capturedWatch) {
+                if (tick - watch.capTick > 1500) {
                     this.capturedWatch.delete(bId);
                     continue;
                 }
@@ -567,6 +688,54 @@ export class ArmoredHeistMissionFactory {
                     this.capturedWatch.delete(bId);
                     continue;
                 }
+
+                // Step 1: If Armory has a Ready offensive defense (`GAPILL`/`NALASR`/`GTGCAN`/`TESLA`/`ATESLA`),
+                // SLAM IT DOWN RIGHT ONTO THE ENEMY'S REFINERY / HARVESTERS / BARRACKS!
+                const armoryQueue = player.production?.getQueueData?.(QueueType.Armory);
+                const readyRule = armoryQueue?.status === QueueStatus.Ready ? armoryQueue.items[0]?.rules : undefined;
+                if (
+                    readyRule &&
+                    ["GAPILL", "NALASR", "GTGCAN", "TESLA", "ATESLA"].includes(readyRule.name) &&
+                    game.canPlaceBuilding
+                ) {
+                    const dropSite = selectForwardBunkerDropTile(game, player.name, b, readyRule.name, enemies);
+                    if (dropSite) {
+                        clearHoldingHeistBunker(game, player.name);
+                        player.actions.placeBuilding?.(readyRule.name, dropSite.rx, dropSite.ry);
+                        watch.bunkersPlaced++;
+                        logger(`Heist forward bunker SLAMMED: ${readyRule.name} at (${dropSite.rx},${dropSite.ry}) onto enemy economy!`);
+                        continue; // Wait at least 1 cycle before deciding whether to sell the captured anchor!
+                    }
+                }
+
+                // If we haven't placed a forward bunker yet and the captured building has healthy HP (>= 55%),
+                // queue/hold 1 quick $500 GAPILL/NALASR so we get an offensive turret inside the enemy base!
+                const activeItem = armoryQueue?.items?.[0];
+                const bunkerInProgress =
+                    watch.bunkersPlaced === 0 &&
+                    b.hitPoints >= b.maxHitPoints * 0.52 &&
+                    Boolean(
+                        activeItem &&
+                            (activeItem.rules.name === "GAPILL" || activeItem.rules.name === "NALASR") &&
+                            (armoryQueue?.status === QueueStatus.Active || armoryQueue?.status === QueueStatus.Ready),
+                    );
+
+                if (
+                    watch.bunkersPlaced < 2 &&
+                    armoryQueue?.status === QueueStatus.Idle &&
+                    playerData.credits >= 500 &&
+                    b.hitPoints >= b.maxHitPoints * 0.7
+                ) {
+                    const availArmory = player.production.getAvailableObjects(QueueType.Armory);
+                    const bRule = availArmory.find((r) => r.name === bunkerName);
+                    if (bRule) {
+                        player.actions.queueForProduction?.(QueueType.Armory, bRule.name, bRule.type, 1);
+                        markHoldingHeistBunker(game, player.name, tick + 240);
+                    }
+                } else if (bunkerInProgress) {
+                    markHoldingHeistBunker(game, player.name, tick + 90);
+                }
+
                 const bPos = posOf(b);
                 const enemyClosingIn = enemies.some(
                     (e) =>
@@ -574,11 +743,18 @@ export class ArmoredHeistMissionFactory {
                         !e.rules.harvester &&
                         posOf(e).distanceTo(bPos) <= 13,
                 );
+                const criticallyDamaged = b.hitPoints < b.maxHitPoints * 0.48;
                 const takingDamage = b.hitPoints < b.maxHitPoints * 0.82;
                 const causesLowPower = Boolean(playerData.power?.isLowPower && (b.rules.power ?? 0) < 0);
 
-                if (enemyClosingIn || takingDamage || causesLowPower) {
-                    logger(`Heist cash-out: selling captured building #${bId} (${b.name}) under enemy pressure!`);
+                // Hold selling for a couple seconds if our offensive bunker is almost ready and anchor still has >= 52% HP!
+                if (bunkerInProgress && !criticallyDamaged) {
+                    continue;
+                }
+
+                if (criticallyDamaged || enemyClosingIn || takingDamage || causesLowPower) {
+                    clearHoldingHeistBunker(game, player.name);
+                    logger(`Heist cash-out: selling captured building #${bId} (${b.name}) after ${watch.bunkersPlaced} forward bunker(s)!`);
                     player.actions.sellBuilding?.(bId);
                     this.capturedWatch.delete(bId);
                 }
@@ -658,7 +834,7 @@ export class ArmoredHeistMissionFactory {
             home,
             tick,
             (capturedId, capTick) => {
-                this.capturedWatch.set(capturedId, capTick);
+                this.capturedWatch.set(capturedId, { capTick, bunkersPlaced: 0 });
                 // Reward a successful capture by allowing another heist later without counting as a failed waste!
                 this.paidAttempts = Math.max(0, this.paidAttempts - 1);
                 this.nextAllowedTick = capTick + 2700;
@@ -670,6 +846,7 @@ export class ArmoredHeistMissionFactory {
         ).withOnFinish((_ids, reason) => {
             logger(`ArmoredHeist target=#${plan.targetId} finished=${reason}`);
             if (reason !== "captured") {
+                clearHoldingHeistBunker(game, player.name);
                 this.paidAttempts++;
                 this.nextAllowedTick = game.getCurrentTick() + 3600;
             }

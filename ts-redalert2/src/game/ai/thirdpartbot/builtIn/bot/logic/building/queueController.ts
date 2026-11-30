@@ -17,6 +17,7 @@ import { UnitRequest } from "../mission/missionController";
 import { countCoreTanks, NATIONAL_SUPPORT_LIMITS, readStrategicSituation } from "../../strategy/nationalComposition";
 import { getBasicInfantryBudget, isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { canStreamStructureQueue, getAlliedGiSupportRequest, getAlliedRocketeerSupportRequest, getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest, shouldCapMidGameDogs } from "./brutalEconomyBoost";
+import { isHoldingHeistBunker } from "../mission/missions/armoredHeistMission";
 
 export const QUEUES = [
     QueueType.Structures,
@@ -349,6 +350,10 @@ export class QueueController {
         } else if (queueData.status == QueueStatus.Ready && queueData.items.length > 0) {
             if (isBuildingQueue(queueType)) {
                 const readyUnit = queueData.items[0].rules;
+                if (difficulty === "brutal" && isHoldingHeistBunker(game, playerData.name, readyUnit.name)) {
+                    this.placementFailures.delete(readyUnit.name);
+                    return;
+                }
                 const failures = this.placementFailures.get(readyUnit.name) ?? 0;
                 this.placementFailures.set(readyUnit.name, failures + 1);
 

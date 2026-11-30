@@ -266,7 +266,7 @@ export class CombatSquad implements Squad {
                             this.submitMovement(context, unit, targetLocation, tick);
                             continue;
                         }
-                        if (spreadCenter && weapon && spreaders.includes(unit) && ownPoint.distanceTo(targetLocation) > weapon.range + 1 &&
+                        if (spreadCenter && weapon && spreaders.includes(unit) && ownPoint.distanceTo(targetLocation) > weapon.range + 0.5 &&
                             tick >= (this.maneuverUntil.get(unit.id) ?? 0)) {
                             const slot = this.spreadSlot(game, unit, spreaders, spreadCenter, targetLocation, weapon.range);
                             if (slot && ownPoint.distanceTo(slot) > 1.5) {
@@ -304,7 +304,10 @@ export class CombatSquad implements Squad {
                             if (!unit.isIdle) this.submitActionIfNew(actionBatcher, BatchableAction.noTarget(unit.id, OrderType.Stop), unit, tick);
                         } else {
                             this.marchHolding.delete(unit.id);
-                            this.submitMovement(context, unit, targetPoint, tick);
+                            const rallySlot = brutal && hostiles.length === 0 && this.defendArea && spreaders.includes(unit)
+                                ? this.rallyFormationSlot(game, playerData, unit, spreaders, targetPoint)
+                                : null;
+                            this.submitMovement(context, unit, rallySlot ?? targetPoint, tick);
                         }
                         this.debugLastTarget = `@${targetPoint.x},${targetPoint.y}`;
                     }
@@ -314,7 +317,7 @@ export class CombatSquad implements Squad {
         return noop();
     }
 
-    /** A firing position at weapon range from the target, offset sideways by the unit's rank across the line of advance. */
+    /** A firing position at weapon range from the target, curving outer wings into a concave arc for large armies. */
     private spreadSlot(game: GameApi, unit: UnitData, spreaders: UnitData[], center: Vector2, target: Vector2, range: number): Vector2 | null {
         const approach = target.clone().sub(center);
         if (approach.length() < 1) return null;
@@ -324,11 +327,57 @@ export class CombatSquad implements Squad {
         const rank = spreaders.filter(other => lateral(other) < own || (lateral(other) === own && other.id < unit.id)).length;
         const offset = Math.max(-sp(game, unit.owner, 'assault.spreadMaxOffset'), Math.min(sp(game, unit.owner, 'assault.spreadMaxOffset'),
             (rank - (spreaders.length - 1) / 2) * sp(game, unit.owner, 'assault.spreadSpacing')));
-        const reach = Math.max(1, range - 1);
+        const baseReach = Math.max(1, range - 1);
+        // For outer flanks (|offset| > 4 in 6+ tank armies), curve wings forward onto the concave circle so every wing barrel stays in range!
+        const reach = Math.abs(offset) > 4
+            ? Math.max(1.5, GameMath.sqrt(Math.max(2.25, range * range - Math.min(range * range - 2.25, offset * offset * 0.65))))
+            : baseReach;
         const slot = new Vector2(Math.round(target.x - approach.x * reach - approach.y * offset),
             Math.round(target.y - approach.y * reach + approach.x * offset));
         const tile = game.mapApi.getTile(slot.x, slot.y);
         return tile && tile.z === unit.tile.z && game.mapApi.isPassableTile(tile, unit.rules.speedType, false, false) ? slot : null;
+    }
+
+    /**
+     * Stable 2-row armored line formation when staging at rally (`defendArea`):
+     * Uses a time-invariant axis (`target - startLocation`) and stable ID rank so tanks stand in a neat
+     * wide formation without ever re-pathing or blocking harvesters!
+     */
+    private rallyFormationSlot(
+        game: GameApi,
+        playerData: PlayerData,
+        unit: UnitData,
+        spreaders: UnitData[],
+        target: Vector2,
+    ): Vector2 | null {
+        const ownPt = new Vector2(unit.tile.rx, unit.tile.ry);
+        if (ownPt.distanceTo(target) > 12) return null;
+
+        const dir = playerData.startLocation ? target.clone().sub(playerData.startLocation) : new Vector2(1, 0);
+        if (dir.length() < 0.5) dir.set(1, 0);
+        else dir.multiplyScalar(1 / dir.length());
+
+        const sorted = [...spreaders].sort((a, b) => a.id - b.id);
+        const rank = sorted.findIndex((u) => u.id === unit.id);
+        if (rank < 0) return null;
+
+        const cols = Math.min(5, sorted.length);
+        const col = rank % cols;
+        const row = Math.floor(rank / cols);
+        const colCentered = col - (cols - 1) / 2;
+
+        const slot = new Vector2(
+            Math.round(target.x - dir.x * (row * 2) - dir.y * (colCentered * 2)),
+            Math.round(target.y - dir.y * (row * 2) + dir.x * (colCentered * 2)),
+        );
+        const tile = game.mapApi.getTile(slot.x, slot.y);
+        if (!tile || !game.mapApi.isPassableTile(tile, unit.rules.speedType, false, false)) {
+            return null;
+        }
+        if (ownPt.distanceTo(slot) <= 1.2) {
+            return ownPt;
+        }
+        return slot;
     }
 
     private followTankEscort(context: MissionContext, unit: UnitData, units: UnitData[], target: Vector2, tick: number) {

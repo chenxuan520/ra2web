@@ -10,6 +10,8 @@ import { ParaDropSupport } from "../logic/mission/missions/paraDropSupport";
 import { SuperWeaponSupport } from "../logic/mission/missions/superWeaponSupport";
 import { SneakCaptureMissionFactory } from "../logic/mission/missions/sneakCaptureMission";
 import { ArmoredHeistMissionFactory } from "../logic/mission/missions/armoredHeistMission";
+import { MinerEscortMission } from "../logic/mission/missions/minerEscortMission";
+import { MultiProngMissionFactory } from "../logic/mission/missions/multiProngMission";
 import { ensureBaseReserve } from "../logic/mission/missions/baseReserveMission";
 import { ensureInfantryHome } from "../logic/mission/missions/infantryHomeMission";
 import { MinerDefence } from "../logic/mission/missions/minerDefence";
@@ -120,6 +122,8 @@ export class DefaultStrategy implements Strategy {
     private superWeaponSupport = new SuperWeaponSupport();
     private sneakCaptureFactory = new SneakCaptureMissionFactory();
     private armoredHeistFactory = new ArmoredHeistMissionFactory();
+    private multiProngFactory = new MultiProngMissionFactory();
+    private minerEscort?: MinerEscortMission;
     private minerDefence = new MinerDefence();
     private fieldArmy?: FieldArmyMission;
     private dogEscort?: DogEscortMission;
@@ -155,6 +159,11 @@ export class DefaultStrategy implements Strategy {
                 this.dogEscort = new DogEscortMission(this.fieldArmy, logger);
                 missionController.addMission(this.dogEscort);
             }
+            if (!this.minerEscort) {
+                this.minerEscort = new MinerEscortMission(missionController, () => this.fieldArmy, logger);
+                missionController.addMission(this.minerEscort);
+            }
+            this.multiProngFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
             this.fieldHarassment.maybeCreateMissions(context, missionController, logger, [this.fieldArmy]);
         } else if (composition) {
             this.attackFactory.maybeCreateMissions(context, missionController, logger, composition);
