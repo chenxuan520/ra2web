@@ -1,5 +1,5 @@
 import { sp } from "../../../strategy/params";
-import { GameApi, ObjectType, UnitData, Vector2, ZoneType } from "../../../../game-api";
+import { GameApi, ObjectType, SpeedType, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { estimatedDefenseRange, getRememberedUnseenEnemyCounts, isArmedEnemyStructure } from "../../common/enemyIntel";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
@@ -131,6 +131,34 @@ export function getBrutalFirstKirovPriority(): number {
     return 68;
 }
 
+export function getBrutalGiReserveFloor(): number {
+    return 2;
+}
+
+/**
+ * Prevent `searchUnexplored` from picking unreachable water, cliff, or off-island shroud tiles
+ * (which previously trapped 20+ tanks oscillating for 13,000+ ticks on snow/water maps!).
+ */
+export function isPassableGroundSearchTile(game: GameApi, tile: any, center: Vector2): boolean {
+    if (!tile) return false;
+    if (game.mapApi?.isPassableTile && !game.mapApi.isPassableTile(tile, SpeedType.Track, false, false)) {
+        return false;
+    }
+    if (game.mapApi?.findPath && game.mapApi?.getTile) {
+        const originTile = game.mapApi.getTile(Math.round(center.x), Math.round(center.y));
+        if (originTile && game.mapApi.isPassableTile?.(originTile, SpeedType.Track, false, false)) {
+            const path = game.mapApi.findPath(
+                SpeedType.Track,
+                { tile: originTile, onBridge: false },
+                { tile, onBridge: false },
+                { bestEffort: false, maxExpandedNodes: 1500 },
+            );
+            return path.some((n) => n.tile.rx === tile.rx && n.tile.ry === tile.ry);
+        }
+    }
+    return true;
+}
+
 /**
  * Incorporate remembered unseen enemy armor/defenses/aircraft so the AI does not
  * hallucinate an empty battlefield the instant enemy forces step behind shroud.
@@ -172,6 +200,7 @@ export function chooseBrutalStrategicObjective(
     forceRatio: number,
 ): { targetId?: number; location: Vector2; isStructure: boolean } | undefined {
     const armedDefenses = enemies.filter((e) => isArmedEnemyStructure(e));
+    const grandCannons = armedDefenses.filter((d) => d.name === "GTGCAN");
     const hasPoweredTowers = armedDefenses.some((d) => POWERED_HEAVY_TOWERS.has(d.name));
     const hasEnemyCombatVehicles = enemies.some(
         (e) => ((e.type as any) === ObjectType.Vehicle || e.rules?.type === ObjectType.Vehicle) && e.rules.isSelectableCombatant && !e.rules.harvester,
@@ -188,6 +217,13 @@ export function chooseBrutalStrategicObjective(
         }
         return count;
     };
+
+    const isInsideGrandCannonArc = (pt: Vector2): boolean =>
+        grandCannons.some((gc) => {
+            const range = Math.max(15, estimatedDefenseRange(gc, game));
+            const d = pt.distanceTo(posOf(gc));
+            return d >= 3 && d <= range + 1.5;
+        });
 
     if (enemies.length > 0) {
         const scored = enemies.map((enemy) => {
@@ -223,7 +259,17 @@ export function chooseBrutalStrategicObjective(
 
             // Power-Cut Tactic: snipe unguarded power plants to turn off Prism/Tesla/Grand Cannon!
             if (hasPoweredTowers && isPowerPlant && covering === 0) {
-                value += 115;
+                value += grandCannons.length > 0 ? 175 : 115;
+            }
+
+            // French Grand Cannon 15-tile kill-zone bypass: never feed non-siege tanks headlong into GTGCAN
+            // when exposed Power Plants, Refineries, or Harvesters outside its arc can shut down French power/income!
+            if (grandCannons.length > 0 && !hasSiege && forceRatio < 2.2) {
+                if (enemy.name === "GTGCAN" || isInsideGrandCannonArc(pt)) {
+                    value -= 145;
+                } else if (covering === 0 && (isPowerPlant || enemy.rules.refinery || enemy.rules.harvester || enemy.rules.weaponsFactory)) {
+                    value += 80;
+                }
             }
 
             // Economy/Production Cut: prefer unguarded refineries, factories & harvesters over walking into 2+ towers without siege

@@ -2,7 +2,7 @@ import { sp } from "../../strategy/params";
 import { GameApi, ObjectType, PlayerData, TechnoRules, UnitData } from "../../../game-api";
 import { countCoreTanks, readStrategicSituation } from "../../strategy/nationalComposition";
 import { isSovietCountry } from "../../strategy/basicInfantryBudget";
-import { updateEnemyIntel } from "../common/enemyIntel";
+import { getKnownEnemyBuildings, updateEnemyIntel } from "../common/enemyIntel";
 
 /**
  * Strictly confirmed passive/idle opponent boom detector:
@@ -158,6 +158,42 @@ export function getLateWarFloatingFactoryPriority(
 }
 
 /**
+ * Allied Combined-Arms Deployed-GI (`E1`) Escort from the otherwise idle Barracks queue:
+ * Only activates after War Factory + 2 Refineries + >= 3 core tanks exist (`tick >= 4800`, `credits >= 500`),
+ * so opening economy and tank production are 100% untouched.
+ * Deployed GIs deal continuous Para-MG anti-tank/anti-infantry DPS and absorb 4-5 AP tank shells for $200!
+ */
+export function getAlliedGiSupportRequest(
+    game: GameApi,
+    playerData: PlayerData,
+    availableInfantry: TechnoRules[],
+): { name: string; priority: number } | undefined {
+    if (isSovietCountry(playerData.country?.name)) return undefined;
+    if (game.getCurrentTick() < 4800) return undefined;
+    if (!availableInfantry.some((r) => r.name === "E1")) return undefined;
+
+    const s = readStrategicSituation(game, playerData);
+    if (isConfirmedPassiveOpponent(game, playerData)) return undefined;
+    const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
+    const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
+    const core = countCoreTanks(s);
+    if (factories < 1 || refineries < 2 || s.harvesters < 2 || core < 3 || s.credits < 500) {
+        return undefined;
+    }
+
+    const cap = s.credits >= 1400 && core >= 5 ? 7 : 5;
+    if ((s.own.E1 ?? 0) < cap) {
+        return { name: "E1", priority: 62 };
+    }
+    return undefined;
+}
+
+export function shouldCapMidGameDogs(game: GameApi, playerName: string, dogName: string): boolean {
+    if (game.getCurrentTick() < 3600) return false;
+    return game.getVisibleUnits(playerName, "self", (r) => r.name === dogName).length >= 2;
+}
+
+/**
  * Allied emergency anti-air (`FV` IFV) + Kirov-weighted Soviet/Allied air defense:
  * Mirrors the Soviet HTK emergency counter for Allied `FV` (when enemy Rocketeers/Kirovs appear!)
  * and weights each Kirov (`ZEP`) as 4 air units so 2-3 Kirovs trigger sufficient mobile AA.
@@ -240,17 +276,23 @@ export function getTechHeavyVehicleRequest(
     if (basicTanks < 5 && s.credits < 1600) return undefined;
 
     const availSet = new Set(availableVehicles.map((v) => v.name));
-    if (availSet.has("SREF") && (s.own.SREF ?? 0) < 5) {
-        return { name: "SREF", priority: 78 };
+    const rememberedBuildings = game.getPlayers ? getKnownEnemyBuildings(game, playerData.name) : [];
+    const hasHeavyEnemyTowers =
+        s.enemy.defences >= 2 ||
+        rememberedBuildings.some((b) => ["GTGCAN", "TESLA", "ATESLA"].includes(b.name)) ||
+        rememberedBuildings.filter((b) => b.isArmedDefense).length >= 2;
+
+    if (availSet.has("SREF") && (s.own.SREF ?? 0) < (hasHeavyEnemyTowers ? 6 : 5)) {
+        return { name: "SREF", priority: hasHeavyEnemyTowers ? 82 : 78 };
+    }
+    if (availSet.has("V3") && (s.enemy.defences >= 1 || hasHeavyEnemyTowers) && (s.own.V3 ?? 0) < (hasHeavyEnemyTowers ? 3 : 2) && basicTanks >= 4) {
+        return { name: "V3", priority: hasHeavyEnemyTowers ? 82 : 74 };
     }
     if (availSet.has("MGTK") && (s.own.MGTK ?? 0) < 3 && basicTanks >= 6) {
         return { name: "MGTK", priority: 72 };
     }
     if (availSet.has("APOC") && (s.own.APOC ?? 0) < 4) {
         return { name: "APOC", priority: 78 };
-    }
-    if (availSet.has("V3") && s.enemy.defences >= 1 && (s.own.V3 ?? 0) < 2 && basicTanks >= 5) {
-        return { name: "V3", priority: 74 };
     }
     return undefined;
 }

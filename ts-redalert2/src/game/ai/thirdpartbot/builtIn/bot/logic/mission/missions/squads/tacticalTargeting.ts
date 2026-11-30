@@ -111,6 +111,15 @@ export function chooseTacticalTarget(
             score -= 130;
         }
         if (target.zone === ZoneType.Air) score += target.name === "ZEP" ? 70 : 50;
+        // High-DPS glass-cannon / siege threat snipe: eliminate Prism, Mirage, V3, Tesla Tank, Tank Destroyer, Desolator first!
+        if (["SREF", "MGTK", "V3", "TTNK", "TNKD", "DESO"].includes(target.name) && distance <= attack.range + 2) {
+            score += 38;
+        }
+        // Lethal barrel-removal focus fire: armor/air units finish wounded enemy combat vehicles within 1-2 volleys
+        // to immediately subtract enemy gun barrels (without causing overkill thanks to the -300 cap below).
+        if (isCombatVehicle && attack.damage >= 45 && distance <= attack.range + 1.5 && remainingHealth <= attack.damage * 2.1) {
+            score += 52;
+        }
         if (remainingHealth <= (estimatedMaxHitPoints(target) ?? 100) * 0.35 && (!target.rules.harvester || !hasCombatVehicleThreat)) score += 35;
         // Never march past something we can shoot to chase a slightly higher value target.
         score += distance <= attack.range ? 35 : -12 * (distance - attack.range);
@@ -152,8 +161,9 @@ export function getTacticalRetreatPoint(attacker: UnitData, targets: UnitData[],
     const isVeteranOrElite = (attacker.veteranLevel ?? 0) >= 1 || ["APOC", "MGTK", "SREF"].includes(attacker.name);
     const peelThreshold = isVeteranOrElite ? 0.42 : 0.3;
     const injured = (attacker.hitPoints ?? Infinity) < (attacker.maxHitPoints ?? 0) * peelThreshold && !isBuildingThreat;
-    const canKite = !isBuildingThreat && ownWeapon && ownWeapon.range >= threatRange + 1.5 &&
-        ownWeapon.weapon.cooldownTicks > 6 && nearestDistance < ownWeapon.range - 0.5;
+    const canKite = ownWeapon && ownWeapon.range >= threatRange + 1.5 &&
+        ownWeapon.weapon.cooldownTicks > 6 &&
+        nearestDistance < (isBuildingThreat ? threatRange + 0.75 : ownWeapon.range - 0.5);
     const insideMinimumRange = ownWeapon && nearestDistance < (ownWeapon.weapon.minRange ?? 0);
     const fleeCrusher = !isBuildingThreat && Boolean(attacker.rules?.crushable) && Boolean(nearestThreat.rules?.crusher) && nearestDistance <= 2.5;
     if (!injured && !canKite && !insideMinimumRange && !fleeCrusher) return null;

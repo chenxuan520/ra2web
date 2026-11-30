@@ -1,6 +1,6 @@
 import { sp } from "../../../strategy/params";
 import { isObservedLivingUnit } from "../../common/observedUnit";
-import { GameApi, ObjectType, UnitData, Vector2, ZoneType } from "../../../../game-api";
+import { GameApi, ObjectType, SpeedType, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { SideComposition } from "../../../strategy/compositionUtils";
 import { countCoreTanks, readStrategicSituation } from "../../../strategy/nationalComposition";
 import { getOpeningAirBudget } from "../../../strategy/openingAirBudget";
@@ -11,7 +11,7 @@ import { DebugLogger } from "../../common/utils";
 import { Mission, releaseUnits, requestSpecificUnits, requestUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
-import { canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, getBrutalFirstKirovPriority, getMemoryAdjustedEnemyCounts, shouldAllowBrutalSupportRequest, shouldHoldTrickleAssault, shouldKeepBrutalAirAssaultWhenDecimated, shouldLiftAirPlanTankCap } from "./brutalAssaultBrain";
+import { canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, getBrutalFirstKirovPriority, getBrutalGiReserveFloor, getMemoryAdjustedEnemyCounts, isPassableGroundSearchTile, shouldAllowBrutalSupportRequest, shouldHoldTrickleAssault, shouldKeepBrutalAirAssaultWhenDecimated, shouldLiftAirPlanTankCap } from "./brutalAssaultBrain";
 import { isArmedEnemyStructure } from "../../common/enemyIntel";
 
 const location = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry);
@@ -258,9 +258,10 @@ export class FieldArmyMission extends Mission {
         // Take command of free paradrops and returning units. The queue controller
         // caps ordinary infantry; this low request cannot borrow the locked reserve.
         const assigned = new Set(this.controller.getMissions().flatMap(mission => mission.getUnitIds()));
+        const giFloor = context.difficulty === "brutal" ? getBrutalGiReserveFloor() : sp(game, player.name, 'defense.freeGiReserveCount');
         const free = game.getVisibleUnits(player.name, "self", rules => rules.isSelectableCombatant && !rules.harvester &&
             !["DESO", "DOG", "ADOG", "TERROR", "BEAG", "ORCA"].includes(rules.name) &&
-            (rules.name !== "E1" || (s.own.E1 ?? 0) > sp(game, player.name, 'defense.freeGiReserveCount')) &&
+            (rules.name !== "E1" || (s.own.E1 ?? 0) > giFloor) &&
             (rules.name !== "E2" || (!mobileRoles && (s.own.E2 ?? 0) > conscripts.reserve)))
             .filter(id => !assigned.has(id));
         if (free.length) return requestSpecificUnits(free, sp(game, player.name, 'assault.freeUnitPriority'));
@@ -288,10 +289,12 @@ export class FieldArmyMission extends Mission {
             // Selecting a public coordinate to explore is legal. No hidden unit,
             // resource or terrain property is read to choose this destination.
             if (!tile || game.mapApi.isVisibleTile(tile, player)) continue;
+            if (game.mapApi.isPassableTile && !game.mapApi.isPassableTile(tile, SpeedType.Track, false, false)) continue;
             const point = new Vector2(x, y);
             options.push({ point, distance: center.distanceTo(point) + fallback.distanceTo(point) * sp(game, player, 'assault.searchFallbackDistanceFactor') });
         }
-        this.searchArea = options.sort((a, b) => a.distance - b.distance || a.point.x - b.point.x || a.point.y - b.point.y)[0]?.point;
+        options.sort((a, b) => a.distance - b.distance || a.point.x - b.point.x || a.point.y - b.point.y);
+        this.searchArea = options.find(opt => isPassableGroundSearchTile(game, game.mapApi.getTile(opt.point.x, opt.point.y), center))?.point;
         this.searchDistance = Infinity;
         this.searchProgressAt = tick;
         if (this.searchArea) return this.searchArea;

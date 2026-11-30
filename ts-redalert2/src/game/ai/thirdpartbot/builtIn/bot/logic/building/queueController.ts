@@ -16,7 +16,7 @@ import { SupabotContext } from "../common/context";
 import { UnitRequest } from "../mission/missionController";
 import { countCoreTanks, NATIONAL_SUPPORT_LIMITS, readStrategicSituation } from "../../strategy/nationalComposition";
 import { getBasicInfantryBudget, isSovietCountry } from "../../strategy/basicInfantryBudget";
-import { canStreamStructureQueue, getAlliedRocketeerSupportRequest, getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest } from "./brutalEconomyBoost";
+import { canStreamStructureQueue, getAlliedGiSupportRequest, getAlliedRocketeerSupportRequest, getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest, shouldCapMidGameDogs } from "./brutalEconomyBoost";
 
 export const QUEUES = [
     QueueType.Structures,
@@ -190,6 +190,15 @@ export class QueueController {
             const rocketeerSupport = getAlliedRocketeerSupportRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Infantry));
             if (rocketeerSupport && (requests.get(rocketeerSupport.name)?.priority ?? 0) < rocketeerSupport.priority) {
                 requests.set(rocketeerSupport.name, { priority: rocketeerSupport.priority, specificLocation: null });
+            }
+            const giSupport = getAlliedGiSupportRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Infantry));
+            if (giSupport && (requests.get(giSupport.name)?.priority ?? 0) < giSupport.priority) {
+                requests.set(giSupport.name, { priority: giSupport.priority, specificLocation: null });
+            }
+            for (const dogName of ["DOG", "ADOG"]) {
+                if (shouldCapMidGameDogs(game, player.name, dogName)) {
+                    requests.delete(dogName);
+                }
             }
             if (situation.harvesters >= 2 && situation.enemy.infantry >= sp(game, player.name, 'production.infantryResponseCount') &&
                 (situation.own.MTNK ?? 0) + (situation.own.HTNK ?? 0) < Math.min(sp(game, player.name, 'production.infantryResponseArmorCap'), Math.max(sp(game, player.name, 'production.infantryResponseArmorMinCount'), Math.ceil(situation.enemy.infantry / sp(game, player.name, 'production.infantryPerArmorFactor'))))) {

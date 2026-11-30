@@ -20,6 +20,7 @@ import { HarassmentMissionFactory } from "../logic/mission/missions/harassmentMi
 import { ensurePerimeterScout } from "../logic/mission/missions/perimeterScoutMission";
 import { ensureAirStrikeWing } from "../logic/mission/missions/airStrikeMission";
 import { ensureTerrorDrone } from "../logic/mission/missions/terrorDroneMission";
+import { ensureVehicleRepair } from "../logic/mission/missions/vehicleRepairMission";
 import { updateEnemyIntel } from "../logic/common/enemyIntel";
 import { SupabotContext } from "../logic/common/context";
 import { MissionController } from "../logic/mission/missionController";
@@ -135,6 +136,7 @@ export class DefaultStrategy implements Strategy {
         ensureInfantryHome(context, missionController, logger);
         ensureAirStrikeWing(context, missionController, logger);
         ensureTerrorDrone(context, missionController, logger);
+        ensureVehicleRepair(context, missionController, logger);
         ensureRadiationGuard(context, missionController, logger);
         this.radiationTransport.maybeCreateMissions(context, missionController, logger);
         this.expansionFactory.maybeCreateMissions(context, missionController, logger);
