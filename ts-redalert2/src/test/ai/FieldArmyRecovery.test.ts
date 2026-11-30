@@ -49,8 +49,49 @@ function scenario(tankCount: number, threatX: number) {
     const context: any = { game, difficulty: "brutal", player: { name: "bot", production: { getAvailableObjects: () => [] } },
         matchAwareness: { getMainRallyPoint: () => new Vector2(10, 0), getThreatCache: () => null } };
     return { army, own, enemies, at(value: number) { tick = value; },
-        run() { army.onAiUpdate(context); }, radius: () => defensiveRadius };
+        run(difficulty: "normal" | "brutal" = "brutal") { context.difficulty = difficulty; army.onAiUpdate(context); }, radius: () => defensiveRadius };
 }
+
+function earlyPressureScenario(tanks = 4) {
+    const f = scenario(tanks, 80);
+    for (const enemy of f.enemies) enemy.veteranLevel = 0;
+    return f;
+}
+
+test("four fresh basic tanks can pressure two fully observed rookie tanks before a six-unit wave", () => {
+    const f = earlyPressureScenario(); f.run();
+    expect(f.army.isAttacking()).toBe(true);
+});
+
+test.each(["damaged", "unknown-hp", "elite", "unknown-veterancy", "heavy", "tower", "garrison", "air"])("early pressure is vetoed by %s", reason => {
+    const f = earlyPressureScenario();
+    if (reason === "damaged") f.own[0].hitPoints--;
+    if (reason === "unknown-hp") delete f.own[0].hitPoints;
+    if (reason === "elite") f.enemies[0].veteranLevel = 1;
+    if (reason === "unknown-veterancy") delete f.enemies[0].veteranLevel;
+    if (reason === "heavy") { f.enemies[0].name = "APOC"; f.enemies[0].rules.name = "APOC"; }
+    if (reason === "tower" || reason === "garrison") f.enemies.push({ id: 90, owner: "enemy", name: reason === "tower" ? "NALASR" : "CAHSE01",
+        type: ObjectType.Building, tile: { rx: 80, ry: 5 }, rules: { type: ObjectType.Building,
+            ...(reason === "tower" ? { primary: "Vulcan" } : { canBeOccupied: true }) } });
+    if (reason === "air") f.enemies.push({ id: 91, owner: "enemy", name: "JUMPJET", type: ObjectType.Infantry, zone: ZoneType.Air,
+        tile: { rx: 80, ry: 5 }, rules: { type: ObjectType.Infantry, movementZone: MovementZone.Fly, isSelectableCombatant: true, primary: "20mm" } });
+    f.run(); expect(f.army.isAttacking()).toBe(false);
+});
+
+test("the new opportunity does not release a three-tank incomplete force", () => {
+    const f = earlyPressureScenario(3); f.run();
+    expect(f.army.isAttacking()).toBe(false);
+});
+
+test("four tanks do not use the opportunity against an equal rookie tank force", () => {
+    const f = earlyPressureScenario(); f.enemies.push({ ...f.enemies[0], id: 32 }, { ...f.enemies[1], id: 33 }); f.run();
+    expect(f.army.isAttacking()).toBe(false);
+});
+
+test("moving one known enemy into the approach band retains the defensive interception radius", () => {
+    const f = earlyPressureScenario(); f.enemies[0].tile.rx = 40; f.run();
+    expect(f.radius()).toBe(25); expect(f.army.isAttacking()).toBe(false); expect(f.army.getAttackArea().x).toBe(40);
+});
 
 test("two surviving tanks regroup at home instead of chasing a distant approaching column", () => {
     const f = scenario(2, 40);

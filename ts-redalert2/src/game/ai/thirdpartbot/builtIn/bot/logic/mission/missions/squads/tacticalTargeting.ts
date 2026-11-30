@@ -93,7 +93,7 @@ export function chooseTacticalTarget(
             score += target.rules.harvester ? 5 : (40 + Math.min(40, threat.damage / Math.max(1, threat.weapon.rules?.rof ?? 1) * 4));
         }
         const isArmedDefense = (target.type as any) === ObjectType.Building &&
-            (target.rules.primary || target.rules.secondary);
+            Boolean(target.rules.primary || target.rules.secondary || target.rules.canBeOccupied);
         const isCombatVehicle = ((target.rules.type === ObjectType.Vehicle || (target.type as any) === ObjectType.Vehicle)) &&
             (target.rules.primary || target.rules.secondary) && !target.rules.harvester;
         const hasCombatVehicleThreat = isCombatVehicle || targets.some(t => t.id !== target.id &&
@@ -106,6 +106,10 @@ export function chooseTacticalTarget(
         else if (target.rules.barracks) score += 30;
         else if (target.rules.harvester) score += hasCombatVehicleThreat ? -25 : 35;
         else if (target.rules.power > 0) score += 10;
+        // Armored vehicles must ignore harmless enemy dog/engineer screens when real enemy tanks are nearby!
+        if (!threat && hasCombatVehicleThreat && ((attacker.type as any) === ObjectType.Vehicle || attacker.rules?.type === ObjectType.Vehicle) && !attacker.rules?.crushable && ((target.type as any) === ObjectType.Infantry || target.rules?.type === ObjectType.Infantry)) {
+            score -= 130;
+        }
         if (target.zone === ZoneType.Air) score += target.name === "ZEP" ? 70 : 50;
         if (remainingHealth <= (estimatedMaxHitPoints(target) ?? 100) * 0.35 && (!target.rules.harvester || !hasCombatVehicleThreat)) score += 35;
         // Never march past something we can shoot to chase a slightly higher value target.
@@ -145,7 +149,9 @@ export function getTacticalRetreatPoint(attacker: UnitData, targets: UnitData[],
     if (!nearestThreat) return null;
     const ownWeapon = getCombatWeapon(attacker, nearestThreat, true, game);
     const isBuildingThreat = (nearestThreat.type as any) === ObjectType.Building;
-    const injured = (attacker.hitPoints ?? Infinity) < (attacker.maxHitPoints ?? 0) * 0.3 && !isBuildingThreat;
+    const isVeteranOrElite = (attacker.veteranLevel ?? 0) >= 1 || ["APOC", "MGTK", "SREF"].includes(attacker.name);
+    const peelThreshold = isVeteranOrElite ? 0.42 : 0.3;
+    const injured = (attacker.hitPoints ?? Infinity) < (attacker.maxHitPoints ?? 0) * peelThreshold && !isBuildingThreat;
     const canKite = !isBuildingThreat && ownWeapon && ownWeapon.range >= threatRange + 1.5 &&
         ownWeapon.weapon.cooldownTicks > 6 && nearestDistance < ownWeapon.range - 0.5;
     const insideMinimumRange = ownWeapon && nearestDistance < (ownWeapon.weapon.minRange ?? 0);

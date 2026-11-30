@@ -18,6 +18,7 @@ import { getDistanceBetweenTileAndPoint } from "../../map/map";
 import { PrioritisedScoutTarget } from "../../common/scout";
 import { MissionContext, SupabotContext } from "../../common/context";
 import { getKnownEnemyDirections } from "../../common/knownEnemyDirections";
+import { issueBrutalScoutOrder } from "../../common/brutalScoutMicro";
 
 const SCOUT_MOVE_COOLDOWN_TICKS = 30;
 
@@ -126,7 +127,11 @@ export class ScoutingMission extends Mission {
                 this.lastMoveCommandTick = game.getCurrentTick();
                 scouts.forEach((unit) => {
                     if (this.scoutTarget) {
-                        actionsApi.orderUnits([unit.id], OrderType.AttackMove, this.scoutTarget.x, this.scoutTarget.y);
+                        if (context.difficulty === "brutal") {
+                            issueBrutalScoutOrder(context, unit, this.scoutTarget);
+                        } else {
+                            actionsApi.orderUnits([unit.id], OrderType.AttackMove, this.scoutTarget.x, this.scoutTarget.y);
+                        }
                     }
                 });
                 // Check that a scout is actually moving closer to the target.

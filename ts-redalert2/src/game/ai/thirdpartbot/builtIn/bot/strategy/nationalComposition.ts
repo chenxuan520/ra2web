@@ -35,9 +35,9 @@ export function readStrategicSituation(game: GameApi, player: PlayerData): Strat
     });
     const enemy = { infantry: 0, vehicles: 0, aircraft: 0, defences: 0 };
     game.getVisibleUnits(player.name, "enemy", rules => {
-        // Armed structures are not IsSelectableCombatant in the stock rules.
+        // Armed structures and enemy-garrisoned civilian buildings are not IsSelectableCombatant in stock rules.
         if (rules.type === ObjectType.Building) {
-            if (rules.primary || rules.secondary) enemy.defences++;
+            if (rules.primary || rules.secondary || rules.canBeOccupied) enemy.defences++;
             return true;
         }
         if (!rules.isSelectableCombatant || rules.harvester) return false;

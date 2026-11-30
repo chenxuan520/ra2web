@@ -16,6 +16,7 @@ import { SupabotContext } from "../common/context";
 import { UnitRequest } from "../mission/missionController";
 import { countCoreTanks, NATIONAL_SUPPORT_LIMITS, readStrategicSituation } from "../../strategy/nationalComposition";
 import { getBasicInfantryBudget, isSovietCountry } from "../../strategy/basicInfantryBudget";
+import { canStreamStructureQueue, getAlliedRocketeerSupportRequest, getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest } from "./brutalEconomyBoost";
 
 export const QUEUES = [
     QueueType.Structures,
@@ -66,6 +67,7 @@ export class QueueController {
     private lastEmergencySaleAt = -9999;
     private airResponseUntil = -Infinity;
     private airResponseTarget = 0;
+    private alliedAirMemory = { until: -Infinity, target: 0 };
     private placementFailures: Map<string, number> = new Map();
 
     constructor() {}
@@ -85,7 +87,8 @@ export class QueueController {
         const cappedSupport = new Set<string>();
         if (context.difficulty === "brutal") {
             for (const name of ["E1", "E2"]) {
-                // Armor and reactive machineguns replace paid basic infantry in the tank opening.
+                // Armor and reactive machineguns replace paid basic infantry in the tank opening,
+                // except bounded urban-garrison recruits when neutral occupiable buildings exist.
                 if (sp(game, player.name, 'assault.tankOpening') === 1) {
                     requests.delete(name);
                     continue;
@@ -123,6 +126,7 @@ export class QueueController {
             const logic = BUILDING_NAME_TO_RULES.get(option.name);
             if (!logic) continue;
             if (context.difficulty === "brutal" && game.getVisibleUnits(player.name, "self", rules => rules.harvester).length > 0 &&
+                game.getVisibleUnits(player.name, "self", rules => rules.refinery).length <= 1 &&
                 !productionApi.getQueueData(QueueType.Vehicles).items.some(item => item.rules.name === option.name) &&
                 (productionApi.getQueueData(QueueType.Structures).items.some(item =>
                     item.rules.refinery && item.rules.freeUnit === option.name) ||
@@ -154,6 +158,7 @@ export class QueueController {
                 } else if (miners === sp(game, player.name, 'economy.fourthMinerPreviousCount') && !baseUnderSiege && hasOreFields && (core >= sp(game, player.name, 'economy.fourthMinerCoreCount') || (refineries >= 2 && core >= sp(game, player.name, 'economy.fourthMinerDualRefineryCoreCount')))) {
                     minerPriority = sp(game, player.name, 'economy.fourthMinerPriority');
                 }
+                minerPriority = Math.max(minerPriority, getHighScalingMinerPriority(game, playerData, miners, refineries, core, baseUnderSiege, hasOreFields));
                 if (minerPriority > 0) {
                     priority = Math.max(priority, minerPriority);
                 }
@@ -177,6 +182,14 @@ export class QueueController {
                     // miner is sent out. Retain the observation briefly across fog.
                     requests.set(aa.name, { priority: sp(game, player.name, 'production.emergencyArmorPriority'), specificLocation: null });
                 }
+            }
+            const emergencyAa = getEmergencyAntiAirRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Vehicles), this.alliedAirMemory);
+            if (emergencyAa && (requests.get(emergencyAa.name)?.priority ?? 0) < emergencyAa.priority) {
+                requests.set(emergencyAa.name, { priority: emergencyAa.priority, specificLocation: null });
+            }
+            const rocketeerSupport = getAlliedRocketeerSupportRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Infantry));
+            if (rocketeerSupport && (requests.get(rocketeerSupport.name)?.priority ?? 0) < rocketeerSupport.priority) {
+                requests.set(rocketeerSupport.name, { priority: rocketeerSupport.priority, specificLocation: null });
             }
             if (situation.harvesters >= 2 && situation.enemy.infantry >= sp(game, player.name, 'production.infantryResponseCount') &&
                 (situation.own.MTNK ?? 0) + (situation.own.HTNK ?? 0) < Math.min(sp(game, player.name, 'production.infantryResponseArmorCap'), Math.max(sp(game, player.name, 'production.infantryResponseArmorMinCount'), Math.ceil(situation.enemy.infantry / sp(game, player.name, 'production.infantryPerArmorFactor'))))) {
@@ -205,6 +218,10 @@ export class QueueController {
                     if (heavy && situation.credits >= heavy.cost && (requests.get(heavy.name)?.priority ?? 0) < sp(game, player.name, 'production.largeCorePriority')) {
                         requests.set(heavy.name, { priority: sp(game, player.name, 'production.largeCorePriority'), specificLocation: null });
                     }
+                }
+                const techHeavy = getTechHeavyVehicleRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Vehicles));
+                if (techHeavy && (requests.get(techHeavy.name)?.priority ?? 0) < techHeavy.priority) {
+                    requests.set(techHeavy.name, { priority: techHeavy.priority, specificLocation: null });
                 }
             }
         }
@@ -311,8 +328,12 @@ export class QueueController {
         if (queueData.status == QueueStatus.Idle) {
             this.placementFailures.clear();
             // Start building the decided item.
-            const canAffordBuilding = isBuildingQueue(queueType) && decision !== undefined && decision.priority >= (difficulty === "brutal" ? sp(game, playerData.name, 'production.affordableBuildingMinimumPriority') : 18) && myCredits >= decision.unit.cost + (difficulty === "brutal" ? sp(game, playerData.name, 'production.buildingCostMargin') : 400);
-            if (decision !== undefined && (canAffordBuilding || !(totalCostAcrossQueues > myCredits && decision.priority < minimumPriority))) {
+            const minStructurePrio = difficulty === "brutal" ? sp(game, playerData.name, 'production.affordableBuildingMinimumPriority') : 18;
+            const canStreamBuilding = difficulty === "brutal" && isBuildingQueue(queueType) && decision !== undefined &&
+                decision.priority >= minStructurePrio &&
+                canStreamStructureQueue(game, playerData, decision.unit, myCredits, sp(game, playerData.name, 'production.buildingLiquidityCredits'));
+            const canAffordBuilding = isBuildingQueue(queueType) && decision !== undefined && decision.priority >= minStructurePrio && myCredits >= decision.unit.cost + (difficulty === "brutal" ? sp(game, playerData.name, 'production.buildingCostMargin') : 400);
+            if (decision !== undefined && (canAffordBuilding || canStreamBuilding || !(totalCostAcrossQueues > myCredits && decision.priority < minimumPriority))) {
                 logger(`Decision (${queueTypeToName(queueType)}): ${decision.unit.name}`);
                 actionsApi.queueForProduction(queueType, decision.unit.name, decision.unit.type, 1);
             }

@@ -1,0 +1,229 @@
+import { sp } from "../../../strategy/params";
+import { GameApi, ObjectType, UnitData, Vector2, ZoneType } from "../../../../game-api";
+import { estimatedDefenseRange, getRememberedUnseenEnemyCounts, isArmedEnemyStructure } from "../../common/enemyIntel";
+
+const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
+
+const HEAVY_OR_SPECIALIST_VEHICLES = new Set(["APOC", "MGTK", "SREF", "TTNK", "TNKD", "V3", "DTRUCK"]);
+const POWERED_HEAVY_TOWERS = new Set(["TESLA", "ATESLA", "GTGCAN"]);
+
+/**
+ * Early 4+ fresh-tank pressure opportunity:
+ * Allows 4+ full-HP basic tanks to immediately pressure a smaller (<= N-2) visible rookie basic tank force
+ * when there are no enemy towers/garrisons, no enemy air, and no active incoming strike force to intercept.
+ */
+export function canEarlyRookiePressure(
+    armor: UnitData[],
+    enemies: UnitData[],
+    effectiveEnemyArmor: number,
+    effectiveEnemyDefences: number,
+    effectiveEnemyAircraft: number,
+    incomingStrikeForce: boolean,
+    hasHomeThreats: boolean,
+): boolean {
+    if (incomingStrikeForce || hasHomeThreats) return false;
+    if (armor.length < 4) return false;
+    if (effectiveEnemyDefences > 0 || effectiveEnemyAircraft > 0) return false;
+    if (effectiveEnemyArmor <= 0 || armor.length < effectiveEnemyArmor + 2) return false;
+
+    // Require every own tank to have known full HP
+    const allOwnFresh = armor.every(
+        (u) =>
+            typeof u.hitPoints === "number" &&
+            Number.isFinite(u.hitPoints) &&
+            typeof u.maxHitPoints === "number" &&
+            Number.isFinite(u.maxHitPoints) &&
+            u.maxHitPoints > 0 &&
+            u.hitPoints >= u.maxHitPoints,
+    );
+    if (!allOwnFresh) return false;
+
+    // Require every visible enemy combat vehicle to be a known rookie (veteranLevel === 0) non-heavy tank
+    const enemyVehicles = enemies.filter(
+        (e) =>
+            ((e.type as any) === ObjectType.Vehicle || e.rules?.type === ObjectType.Vehicle) &&
+            e.rules?.isSelectableCombatant &&
+            !e.rules?.harvester,
+    );
+    if (enemyVehicles.length !== effectiveEnemyArmor) return false;
+    for (const ev of enemyVehicles) {
+        if (ev.veteranLevel !== 0) return false;
+        if (HEAVY_OR_SPECIALIST_VEHICLES.has(ev.name)) return false;
+    }
+
+    // Also veto if any visible enemy structure is an armed tower or occupiable building
+    if (enemies.some((e) => isArmedEnemyStructure(e))) return false;
+
+    return true;
+}
+
+/**
+ * Prevent trickling < 6 tanks across the map into massed anti-tank infantry (>= 8 GIs/Conscripts),
+ * marching 4-5 Allied Grizzly tanks into equal-count heavier Soviet Rhino tanks without air/siege support,
+ * or marching < 6 tanks blindly across the map during the opening clash window (tick 3600..9000)
+ * when the enemy's base/army is still completely unscouted.
+ */
+export function shouldHoldTrickleAssault(
+    tick: number,
+    harvesters: number,
+    armor: UnitData[],
+    enemies: UnitData[],
+    enemyInfantry: number,
+    airCount: number,
+    hasSiege: boolean,
+): boolean {
+    const armorCount = armor.length;
+    if (enemyInfantry >= 8 && armorCount < 6 && !hasSiege) return true;
+    if (tick >= 3600 && tick < 9000 && harvesters >= 1 && enemies.length === 0 && armorCount < 6 && !hasSiege) {
+        return true;
+    }
+    // Grizzly (MTNK: 300HP, 65dmg) loses 1v1 to Rhino (HTNK: 400HP, 90dmg). Require numerical/air/siege lead!
+    const grizzlies = armor.filter((u) => u.name === "MTNK").length;
+    const enemyRhinos = enemies.filter((e) => e.name === "HTNK" || e.name === "APOC").length;
+    if (grizzlies > 0 && grizzlies === armorCount && enemyRhinos >= 3 && !hasSiege && airCount < 2 && armorCount < enemyRhinos + 3) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Incorporate remembered unseen enemy armor/defenses/aircraft so the AI does not
+ * hallucinate an empty battlefield the instant enemy forces step behind shroud.
+ */
+export function getMemoryAdjustedEnemyCounts(
+    game: GameApi,
+    playerName: string,
+    visibleVehicles: number,
+    visibleDefences: number,
+    visibleAircraft: number,
+): {
+    vehicles: number;
+    defences: number;
+    aircraft: number;
+} {
+    const mem = getRememberedUnseenEnemyCounts(game, playerName);
+    return {
+        vehicles: visibleVehicles + Math.ceil(mem.unseenVehicles * 0.75),
+        defences: visibleDefences + mem.unseenDefences,
+        aircraft: visibleAircraft + mem.unseenAircraft,
+    };
+}
+
+/**
+ * Threat-aware strategic objective selector for Brutal FieldArmyMission:
+ * - Recognizes enemy garrisoned buildings (`canBeOccupied`) as armed defenses.
+ * - Executes Power-Cut tactics: when the enemy relies on powered towers (`TESLA`, `ATESLA`, `GTGCAN`),
+ *   prioritizes exposed Power Plants outside tower range to shut off their defenses!
+ * - Executes Bypass/Economy-Cut tactics: when lacking siege weapons against overlapping towers,
+ *   prioritizes unguarded Refineries, War Factories, and Harvesters instead of suiciding into towers.
+ * - Falls back to remembered enemy buildings when current vision has no targets.
+ */
+export function chooseBrutalStrategicObjective(
+    game: GameApi,
+    playerName: string,
+    center: Vector2,
+    enemies: UnitData[],
+    hasSiege: boolean,
+    forceRatio: number,
+): { targetId?: number; location: Vector2; isStructure: boolean } | undefined {
+    const armedDefenses = enemies.filter((e) => isArmedEnemyStructure(e));
+    const hasPoweredTowers = armedDefenses.some((d) => POWERED_HEAVY_TOWERS.has(d.name));
+    const hasEnemyCombatVehicles = enemies.some(
+        (e) => ((e.type as any) === ObjectType.Vehicle || e.rules?.type === ObjectType.Vehicle) && e.rules.isSelectableCombatant && !e.rules.harvester,
+    );
+
+    const countCoveringDefenses = (pt: Vector2, excludeId?: number): number => {
+        let count = 0;
+        for (const d of armedDefenses) {
+            if (d.id === excludeId) continue;
+            const range = estimatedDefenseRange(d, game);
+            if (range > 0 && pt.distanceTo(posOf(d)) <= range + 2) {
+                count++;
+            }
+        }
+        return count;
+    };
+
+    if (enemies.length > 0) {
+        const scored = enemies.map((enemy) => {
+            const pt = posOf(enemy);
+            const isArmedDef = isArmedEnemyStructure(enemy);
+            const isCombatVehicle =
+                ((enemy.type as any) === ObjectType.Vehicle || enemy.rules?.type === ObjectType.Vehicle) &&
+                enemy.rules.isSelectableCombatant &&
+                !enemy.rules.harvester;
+            const isPowerPlant =
+                ((enemy.type as any) === ObjectType.Building || enemy.rules?.type === ObjectType.Building) &&
+                (enemy.rules.power ?? 0) > 0;
+
+            let value = isArmedDef
+                ? sp(game, playerName, "assault.defenseTargetWeight")
+                : enemy.rules.weaponsFactory
+                  ? sp(game, playerName, "assault.factoryTargetWeight")
+                  : isCombatVehicle
+                    ? sp(game, playerName, "assault.vehicleTargetWeight")
+                    : enemy.rules.constructionYard
+                      ? sp(game, playerName, "assault.conyardTargetWeight")
+                      : enemy.rules.refinery
+                        ? sp(game, playerName, "assault.refineryTargetWeight")
+                        : !hasEnemyCombatVehicles && (enemy.type as any) === ObjectType.Building
+                          ? sp(game, playerName, "assault.emptyFieldBuildingWeight")
+                          : enemy.rules.harvester
+                            ? sp(game, playerName, "assault.harvesterTargetWeight")
+                            : (enemy.type as any) === ObjectType.Building
+                              ? sp(game, playerName, "assault.buildingTargetWeight")
+                              : sp(game, playerName, "assault.otherTargetWeight");
+
+            const covering = countCoveringDefenses(pt, enemy.id);
+
+            // Power-Cut Tactic: snipe unguarded power plants to turn off Prism/Tesla/Grand Cannon!
+            if (hasPoweredTowers && isPowerPlant && covering === 0) {
+                value += 115;
+            }
+
+            // Economy/Production Cut: prefer unguarded refineries, factories & harvesters over walking into 2+ towers without siege
+            if (!hasSiege && forceRatio < 1.8) {
+                if (isArmedDef && covering >= 1) {
+                    value -= 55 * covering;
+                } else if (!isArmedDef && covering === 0 && (enemy.rules.refinery || enemy.rules.weaponsFactory || enemy.rules.harvester)) {
+                    value += 45;
+                } else if (!isArmedDef && covering > 0) {
+                    value -= 35 * covering;
+                }
+            }
+
+            value -= center.distanceTo(pt) * sp(game, playerName, "assault.targetDistancePenaltyFactor");
+            return { enemy, value };
+        });
+
+        scored.sort((a, b) => b.value - a.value || a.enemy.id - b.enemy.id);
+        const winner = scored[0]?.enemy;
+        if (winner) {
+            const isStructure =
+                (winner.type as any) === ObjectType.Building ||
+                Boolean(winner.rules.constructionYard || winner.rules.refinery || winner.rules.weaponsFactory);
+            return {
+                targetId: winner.id,
+                location: posOf(winner),
+                isStructure,
+            };
+        }
+    }
+
+    // Fallback to remembered enemy structures (under shroud/gap) before wandering randomly
+    const remembered = getRememberedUnseenEnemyCounts(game, playerName).buildings;
+    if (remembered.length > 0) {
+        const bestMem = [...remembered].sort(
+            (a, b) =>
+                center.distanceTo(posOf(a)) - center.distanceTo(posOf(b)) ||
+                a.id - b.id,
+        )[0];
+        return {
+            targetId: undefined,
+            location: posOf(bestMem),
+            isStructure: true,
+        };
+    }
+
+    return undefined;
+}

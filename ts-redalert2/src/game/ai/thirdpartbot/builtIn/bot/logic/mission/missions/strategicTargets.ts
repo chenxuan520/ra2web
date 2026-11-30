@@ -46,14 +46,16 @@ export function raidTargetIsSafe(target: UnitData, raiders: UnitData[], enemies:
     let guards = 0;
     for (const enemy of enemies) {
         if (enemy.id === target.id) continue;
+        const isOccupiedBuilding = (enemy.type as any) === ObjectType.Building && Boolean(enemy.rules.canBeOccupied);
         const weapon = getCombatWeapon(enemy, raiders[0], false, game);
-        if (!weapon) continue;
+        if (!weapon && !isOccupiedBuilding) continue;
+        const weaponRange = weapon?.range ?? 6.5;
         const distance = targetPoint.distanceTo(new Vector2(enemy.tile.rx, enemy.tile.ry));
         if ((enemy.type as any) === ObjectType.Building) {
-            if (distance <= weapon.range + 3) return false;
-        } else if (distance <= Math.max(10, weapon.range + 2)) {
+            if (distance <= weaponRange + 3) return false;
+        } else if (distance <= Math.max(10, weaponRange + 2)) {
             const isHeavyGuard = (enemy.type as any) !== ObjectType.Infantry ||
-                !enemy.rules.crushable || (weapon.damage >= 40);
+                !enemy.rules.crushable || ((weapon?.damage ?? 0) >= 40);
             guards += isHeavyGuard ? 1 : 0.3;
         }
     }

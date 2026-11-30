@@ -1,13 +1,18 @@
 import { GameApi, PlayerData, TechnoRules } from "../../../game-api";
 import { AiBuildingRules, getDefaultPlacementLocation } from "./buildingRules";
 import { GlobalThreat } from "../threat/threat";
+import { getBrutalStretchPlacement } from "./baseStretchPlacement";
 
 export class PowerPlant implements AiBuildingRules {
     getPlacementLocation(
         game: GameApi,
         playerData: PlayerData,
-        technoRules: TechnoRules
+        technoRules: TechnoRules,
+        difficulty?: "normal" | "brutal",
     ): { rx: number; ry: number } | undefined {
+        if (difficulty === "brutal") {
+            return getBrutalStretchPlacement(game, playerData, technoRules);
+        }
         return getDefaultPlacementLocation(game, playerData, playerData.startLocation, technoRules, false, 2);
     }
 

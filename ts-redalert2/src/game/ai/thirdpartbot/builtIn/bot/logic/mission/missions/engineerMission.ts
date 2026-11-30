@@ -147,7 +147,8 @@ export class EngineerMissionFactory {
     maybeCreateMissions(context: SupabotContext, missionController: MissionController, logger: DebugLogger): void {
         const { game } = context;
         const playerData = game.getPlayerData(context.player.name);
-        if (!(game.getCurrentTick() > this.lastCheckAt + TECH_CHECK_INTERVAL_TICKS)) {
+        const interval = context.difficulty === "brutal" ? 60 : TECH_CHECK_INTERVAL_TICKS;
+        if (!(game.getCurrentTick() > this.lastCheckAt + interval)) {
             return;
         }
         this.lastCheckAt = game.getCurrentTick();
@@ -156,6 +157,11 @@ export class EngineerMissionFactory {
             "hostile",
             (r) => r.capturable && r.produceCashAmount > 0,
         );
+        const enemyCombatants = context.difficulty === "brutal"
+            ? game.getVisibleUnits(playerData.name, "enemy", (r) => r.isSelectableCombatant || Boolean(r.primary || r.secondary || r.canBeOccupied))
+                .map((id) => game.getUnitData(id))
+                .filter((u): u is UnitData => !!u && !!u.tile)
+            : [];
 
         eligibleTechBuildings.forEach((techBuildingId) => {
             if (
@@ -163,6 +169,17 @@ export class EngineerMissionFactory {
                 this.noPathCounts[techBuildingId] >= MAX_CAPTURE_ATTEMPT_COUNT
             ) {
                 return;
+            }
+            if (context.difficulty === "brutal") {
+                const targetObj = game.getGameObjectData(techBuildingId);
+                if (!targetObj?.tile) return;
+                // Do not feed unescorted $500 engineers into an enemy-camped oil derrick
+                const camped = enemyCombatants.some(
+                    (e) => Math.hypot(e.tile.rx - targetObj.tile.rx, e.tile.ry - targetObj.tile.ry) <= 12,
+                );
+                if (camped && (this.lostEngineerCounts[techBuildingId] ?? 0) === 0) {
+                    return;
+                }
             }
             const escortLevel = (this.lostEngineerCounts[techBuildingId] ?? 0) + 1;
             missionController.addMission(

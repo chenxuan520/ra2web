@@ -4,6 +4,7 @@ import { GlobalThreat } from "../threat/threat";
 import { BasicBuilding } from "./basicBuilding";
 import { getDefaultPlacementLocation } from "./buildingRules";
 import { getCachedTechnoRules } from "../common/rulesCache";
+import { getBrutalRefineryPlacement } from "./baseStretchPlacement";
 
 const NO_REFINERY_DISTANCE = 10;
 const REFINERY_HARD_LIMIT = 6;
@@ -19,6 +20,10 @@ export class ResourceCollectionBuilding extends BasicBuilding {
         technoRules: TechnoRules,
         difficulty?: "normal" | "brutal",
     ): { rx: number; ry: number } | undefined {
+        if (difficulty === "brutal") {
+            const stretchSite = getBrutalRefineryPlacement(game, playerData, technoRules);
+            if (stretchSite) return stretchSite;
+        }
         // Prefer spawning close to ore.
         const conyardVectors = game
             .getVisibleUnits(playerData.name, "self", (r) => r.constructionYard)

@@ -2,6 +2,7 @@ import { sp } from "../../strategy/params";
 import { GameApi, ObjectType, PlayerData, TechnoRules, UnitData } from "../../../game-api";
 import { readStrategicSituation } from "../../strategy/nationalComposition";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
+import { getProactivePowerPriority, isConfirmedPassiveOpponent, shouldDeferTechForPassiveBoom } from "./brutalEconomyBoost";
 
 const lastDefenseBuiltTick = new WeakMap<GameApi, Map<string, number>>();
 
@@ -11,6 +12,9 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
     const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
     const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
     const count = s.own[rules.name] ?? 0;
+    const powerPriority = getProactivePowerPriority(game, player, rules, refineries, factories);
+    if (powerPriority !== undefined) return powerPriority;
+    if (!committed && shouldDeferTechForPassiveBoom(game, player, rules, refineries, factories)) return 0;
     if (rules.refinery) {
         if (!refineries) return sp(game, player.name, 'economy.firstRefineryPriority');
         if (refineries === 1) {
@@ -22,7 +26,7 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
             }
             const earlyIncome = !committed && factories > 0 && s.harvesters > 0 &&
                 sp(game, player.name, 'economy.enableEarlyIncomeRefinery') === 1 && (rules.freeUnit === "HARV" || rules.freeUnit === "CMIN") &&
-                game.mapApi.getAllTilesResourceData().some(resource => game.mapApi.isVisibleTile(resource.tile, player.name) && (resource.ore > 0 || resource.gems > 0));
+                (game.mapApi.getAllTilesResourceData?.().some(resource => game.mapApi.isVisibleTile(resource.tile, player.name) && (resource.ore > 0 || resource.gems > 0)) ?? false);
             const core = (s.own.MTNK ?? 0) + (s.own.HTNK ?? 0);
             const canExpand = (s.harvesters >= sp(game, player.name, 'economy.secondRefineryMinHarvesters') && (s.credits >= sp(game, player.name, 'economy.secondRefineryCredits') || core >= sp(game, player.name, 'economy.secondRefineryCoreArmor'))) ||
                 (s.harvesters === 1 && factories > 0 && core >= 1 && s.credits >= rules.cost + sp(game, player.name, 'economy.secondRefineryCostMargin') &&
@@ -30,7 +34,14 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
             return (committed || (factories > 0 && canExpand) ||
                 (!factories && (s.own.JUMPJET ?? 0) >= 2 && getOpeningAirBudget(game, player) === 2)) ? sp(game, player.name, earlyIncome ? 'economy.secondMinerPriority' : 'economy.firstRefineryPriority') : 0;
         }
-        return refineries < sp(game, player.name, 'economy.maxRefineries') && s.harvesters >= refineries * sp(game, player.name, 'economy.harvestersPerRefinery') ? sp(game, player.name, 'economy.extraRefineryPriority') : 0;
+        if (!committed && player.startLocation) {
+            const intruders = game.getVisibleUnits(player.name, "enemy", option => option.isSelectableCombatant && !option.harvester)
+                .map(id => game.getUnitData?.(id)).filter(unit => unit &&
+                    (unit.tile.rx - player.startLocation.x) ** 2 + (unit.tile.ry - player.startLocation.y) ** 2 <= sp(game, player.name, 'economy.secondRefineryIntruderRadius') ** 2);
+            if (intruders.length >= sp(game, player.name, 'economy.secondRefineryIntruderCount')) return 0;
+        }
+        const passiveRefineryBoom = isConfirmedPassiveOpponent(game, player) && s.harvesters >= refineries;
+        return refineries < sp(game, player.name, 'economy.maxRefineries') && (passiveRefineryBoom || s.harvesters >= refineries * sp(game, player.name, 'economy.harvestersPerRefinery')) ? sp(game, player.name, 'economy.extraRefineryPriority') : 0;
     }
     if (rules.name === "GAPILE" || rules.name === "NAHAND") return count ? 0 : sp(game, player.name, 'economy.barracksPriority');
     if ((rules.name === "GAAIRC" || rules.name === "AMRADR") && refineries && !count && !factories) {

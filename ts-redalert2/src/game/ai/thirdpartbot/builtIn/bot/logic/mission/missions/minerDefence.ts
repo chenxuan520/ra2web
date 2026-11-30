@@ -3,12 +3,13 @@ import { estimatedCombatWeapons } from "../../common/observedUnit";
 import { ObjectType, OrderType, UnitData, Vector2 } from "../../../../game-api";
 import { SupabotContext } from "../../common/context";
 import { getInfantryCrushPoint } from "./squads/infantryCrushing";
+import { distributeBrutalMiners, type MinerOrderMemory } from "../../building/minerDistribution";
 
 /** Briefly use one nearby armored miner to break an infantry rush, then resume income. */
 export class MinerDefence {
     private active?: { id: number; until: number; lastOrder: number; destination?: Vector2 };
     private nextDefenceAt = 0;
-    private lastGemOrder = new Map<number, number>();
+    private gemOrderMemory: MinerOrderMemory = new Map();
 
     onAiUpdate(context: SupabotContext) {
         if (context.difficulty !== "brutal") return;
@@ -92,43 +93,8 @@ export class MinerDefence {
                 }
             }
 
-            // Gem Resource Prioritization: When visible safe gem fields exist (yielding 2x income),
-            // guide healthy miners to gather gems first!
-            const enemyCombatants = enemies.filter(e => e.rules.isSelectableCombatant);
-            const refineries = game.getVisibleUnits(player.name, "self", rules => rules.refinery)
-                .map(id => game.getUnitData(id)).filter((u): u is UnitData => !!u);
-            const gemResources = game.mapApi.getAllTilesResourceData().filter(res =>
-                game.mapApi.isVisibleTile(res.tile, player.name) && res.gems > 0 &&
-                (home.distanceTo(new Vector2(res.tile.rx, res.tile.ry)) <= sp(game, player.name, 'economy.gemHomeRadius') ||
-                 refineries.some(ref => new Vector2(ref.tile.rx, ref.tile.ry).distanceTo(new Vector2(res.tile.rx, res.tile.ry)) <= sp(game, player.name, 'economy.gemRefineryRadius'))) &&
-                !enemyCombatants.some(e => (e.tile.rx - res.tile.rx) ** 2 + (e.tile.ry - res.tile.ry) ** 2 <= sp(game, player.name, 'economy.gemThreatRadius') ** 2)
-            );
-
-            if (gemResources.length > 0) {
-                for (const m of allMiners) {
-                    if (this.active?.id === m.id || m.hitPoints < m.maxHitPoints * sp(game, player.name, 'economy.gemMinerHpRatio')) continue;
-                    const last = this.lastGemOrder.get(m.id) ?? -Infinity;
-                    if (tick - last < 90) continue;
-                    const mPos = new Vector2(m.tile.rx, m.tile.ry);
-                    const currentTileRes = game.mapApi.getTileResourceData(m.tile);
-                    const isMiningGems = currentTileRes && currentTileRes.gems > 0;
-                    if (isMiningGems) continue;
-                    if (!m.isIdle) continue;
-
-                    const targetGem = [...gemResources].sort((a, b) =>
-                        mPos.distanceToSquared(new Vector2(a.tile.rx, a.tile.ry)) - mPos.distanceToSquared(new Vector2(b.tile.rx, b.tile.ry)) ||
-                        a.tile.rx - b.tile.rx || a.tile.ry - b.tile.ry
-                    ).find(resource => game.mapApi.findPath(m.rules.speedType,
-                        { tile: m.tile, onBridge: !!m.onBridge }, { tile: resource.tile, onBridge: false },
-                        { bestEffort: false, maxExpandedNodes: 256 }).some(node =>
-                            node.tile.rx === resource.tile.rx && node.tile.ry === resource.tile.ry));
-
-                    if (targetGem) {
-                        player.actions.orderUnits([m.id], OrderType.Gather, targetGem.tile.rx, targetGem.tile.ry);
-                        this.lastGemOrder.set(m.id, tick);
-                    }
-                }
-            }
+            // Active Gem Prioritization & Multi-Patch Harvester Balancing
+            distributeBrutalMiners(game, player.name, player.actions, allMiners, enemies, this.gemOrderMemory, this.active?.id);
         }
     }
 }

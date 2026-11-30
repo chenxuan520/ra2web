@@ -194,6 +194,7 @@ export const BUILDING_NAME_TO_RULES = new Map<string, AiBuildingRules>([
     ["GADEPT", new BasicBuilding(1, 1, 10000)], // Repair Depot
     ["GAAIRC", new BasicBuilding(10, 1, 500)], // Airforce Command
     ["AMRADR", new BasicBuilding(10, 1, 500)], // Airforce Command (USA)
+    ["GASPYSAT", new BasicBuilding(12, 1, 800)], // SpySat Uplink
 
     ["GATECH", new BasicBuilding(20, 1, 4000)], // Allied Battle Lab
     ["GAWEAT", new BasicBuilding(15, 1, 5000)], // Weather Controller
@@ -211,7 +212,8 @@ export const BUILDING_NAME_TO_RULES = new Map<string, AiBuildingRules>([
     ["MGTK", new BasicGroundUnit(10, 1, 2.5, 0)], // Mirage Tank
     ["FV", new BasicGroundUnit(5, 2, 0.5, 1)], // IFV
     ["JUMPJET", new BasicAirUnit(10, 1, 1, 1)], // Rocketeer
-    ["ORCA", new BasicAirUnit(7, 1, 2, 0)], // Rocketeer
+    ["ORCA", new BasicAirUnit(7, 1, 2, 0)], // Harrier
+    ["BEAG", new BasicAirUnit(8, 1, 2.5, 0)], // Korean Black Eagle
     ["SREF", new ArtilleryUnit(10, 5, 3, 3)], // Prism Tank
     ["CLEG", new BasicGroundUnit(0, 0)], // Chrono Legionnaire (Disabled - we don't handle the warped out phase properly and it tends to bug both bots out)
     ["SHAD", new BasicGroundUnit(0, 0)], // Nighthawk (Disabled)
@@ -241,6 +243,7 @@ export const BUILDING_NAME_TO_RULES = new Map<string, AiBuildingRules>([
     ["FLAKT", new BasicGroundUnit(2, 2, 0.1, 0.3)], // Flak Trooper
     ["YURI", new BasicGroundUnit(1, 1, 1, 0)], // Yuri
     ["DOG", new BasicGroundUnit(1, 1, 0, 0)], // Soviet Attack Dog
+    ["TERROR", new BasicGroundUnit(2, 1, 0.5, 0)], // Terror Drone
     ["HTNK", new BasicGroundUnit(10, 3, 3, 0)], // Rhino Tank
     ["APOC", new BasicGroundUnit(6, 1, 5, 0)], // Apocalypse Tank
     ["HTK", new BasicGroundUnit(5, 2, 0.33, 1.5)], // Flak Track

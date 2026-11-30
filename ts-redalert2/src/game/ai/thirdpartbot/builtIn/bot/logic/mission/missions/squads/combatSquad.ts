@@ -176,10 +176,13 @@ export class CombatSquad implements Squad {
 
                 const committedDamage = new Map<number, number>();
                 const unitDataCache = new Map<number, UnitData | undefined>(nearbyHostiles.map(unit => [unit.id, unit]));
-                // F1 march cohesion: on the way to a distant objective the leading units wait for the body.
+                // F1 march cohesion: on the way to a distant objective the leading vanguard units wait for the vanguard body,
+                // never freezing the front line for newly spawned reinforcements far back at base.
                 const marchDistance = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(targetPoint);
-                const marchers = brutal && !this.defendArea && sp(game, context.player.name, 'assault.marchCohesion') === 1
+                const groundMarchers = brutal && !this.defendArea && sp(game, context.player.name, 'assault.marchCohesion') === 1
                     ? units.filter(unit => unit.zone !== ZoneType.Air) : [];
+                const minMarchDist = groundMarchers.length >= 3 ? Math.min(...groundMarchers.map(marchDistance)) : 0;
+                const marchers = groundMarchers.filter(unit => marchDistance(unit) <= minMarchDist + 28);
                 const marchMedian = marchers.length >= 3
                     ? marchers.map(marchDistance).sort((a, b) => a - b)[Math.floor(marchers.length / 2)] : undefined;
                 // F2 engagement spread: ground vehicles close on their targets abreast instead of in a column.

@@ -3,6 +3,7 @@ import { GameApi, GameMath, MovementZone, ObjectType, PlayerData, TechnoRules, U
 import { countCoreTanks, hasMatureEconomy, readStrategicSituation } from "../../strategy/nationalComposition";
 import type { GlobalThreat } from "../threat/threat";
 import { getAdjacencyTiles, getDefaultPlacementLocation } from "./buildingRules";
+import { getSpySatBuildingPriority } from "./brutalEconomyBoost";
 
 const RADARS = new Set(["GAAIRC", "AMRADR", "NARADR"]);
 const LABS = new Set(["GATECH", "NATECH"]);
@@ -29,6 +30,8 @@ export function getStrategicBuildingPriority(
     game: GameApi, player: PlayerData, option: TechnoRules, threat: GlobalThreat | null,
     committed = false,
 ): number | undefined {
+    const spySatPrio = getSpySatBuildingPriority(game, player, option, committed);
+    if (spySatPrio !== undefined) return spySatPrio;
     if (!RADARS.has(option.name) && !LABS.has(option.name) && !REFINERIES.has(option.name) && !SUPERWEAPONS.has(option.name) && option.name !== "GTGCAN") return undefined;
     const situation = readStrategicSituation(game, player);
     const { own, enemy, credits, harvesters, country } = situation;

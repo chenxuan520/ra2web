@@ -7,6 +7,7 @@ import { AttackMission, AttackMissionFactory } from "../logic/mission/missions/a
 import { DefenceMissionFactory } from "../logic/mission/missions/defenceMission";
 import { EngineerMissionFactory } from "../logic/mission/missions/engineerMission";
 import { ParaDropSupport } from "../logic/mission/missions/paraDropSupport";
+import { SuperWeaponSupport } from "../logic/mission/missions/superWeaponSupport";
 import { SneakCaptureMissionFactory } from "../logic/mission/missions/sneakCaptureMission";
 import { ensureBaseReserve } from "../logic/mission/missions/baseReserveMission";
 import { ensureInfantryHome } from "../logic/mission/missions/infantryHomeMission";
@@ -16,6 +17,10 @@ import { RadiationTransportFactory } from "../logic/mission/missions/radiationTr
 import { FieldArmyMission } from "../logic/mission/missions/fieldArmyMission";
 import { DogEscortMission } from "../logic/mission/missions/dogEscortMission";
 import { HarassmentMissionFactory } from "../logic/mission/missions/harassmentMission";
+import { ensurePerimeterScout } from "../logic/mission/missions/perimeterScoutMission";
+import { ensureAirStrikeWing } from "../logic/mission/missions/airStrikeMission";
+import { ensureTerrorDrone } from "../logic/mission/missions/terrorDroneMission";
+import { updateEnemyIntel } from "../logic/common/enemyIntel";
 import { SupabotContext } from "../logic/common/context";
 import { MissionController } from "../logic/mission/missionController";
 import { DebugLogger } from "../logic/common/utils";
@@ -110,6 +115,7 @@ export class DefaultStrategy implements Strategy {
     private defenceFactory = new DefenceMissionFactory();
     private engineerFactory = new EngineerMissionFactory();
     private paraDropSupport = new ParaDropSupport();
+    private superWeaponSupport = new SuperWeaponSupport();
     private sneakCaptureFactory = new SneakCaptureMissionFactory();
     private minerDefence = new MinerDefence();
     private fieldArmy?: FieldArmyMission;
@@ -118,10 +124,17 @@ export class DefaultStrategy implements Strategy {
     private radiationTransport = new RadiationTransportFactory();
 
     onAiUpdate(context: SupabotContext, missionController: MissionController, logger: DebugLogger) {
+        if (context.difficulty === "brutal") {
+            updateEnemyIntel(context.game, context.player.name);
+        }
         this.paraDropSupport.onAiUpdate(context);
+        this.superWeaponSupport.onAiUpdate(context);
         this.minerDefence.onAiUpdate(context);
+        ensurePerimeterScout(context, missionController, logger);
         ensureBaseReserve(context, missionController, logger);
         ensureInfantryHome(context, missionController, logger);
+        ensureAirStrikeWing(context, missionController, logger);
+        ensureTerrorDrone(context, missionController, logger);
         ensureRadiationGuard(context, missionController, logger);
         this.radiationTransport.maybeCreateMissions(context, missionController, logger);
         this.expansionFactory.maybeCreateMissions(context, missionController, logger);

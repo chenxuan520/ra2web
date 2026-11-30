@@ -11,6 +11,8 @@ import { DebugLogger } from "../../common/utils";
 import { Mission, releaseUnits, requestSpecificUnits, requestUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
+import { canEarlyRookiePressure, chooseBrutalStrategicObjective, getMemoryAdjustedEnemyCounts, shouldHoldTrickleAssault } from "./brutalAssaultBrain";
+import { isArmedEnemyStructure } from "../../common/enemyIntel";
 
 const location = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry);
 
@@ -80,10 +82,13 @@ export class FieldArmyMission extends Mission {
             else if (unit.name === "ZEP") ourPower += sp(game, player.name, 'assault.kirovPower');
             else if ((unit.type as any) === ObjectType.Infantry) ourPower += sp(game, player.name, 'assault.infantryPower');
         }
-        const enemyArmor = (s.enemy.vehicles ?? 0);
-        const enemyDefences = (s.enemy.defences ?? 0);
+        const adjustedEnemy = context.difficulty === "brutal"
+            ? getMemoryAdjustedEnemyCounts(game, player.name, s.enemy.vehicles ?? 0, s.enemy.defences ?? 0, s.enemy.aircraft ?? 0)
+            : { vehicles: s.enemy.vehicles ?? 0, defences: s.enemy.defences ?? 0, aircraft: s.enemy.aircraft ?? 0 };
+        const enemyArmor = adjustedEnemy.vehicles;
+        const enemyDefences = adjustedEnemy.defences;
         const enemyInfantry = (s.enemy.infantry ?? 0);
-        const enemyAircraft = (s.enemy.aircraft ?? 0);
+        const enemyAircraft = adjustedEnemy.aircraft;
         const lightDefences = tick >= sp(game, player.name, 'assault.lateGameTick') && armor.length >= sp(game, player.name, 'assault.lateAdvantageMinArmor') ? enemies.filter(enemy =>
             (enemy.type as any) === ObjectType.Building && (enemy.rules.primary || enemy.rules.secondary) &&
             ["GAPILL", "NALASR"].includes(enemy.name)).length : 0;
@@ -95,12 +100,17 @@ export class FieldArmyMission extends Mission {
         const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
         const minArmor = isLongMap ? (enemyArmor > sp(game, player.name, 'assault.longMapEnemyArmorCount') ? sp(game, player.name, 'assault.minArmorLongMapVsArmor') : sp(game, player.name, 'assault.minArmorShortMap')) : sp(game, player.name, 'assault.minArmorShortMap');
         const isLateGame = tick >= sp(game, player.name, 'assault.lateGameTick');
+        const earlyRookiePressure = context.difficulty === "brutal" &&
+            canEarlyRookiePressure(armor, enemies, enemyArmor, enemyDefences, enemyAircraft, incomingStrikeForce, homeThreats.length > 0);
         // Against heavy static defenses (2+ towers), require either siege weapons or decisive armor mass
         const defenseReady = !hasHeavyDefences || hasSiege || (armor.length >= Math.max(sp(game, player.name, 'assault.defenceArmorFloor'), enemyArmor + enemyDefences * sp(game, player.name, 'assault.defenseArmorFactor')) && forceRatio >= sp(game, player.name, 'assault.defenceForceRatio'));
         const lateArmorAdvantage = defenseReady && isLateGame && armor.length >= sp(game, player.name, 'assault.lateAdvantageMinArmor') && armor.length > enemyArmor &&
             enemyAircraft === 0 && enemyDefences === lightDefences && forceRatio >= sp(game, player.name, 'assault.lateAdvantageForceRatio') &&
             armor.every(unit => unit.hitPoints >= unit.maxHitPoints * sp(game, player.name, 'assault.lateAdvantageMinHpFraction'));
-        const canAssault = defenseReady && (
+        const holdTrickle = context.difficulty === "brutal" &&
+            !earlyRookiePressure &&
+            shouldHoldTrickleAssault(tick, s.harvesters, armor, enemies, enemyInfantry, air.length, hasSiege);
+        const canAssault = !holdTrickle && (earlyRookiePressure || (defenseReady && (
             lateArmorAdvantage || (enemyArmor === 0
                 ? armor.length >= minArmor && forceRatio >= sp(game, player.name, 'assault.emptyFieldForceRatio')
                 : armor.length >= sp(game, player.name, 'assault.assaultMinArmor') && (armor.length >= enemyArmor + sp(game, player.name, 'assault.assaultArmorLead') || armor.length >= sp(game, player.name, 'assault.assaultArmorCap')) && forceRatio >= sp(game, player.name, 'assault.assaultForceRatio')
@@ -110,7 +120,7 @@ export class FieldArmyMission extends Mission {
                 (isLateGame && armor.length >= sp(game, player.name, 'assault.opportunisticArmorCount') && armor.length > enemyArmor && enemyArmor <= sp(game, player.name, 'assault.opportunisticEnemyArmorCap')) ||
                 (!isLongMap && armor.length >= sp(game, player.name, 'assault.opportunisticArmorCount') && enemyArmor === 0 && targetDist <= sp(game, player.name, 'assault.earlyAssaultRadius'))
             ))
-        );
+        )));
         const infantryPush = openingInfantry && infantry.length >= this.plan!.minimumUnits && enemyArmor <= sp(game, player.name, 'assault.infantryPushEnemyArmorCap') && enemyAircraft === 0 && enemyDefences < sp(game, player.name, 'assault.infantryPushEnemyDefenseCount');
         if (canAssault || infantryPush ||
             air.length >= sp(game, player.name, 'assault.airAssaultCount') || units.some(unit => unit.name === "ZEP") || infantry.length >= sp(game, player.name, 'assault.infantryAssaultCount')) {
@@ -119,7 +129,7 @@ export class FieldArmyMission extends Mission {
         const outnumbered = enemyArmor > 0 && armor.length < Math.min(enemyArmor, sp(game, player.name, 'assault.retreatArmorCap'));
         const powerDeficit = enemyPower > sp(game, player.name, 'assault.retreatPowerFloor') && forceRatio < sp(game, player.name, 'assault.retreatForceRatio');
         const decimated = armor.length < (isLateGame ? sp(game, player.name, 'assault.decimatedLate') : (hasHeavyDefences ? sp(game, player.name, 'assault.decimatedVsHeavyDefence') : sp(game, player.name, 'assault.decimatedEarly')));
-        if (!infantryPush && (decimated || outnumbered || powerDeficit || (units.length < sp(game, player.name, 'assault.exhaustedArmyCount') && !air.length))) {
+        if (!infantryPush && !earlyRookiePressure && (decimated || outnumbered || powerDeficit || (units.length < sp(game, player.name, 'assault.exhaustedArmyCount') && !air.length))) {
             if (!air.length && !units.some(unit => unit.name === "ZEP")) {
                 this.attacking = false;
             }
@@ -166,11 +176,9 @@ export class FieldArmyMission extends Mission {
             } else {
                 const previous = enemies.find(enemy => enemy.id === this.targetId);
                 const prevDist = previous ? center.distanceTo(location(previous)) : Infinity;
-                const prevIsArmedDefense = previous && (previous.type as any) === ObjectType.Building &&
-                    (previous.rules.primary || previous.rules.secondary);
+                const prevIsArmedDefense = previous && isArmedEnemyStructure(previous);
                 const nearbyArmedDefense = enemies.find(enemy =>
-                    (enemy.type as any) === ObjectType.Building &&
-                    (enemy.rules.primary || enemy.rules.secondary) &&
+                    isArmedEnemyStructure(enemy) &&
                     center.distanceTo(location(enemy)) <= sp(game, player.name, 'assault.nearbyDefenseRadius')
                 );
                 const shouldRetarget = !previous ||
@@ -179,30 +187,17 @@ export class FieldArmyMission extends Mission {
                     ((previous.rules.type === ObjectType.Vehicle || (previous.type as any) === ObjectType.Vehicle) && !previous.rules.harvester && prevDist > sp(game, player.name, 'assault.chasingVehicleRadius') &&
                         enemies.some(e => (e.type as any) === ObjectType.Building && center.distanceTo(location(e)) <= sp(game, player.name, 'assault.nearbyDefenseRadius')));
 
-                const hasEnemyCombatants = enemies.some(e => (e.type as any) === ObjectType.Vehicle && e.rules.isSelectableCombatant && !e.rules.harvester);
-                const objective = (!shouldRetarget && previous) ? previous : enemies.map(enemy => {
-                    const isArmedDefense = (enemy.type as any) === ObjectType.Building &&
-                        (enemy.rules.primary || enemy.rules.secondary);
-                    const isCombatVehicle = (enemy.type as any) === ObjectType.Vehicle && enemy.rules.isSelectableCombatant && !enemy.rules.harvester;
-                    let value = isArmedDefense ? sp(game, player.name, 'assault.defenseTargetWeight')
-                        : enemy.rules.weaponsFactory ? sp(game, player.name, 'assault.factoryTargetWeight')
-                        : isCombatVehicle ? sp(game, player.name, 'assault.vehicleTargetWeight')
-                        : enemy.rules.constructionYard ? sp(game, player.name, 'assault.conyardTargetWeight')
-                        : enemy.rules.refinery ? sp(game, player.name, 'assault.refineryTargetWeight')
-                        : (!hasEnemyCombatants && (enemy.type as any) === ObjectType.Building) ? sp(game, player.name, 'assault.emptyFieldBuildingWeight')
-                        : enemy.rules.harvester ? sp(game, player.name, 'assault.harvesterTargetWeight')
-                        : (enemy.type as any) === ObjectType.Building ? sp(game, player.name, 'assault.buildingTargetWeight')
-                        : sp(game, player.name, 'assault.otherTargetWeight');
-                    value -= center.distanceTo(location(enemy)) * sp(game, player.name, 'assault.targetDistancePenaltyFactor');
-                    return { enemy, value };
-                }).sort((a, b) => b.value - a.value || a.enemy.id - b.enemy.id)[0]?.enemy;
-                if (objective) {
-                    this.targetId = objective.id;
-                    this.attackArea = location(objective);
-                    if ((objective.type as any) === ObjectType.Building || objective.rules.constructionYard || objective.rules.refinery || objective.rules.weaponsFactory) {
-                        this.lastEnemyLocation = location(objective);
+                const chosen = (!shouldRetarget && previous)
+                    ? { targetId: previous.id, location: location(previous), isStructure: (previous.type as any) === ObjectType.Building || Boolean(previous.rules.constructionYard || previous.rules.refinery || previous.rules.weaponsFactory) }
+                    : chooseBrutalStrategicObjective(game, player.name, center, enemies, hasSiege, forceRatio);
+
+                if (chosen) {
+                    this.targetId = chosen.targetId;
+                    this.attackArea = chosen.location;
+                    if (chosen.isStructure) {
+                        this.lastEnemyLocation = chosen.location;
                     } else {
-                        this.lastEnemyLocation ??= location(objective);
+                        this.lastEnemyLocation ??= chosen.location;
                     }
                 } else if (this.lastEnemyLocation && center.distanceTo(this.lastEnemyLocation) > sp(game, player.name, 'assault.lastEnemyArrivalRadius')) {
                     this.attackArea = this.lastEnemyLocation;
@@ -251,7 +246,7 @@ export class FieldArmyMission extends Mission {
         // caps ordinary infantry; this low request cannot borrow the locked reserve.
         const assigned = new Set(this.controller.getMissions().flatMap(mission => mission.getUnitIds()));
         const free = game.getVisibleUnits(player.name, "self", rules => rules.isSelectableCombatant && !rules.harvester &&
-            !["DESO", "DOG", "ADOG"].includes(rules.name) &&
+            !["DESO", "DOG", "ADOG", "TERROR", "BEAG", "ORCA"].includes(rules.name) &&
             (rules.name !== "E1" || (s.own.E1 ?? 0) > sp(game, player.name, 'defense.freeGiReserveCount')) &&
             (rules.name !== "E2" || (!mobileRoles && (s.own.E2 ?? 0) > conscripts.reserve)))
             .filter(id => !assigned.has(id));

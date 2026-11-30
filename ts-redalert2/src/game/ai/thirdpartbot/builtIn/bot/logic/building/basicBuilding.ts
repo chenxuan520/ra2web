@@ -1,6 +1,7 @@
 import { GameApi, PlayerData, TechnoRules, Tile, Vector2 } from "../../../game-api";
 import { AiBuildingRules, getDefaultPlacementLocation, numBuildingsOwnedOfType } from "./buildingRules";
 import { GlobalThreat } from "../threat/threat";
+import { getBrutalStretchPlacement } from "./baseStretchPlacement";
 
 export class BasicBuilding implements AiBuildingRules {
     constructor(
@@ -13,7 +14,11 @@ export class BasicBuilding implements AiBuildingRules {
         game: GameApi,
         playerData: PlayerData,
         technoRules: TechnoRules,
+        difficulty?: "normal" | "brutal",
     ): { rx: number; ry: number } | undefined {
+        if (difficulty === "brutal") {
+            return getBrutalStretchPlacement(game, playerData, technoRules);
+        }
         // Prefer spawning close to conyard
         const conyardVectors = game
             .getVisibleUnits(playerData.name, "self", (r) => r.constructionYard)
