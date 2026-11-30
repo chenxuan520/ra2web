@@ -1,6 +1,6 @@
 import { sp } from "../../../strategy/params";
 import { GameApi, ObjectType, SpeedType, UnitData, Vector2, ZoneType } from "../../../../game-api";
-import { estimatedDefenseRange, getRememberedUnseenEnemyCounts, isArmedEnemyStructure } from "../../common/enemyIntel";
+import { estimatedDefenseRange, getRememberedUnseenEnemyCounts, isArmedEnemyStructure, updateEnemyIntel } from "../../common/enemyIntel";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
@@ -71,6 +71,8 @@ export function shouldHoldTrickleAssault(
     enemyInfantry: number,
     airCount: number,
     hasSiege: boolean,
+    _game?: GameApi,
+    _playerName?: string,
 ): boolean {
     const armorCount = armor.length;
     if (enemyInfantry >= 8 && armorCount < 6 && !hasSiege) return true;
@@ -80,7 +82,7 @@ export function shouldHoldTrickleAssault(
     // Grizzly (MTNK: 300HP, 65dmg) loses 1v1 to Rhino (HTNK: 400HP, 90dmg). Require numerical/air/siege lead!
     const grizzlies = armor.filter((u) => u.name === "MTNK").length;
     const enemyRhinos = enemies.filter((e) => e.name === "HTNK" || e.name === "APOC").length;
-    if (grizzlies > 0 && grizzlies === armorCount && enemyRhinos >= 3 && !hasSiege && airCount < 2 && armorCount < enemyRhinos + 3) {
+    if (grizzlies > 0 && grizzlies === armorCount && enemyRhinos >= 3 && !hasSiege && airCount < 2 && armorCount < 6 && armorCount < enemyRhinos + 3) {
         return true;
     }
     return false;
@@ -116,9 +118,14 @@ export function shouldAllowBrutalSupportRequest(
     factories: number,
     core: number,
     harvesters: number,
+    credits = 0,
 ): boolean {
     if (name === "ZEP") {
         return factories >= 1 && core >= 4 && harvesters >= 3;
+    }
+    // Never dilute Soviet fast Rhino Flood (`HTNK`, speed 6) with slow kited `APOC` or interceptable `V3`!
+    if (name === "V3" || name === "APOC") {
+        return credits >= 3500 && core >= 14;
     }
     return true;
 }
@@ -131,8 +138,8 @@ export function getBrutalFirstKirovPriority(): number {
     return 68;
 }
 
-export function getBrutalGiReserveFloor(): number {
-    return 2;
+export function getBrutalEffectiveGiFloor(armorCount: number, defaultReserve: number): number {
+    return armorCount >= 1 ? 2 : defaultReserve;
 }
 
 /**
@@ -151,7 +158,7 @@ export function isPassableGroundSearchTile(game: GameApi, tile: any, center: Vec
                 SpeedType.Track,
                 { tile: originTile, onBridge: false },
                 { tile, onBridge: false },
-                { bestEffort: false, maxExpandedNodes: 1500 },
+                { bestEffort: false, maxExpandedNodes: 4096 },
             );
             return path.some((n) => n.tile.rx === tile.rx && n.tile.ry === tile.ry);
         }

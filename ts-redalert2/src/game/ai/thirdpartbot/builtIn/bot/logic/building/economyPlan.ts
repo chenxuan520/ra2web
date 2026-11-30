@@ -2,7 +2,7 @@ import { sp } from "../../strategy/params";
 import { GameApi, ObjectType, PlayerData, TechnoRules, UnitData } from "../../../game-api";
 import { readStrategicSituation } from "../../strategy/nationalComposition";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
-import { getLateWarFloatingFactoryPriority, getProactivePowerPriority, isConfirmedPassiveOpponent, shouldDeferTechForPassiveBoom } from "./brutalEconomyBoost";
+import { getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getLateWarFloatingFactoryPriority, getProactivePowerPriority, isConfirmedPassiveOpponent, shouldDeferTechForPassiveBoom } from "./brutalEconomyBoost";
 
 const lastDefenseBuiltTick = new WeakMap<GameApi, Map<string, number>>();
 
@@ -40,6 +40,9 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
                     (unit.tile.rx - player.startLocation.x) ** 2 + (unit.tile.ry - player.startLocation.y) ** 2 <= sp(game, player.name, 'economy.secondRefineryIntruderRadius') ** 2);
             if (intruders.length >= sp(game, player.name, 'economy.secondRefineryIntruderCount')) return 0;
         }
+        const curArmor = (s.own.MTNK ?? 0) + (s.own.HTNK ?? 0) + (s.own.MGTK ?? 0) + (s.own.APOC ?? 0) + (s.own.SREF ?? 0);
+        const thirdRefBoost = getBrutalThirdRefineryBoost(game, refineries, factories, s.harvesters, curArmor, s.credits, committed);
+        if (thirdRefBoost !== undefined) return thirdRefBoost;
         const passiveRefineryBoom = isConfirmedPassiveOpponent(game, player) && s.harvesters >= refineries;
         return refineries < sp(game, player.name, 'economy.maxRefineries') && (passiveRefineryBoom || s.harvesters >= refineries * sp(game, player.name, 'economy.harvestersPerRefinery')) ? sp(game, player.name, 'economy.extraRefineryPriority') : 0;
     }
@@ -52,6 +55,8 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
         return committed || !groundFirst ? sp(game, player.name, 'economy.openingAlliedRadarPriority') : 0;
     }
     const armor = (s.own.MTNK ?? 0) + (s.own.HTNK ?? 0) + (s.own.MGTK ?? 0) + (s.own.APOC ?? 0) + (s.own.SREF ?? 0);
+    const midLateRadar = getBrutalMidLateRadarPriority(game, player, rules.name, count, refineries, factories, s.harvesters, armor, s.credits, committed);
+    if (midLateRadar !== undefined) return midLateRadar;
     if (rules.name === "NARADR") {
         if (s.country === "Russians" && (refineries < sp(game, player.name, 'economy.russianRadarMinRefineries') || armor < sp(game, player.name, 'economy.russianRadarMinArmor') || s.credits < sp(game, player.name, 'economy.russianRadarMinCredits'))) return 0;
         if (!count && s.harvesters >= sp(game, player.name, 'economy.radarMinHarvesters') && armor >= sp(game, player.name, 'economy.radarMinArmor')) return sp(game, player.name, 'economy.radarPriority');

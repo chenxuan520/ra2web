@@ -118,6 +118,8 @@ export function getHighScalingMinerPriority(
         if (miners === 6 && refineries >= 3) return 76;
     }
 
+    // Break bank-float deadlock when a harvester was lost while core < 4!
+    if (miners === 2 && refineries >= 2 && playerData.credits >= 2000) return 82;
     if (miners === 4 && refineries >= 2 && (core >= 7 || (core >= 5 && richCash))) return 72;
     if (miners === 5 && refineries >= 3 && (core >= 9 || (core >= 6 && richCash))) return 66;
     return 0;
@@ -151,17 +153,19 @@ export function getLateWarFloatingFactoryPriority(
     harvesters: number,
     credits: number,
 ): number | undefined {
+    if (factories === 1 && refineries >= 2 && harvesters >= 2 && credits >= 2400 && game.getCurrentTick() >= 6600) {
+        return 64;
+    }
     if (game.getCurrentTick() < 10800 || credits < 2600) return undefined;
-    if (factories === 1 && refineries >= 2 && harvesters >= 3) return 62;
-    if (factories === 2 && refineries >= 2 && harvesters >= 4 && credits >= 3200) return 58;
+    if (factories === 1 && refineries >= 2 && harvesters >= 2) return 64;
+    if (factories === 2 && refineries >= 2 && harvesters >= 3 && credits >= 3000) return 58;
     return undefined;
 }
 
 /**
  * Allied Combined-Arms Deployed-GI (`E1`) Escort from the otherwise idle Barracks queue:
- * Only activates after War Factory + 2 Refineries + >= 3 core tanks exist (`tick >= 4800`, `credits >= 500`),
- * so opening economy and tank production are 100% untouched.
- * Deployed GIs deal continuous Para-MG anti-tank/anti-infantry DPS and absorb 4-5 AP tank shells for $200!
+ * Activates after War Factory + 2 Refineries + >= 3 core tanks exist (`tick >= 4800`, `credits >= 500`),
+ * giving Grizzlies Para-MG anti-tank DPS and 4-5 shot AP shell absorption without using War Factory time!
  */
 export function getAlliedGiSupportRequest(
     game: GameApi,
@@ -184,6 +188,95 @@ export function getAlliedGiSupportRequest(
     const cap = s.credits >= 1400 && core >= 5 ? 7 : 5;
     if ((s.own.E1 ?? 0) < cap) {
         return { name: "E1", priority: 62 };
+    }
+    return undefined;
+}
+
+/**
+ * Soviet Pure-Rhino Tech Discipline & Safe Funded Allied Radar Unlock:
+ * - Prevents duplicate Repair Depots (`NADEPT`/`GADEPT` > 1 wasted $1600+ and caused low-power slowdowns!).
+ * - Defers `NATECH` ($2000) unless overflowing with >= $3200 cash so Soviets pump uninterrupted `HTNK` Rhino Flood!
+ * - Unlocks Allied `AMRADR`/`GAAIRC` once safely funded (`tick >= 7200, harvesters >= 3, armor >= 5, credits >= 1100`)
+ *   so short-map early tank clashes are never starved!
+ */
+export function getBrutalMidLateRadarPriority(
+    game: GameApi,
+    player: PlayerData,
+    ruleName: string,
+    count: number,
+    refineries: number,
+    factories: number,
+    harvesters: number,
+    armor: number,
+    credits: number,
+    committed: boolean,
+): number | undefined {
+    if (ruleName === "GADEPT" || ruleName === "NADEPT") {
+        if (count >= 1) return 0;
+        return undefined;
+    }
+    if (ruleName === "NATECH") {
+        if (count > 0) return 0;
+        if (!committed && credits < 3200) return 0;
+        return undefined;
+    }
+    const country = player.country?.name ?? "";
+    const tick = game.getCurrentTick();
+    // Korea (`Alliance`) Black Eagle (`BEAG`) & France (`French`) Grand Cannon (`GTGCAN`) national superpower unlocks!
+    if (ruleName === "GAAIRC" && (country === "Alliance" || country === "French")) {
+        if (count > 0) return 0;
+        if (
+            !player.power?.isLowPower &&
+            tick >= 4800 &&
+            refineries >= 2 &&
+            factories >= 1 &&
+            harvesters >= 2 &&
+            armor >= 3 &&
+            (committed || credits >= 600)
+        ) {
+            return committed ? 46 : 42;
+        }
+    }
+    if (ruleName === "GTGCAN" && country === "French") {
+        if (count >= 2) return 0;
+        const s = readStrategicSituation(game, player);
+        const powerNeeded = 100;
+        const hasPower = (player.power?.total ?? 0) - (player.power?.drain ?? 0) >= powerNeeded && !player.power?.isLowPower;
+        if (
+            count === 0 &&
+            tick >= 6300 &&
+            refineries >= 2 &&
+            factories >= 1 &&
+            harvesters >= 2 &&
+            armor >= 3 &&
+            s.enemy.vehicles >= 2 &&
+            hasPower &&
+            (committed || credits >= 900)
+        ) {
+            return committed ? 48 : 44;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Protracted-war 3rd Refinery + Free 5th Harvester Stretch Expansion:
+ * Once dual War Factories, 4 Harvesters, and 5+ Tanks are established (`tick >= 8400`, `credits >= 1200`),
+ * elevates the 3rd Refinery priority from 18 to 48 so the AI stretches onto secondary ore before home ore depletes!
+ */
+export function getBrutalThirdRefineryBoost(
+    game: GameApi,
+    refineries: number,
+    factories: number,
+    harvesters: number,
+    armor: number,
+    credits: number,
+    committed: boolean,
+): number | undefined {
+    if (refineries !== 2 || game.getCurrentTick() < 8400) return undefined;
+    if (committed) return 48;
+    if (factories >= 2 && harvesters >= 4 && armor >= 5 && credits >= 1200) {
+        return 48;
     }
     return undefined;
 }
@@ -282,17 +375,19 @@ export function getTechHeavyVehicleRequest(
         rememberedBuildings.some((b) => ["GTGCAN", "TESLA", "ATESLA"].includes(b.name)) ||
         rememberedBuildings.filter((b) => b.isArmedDefense).length >= 2;
 
-    if (availSet.has("SREF") && (s.own.SREF ?? 0) < (hasHeavyEnemyTowers ? 6 : 5)) {
+    const lateWar = game.getCurrentTick() >= 12000 && s.harvesters >= 4;
+    // Allied T3 (`SREF` Prism Tank, `MGTK` Mirage Tank) are high-efficiency PvP powerhouses:
+    if (availSet.has("SREF") && (s.own.SREF ?? 0) < (lateWar ? 7 : hasHeavyEnemyTowers ? 6 : 5)) {
         return { name: "SREF", priority: hasHeavyEnemyTowers ? 82 : 78 };
     }
-    if (availSet.has("V3") && (s.enemy.defences >= 1 || hasHeavyEnemyTowers) && (s.own.V3 ?? 0) < (hasHeavyEnemyTowers ? 3 : 2) && basicTanks >= 4) {
-        return { name: "V3", priority: hasHeavyEnemyTowers ? 82 : 74 };
+    if (availSet.has("MGTK") && (s.own.MGTK ?? 0) < (lateWar ? 4 : 3) && basicTanks >= 5) {
+        return { name: "MGTK", priority: 74 };
     }
-    if (availSet.has("MGTK") && (s.own.MGTK ?? 0) < 3 && basicTanks >= 6) {
-        return { name: "MGTK", priority: 72 };
-    }
-    if (availSet.has("APOC") && (s.own.APOC ?? 0) < 4) {
-        return { name: "APOC", priority: 78 };
+    // Soviet PvP discipline: NEVER waste War Factory time/credits on slow, easily-kited `APOC` ($1750, speed 4)
+    // or interceptable `V3` rockets ($800, 150 HP) unless already fielding 14+ Rhinos with >= $3500 surplus cash!
+    // Pure fast `HTNK` Rhino Flood (`犀牛海`, speed 6) + `HTK` Flak Track (`speed 8`) dominates land warfare!
+    if (s.credits >= 3500 && basicTanks >= 14 && availSet.has("APOC") && (s.own.APOC ?? 0) < 2) {
+        return { name: "APOC", priority: 64 };
     }
     return undefined;
 }

@@ -40,7 +40,7 @@ export function findBaseThreat(context: SupabotContext): Vector2 | undefined {
 
 export function raidTargetIsSafe(target: UnitData, raiders: UnitData[], enemies: UnitData[], game?: GameApi): boolean {
     if (!raiders.length || !isLivingUnit(target) || target.zone === ZoneType.Air ||
-        !(target.rules.harvester || ((target.type as any) === ObjectType.Building && (target.rules.refinery || target.rules.power > 0)))) return false;
+        !(target.rules.harvester || ((target.type as any) === ObjectType.Building && (target.rules.refinery || target.rules.power > 0 || (target.rules.produceCashAmount ?? 0) > 0)))) return false;
     if (!raiders.some(raider => getCombatWeapon(raider, target, false, game))) return false;
     const targetPoint = new Vector2(target.tile.rx, target.tile.ry);
     let guards = 0;
@@ -94,10 +94,11 @@ export function selectRaidTarget(context: SupabotContext, raiders: UnitData[], m
             : Infinity;
         // Priority bonuses for scouted enemy weak points (unfortified nodes outside static defence range)
         const isIsolatedHarvester = target.rules.harvester && distToDefense >= 15;
+        const isExposedOil = (target.rules.produceCashAmount ?? 0) > 0 && distToDefense >= 15;
         const isExposedRefinery = target.rules.refinery && distToDefense >= 15;
         const isExposedPower = (target.rules.power ?? 0) > 0 && distToDefense >= 15;
-        const weakPointBonus = isIsolatedHarvester ? 1000 : isExposedRefinery ? 800 : isExposedPower ? 600 : 0;
-        const baseScore = target.rules.harvester ? 2000 : target.rules.refinery ? 1200 : 500;
+        const weakPointBonus = isIsolatedHarvester ? 1000 : isExposedOil ? 900 : isExposedRefinery ? 800 : isExposedPower ? 600 : 0;
+        const baseScore = target.rules.harvester ? 2000 : (target.rules.produceCashAmount ?? 0) > 0 ? 1500 : target.rules.refinery ? 1200 : 500;
         return {
             target,
             score: baseScore + weakPointBonus + (1 - (estimatedHealthRatio(target, context.game) ?? 1)) * 100 - center.distanceTo(point),

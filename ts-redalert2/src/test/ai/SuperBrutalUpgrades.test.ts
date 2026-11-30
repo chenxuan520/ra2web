@@ -16,11 +16,26 @@ import {
 import { getBrutalRefineryPlacement, getBrutalStretchPlacement } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/baseStretchPlacement";
 import { distributeBrutalMiners } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/minerDistribution";
 import { isArmedEnemyStructure, updateEnemyIntel } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/enemyIntel";
-import { chooseBrutalStrategicObjective, getMemoryAdjustedEnemyCounts } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/brutalAssaultBrain";
+import {
+    canCleanupCrippledEnemy,
+    chooseBrutalStrategicObjective,
+    getMemoryAdjustedEnemyCounts,
+    isPassableGroundSearchTile,
+    shouldAllowBrutalSupportRequest,
+    shouldHoldTrickleAssault,
+    shouldKeepBrutalAirAssaultWhenDecimated,
+} from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/brutalAssaultBrain";
 import { SuperWeaponSupport } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/superWeaponSupport";
 import { AirStrikeMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/airStrikeMission";
-import { shouldHoldTrickleAssault } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/brutalAssaultBrain";
-import { getTechHeavyVehicleRequest } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/brutalEconomyBoost";
+import { VehicleRepairMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/vehicleRepairMission";
+import {
+    getAlliedGiSupportRequest,
+    getBrutalMidLateRadarPriority,
+    getBrutalThirdRefineryBoost,
+    getTechHeavyVehicleRequest,
+} from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/brutalEconomyBoost";
+import { chooseTacticalTarget } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/tacticalTargeting";
+import { raidTargetIsSafe } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/strategicTargets";
 import { ActionBatcher } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher";
 import { CombatSquad } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/combatSquad";
 import { MissionController } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
@@ -476,5 +491,225 @@ describe("Super-Brutal AI upgrades", () => {
         batcher.resolve({ orderUnits: (...args: any[]) => orders.push(args) } as any);
 
         expect(orders).toContainEqual([[2], OrderType.Dock, 90]);
+    });
+
+    test("V1: single-air-unit regroup, depleted-ore migration, and late-war crippled-enemy cleanup", () => {
+        // 1 Rocketeer facing 4 enemy tanks must NOT block decimated ground regroup, while 2+ Rocketeers continue pressing
+        expect(shouldKeepBrutalAirAssaultWhenDecimated(1, 0, 4)).toBe(false);
+        expect(shouldKeepBrutalAirAssaultWhenDecimated(0, 1, 4)).toBe(false);
+        expect(shouldKeepBrutalAirAssaultWhenDecimated(2, 0, 4)).toBe(true);
+
+        // Late-game cleanup finishes a 0-armor, 0-defense crippled opponent with 2 surviving tanks, but never early or into towers
+        const loneFactory: any = { id: 77, type: ObjectType.Building, rules: { type: ObjectType.Building } };
+        expect(canCleanupCrippledEnemy(15000, 2, 0, 0, 0, [loneFactory])).toBe(true);
+        expect(canCleanupCrippledEnemy(8000, 2, 0, 0, 0, [loneFactory])).toBe(false);
+        expect(canCleanupCrippledEnemy(15000, 2, 0, 1, 0, [loneFactory])).toBe(false);
+
+        // Depleted-ore migration guides an idle empty miner at tick >= 6000 to a distant unserved ore patch
+        const actions = { orderUnits: mock(() => {}) };
+        const distantOre = [{ tile: { rx: 38, ry: 0, z: 0 }, ore: 25, gems: 0 }];
+        const idleMiner: any = {
+            id: 5,
+            name: "HARV",
+            owner: "bot",
+            type: ObjectType.Vehicle,
+            tile: { rx: 6, ry: 0, z: 0 },
+            hitPoints: 1000,
+            maxHitPoints: 1000,
+            isIdle: true,
+            harvestedOre: 0,
+            harvestedGems: 0,
+            onBridge: false,
+            rules: { name: "HARV", harvester: true, speedType: SpeedType.Track },
+        };
+        const ref: any = { id: 10, owner: "bot", tile: { rx: 0, ry: 0, z: 0 }, rules: { refinery: true } };
+        const game: any = {
+            getCurrentTick: () => 8000,
+            getPlayerData: () => ({ name: "bot", startLocation: new Vector2(0, 0) }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? [] : [idleMiner, ref].filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: (id: number) => [idleMiner, ref].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [idleMiner, ref].find((u) => u.id === id),
+            mapApi: {
+                getAllTilesResourceData: () => distantOre,
+                isVisibleTile: () => true,
+                getTileResourceData: () => ({ ore: 0, gems: 0 }),
+                findPath: (_s: any, start: any, end: any) => [end, start],
+            },
+        };
+        distributeBrutalMiners(game, "bot", actions, [idleMiner], [], new Map());
+        expect(actions.orderUnits).toHaveBeenCalledWith([5], OrderType.Gather, 38, 0);
+    });
+
+    test("V2: home-only VehicleRepairMission heals nearby wounded veterans without yanking distant frontline tanks, and shroud search rejects water", () => {
+        const depot: any = {
+            id: 100,
+            name: "NADEPT",
+            owner: "bot",
+            type: ObjectType.Building,
+            hitPoints: 800,
+            maxHitPoints: 800,
+            tile: { rx: 10, ry: 10 },
+            rules: { name: "NADEPT", type: ObjectType.Building },
+        };
+        const mkTank = (id: number, hp: number, rx: number, vet = 0): any => ({
+            id,
+            name: "HTNK",
+            owner: "bot",
+            type: ObjectType.Vehicle,
+            zone: ZoneType.Ground,
+            hitPoints: hp,
+            maxHitPoints: 400,
+            veteranLevel: vet,
+            canMove: true,
+            isIdle: true,
+            isFiring: false,
+            isWarpedOut: false,
+            tile: { rx, ry: 10 },
+            rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true },
+        });
+        const healthyTanks = [mkTank(1, 400, 30), mkTank(2, 400, 31), mkTank(3, 400, 32), mkTank(4, 400, 33)];
+        const homeWoundedVet = mkTank(5, 140, 16, 1); // within 6 tiles of depot (< 18)
+        const distantFrontlineWounded = mkTank(6, 100, 45, 2); // 35 tiles away (> 18) -> never yanked!
+        const allUnits = [depot, ...healthyTanks, homeWoundedVet, distantFrontlineWounded];
+
+        const game: any = {
+            getCurrentTick: () => 9500,
+            getPlayerData: () => ({ name: "bot", credits: 800, power: { isLowPower: false } }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? [] : allUnits.filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: (id: number) => allUnits.find((u) => u.id === id),
+        };
+        const repairMission = new VehicleRepairMission(() => {});
+        const batcher = new ActionBatcher();
+        const claimAction = repairMission._onAiUpdate({
+            difficulty: "brutal",
+            game,
+            actionBatcher: batcher,
+            player: { name: "bot" },
+        } as any);
+        // Claims ONLY home wounded tank #5, never distant frontline tank #6
+        expect(claimAction).toEqual({ type: "requestSpecific", unitIds: [5], priority: 82 });
+
+        // Once tank #5 is healed to >= 92% HP, it is released back to the field army
+        repairMission.addUnit(5);
+        homeWoundedVet.hitPoints = 385;
+        const releaseAction = repairMission._onAiUpdate({
+            difficulty: "brutal",
+            game,
+            actionBatcher: batcher,
+            player: { name: "bot" },
+        } as any);
+        expect(releaseAction).toEqual({ type: "releaseUnits", unitIds: [5] });
+
+        // Passable shroud search rejects water/cliff tiles
+        const waterGame: any = {
+            mapApi: {
+                getTile: (rx: number, ry: number) => ({ rx, ry }),
+                isPassableTile: (t: any) => t.rx < 50,
+                findPath: (_s: any, start: any, end: any) => (end.tile.rx < 50 ? [end, start] : []),
+            },
+        };
+        expect(isPassableGroundSearchTile(waterGame, { rx: 60, ry: 10 }, new Vector2(10, 10))).toBe(false);
+        expect(isPassableGroundSearchTile(waterGame, { rx: 20, ry: 10 }, new Vector2(10, 10))).toBe(true);
+    });
+
+    test("V3: Soviet Pure-Rhino discipline blocks V3/APOC traps, national superpowers unlock cleanly, veteran tanks get focus-fired, and Oil Derricks are raidable", () => {
+        const sovietUnits: any[] = [
+            ...[1, 2, 3].map((id) => ({ id, name: "HARV", rules: { name: "HARV", harvester: true } })),
+            ...[10, 11, 12, 13, 14, 15].map((id) => ({ id, name: "HTNK", rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true } })),
+        ];
+        const sovietGame: any = {
+            getCurrentTick: () => 9500,
+            getPlayers: () => ["bot", "enemy"],
+            areAlliedPlayers: () => false,
+            getPlayerData: (n: string) => ({ name: n, credits: 1400, country: { name: "Russians" }, isCombatant: true }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? [] : sovietUnits.filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: (id: number) => sovietUnits.find((u) => u.id === id),
+            mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry }), isVisibleTile: () => true },
+        };
+        // Below $3500 + 14 Rhinos, Soviet refuses slow V3 / APOC traps so 100% of funds pump fast Rhinos
+        expect(
+            getTechHeavyVehicleRequest(sovietGame, sovietGame.getPlayerData("bot"), [{ name: "APOC" } as any, { name: "V3" } as any]),
+        ).toBeUndefined();
+        expect(shouldAllowBrutalSupportRequest("APOC", 2, 8, 3, 1400)).toBe(false);
+        expect(shouldAllowBrutalSupportRequest("V3", 2, 8, 3, 1400)).toBe(false);
+        expect(shouldAllowBrutalSupportRequest("APOC", 2, 15, 4, 3800)).toBe(true);
+
+        // Duplicate Repair Depot is strictly blocked (count >= 1 -> 0), and 3rd Refinery boosts in protracted war
+        expect(getBrutalMidLateRadarPriority(sovietGame, sovietGame.getPlayerData("bot"), "NADEPT", 1, 2, 2, 3, 6, 3000, false)).toBe(0);
+        expect(getBrutalThirdRefineryBoost(sovietGame, 2, 2, 4, 6, 1500, false)).toBe(48);
+        expect(getBrutalThirdRefineryBoost({ getCurrentTick: () => 5000 } as any, 2, 2, 4, 6, 1500, false)).toBeUndefined();
+
+        // Korea (`Alliance`) unlocks Airforce Command (`GAAIRC`) once 2 refineries + 3 tanks exist
+        const koreaPlayer: any = { name: "bot", country: { name: "Alliance" }, power: { isLowPower: false } };
+        expect(getBrutalMidLateRadarPriority(sovietGame, koreaPlayer, "GAAIRC", 0, 2, 1, 2, 3, 700, false)).toBe(42);
+
+        // Veteran tank focus-fire prefers an equally positioned Elite/Veteran tank over a Rookie tank
+        const mkCombatTank = (id: number, vet: number): any => ({
+            id,
+            name: "HTNK",
+            owner: id === 1 ? "bot" : "enemy",
+            type: ObjectType.Vehicle,
+            zone: ZoneType.Ground,
+            veteranLevel: vet,
+            hitPoints: 400,
+            maxHitPoints: 400,
+            tile: { rx: id === 1 ? 0 : 5, ry: 0 },
+            rules: { name: "HTNK", type: ObjectType.Vehicle, armor: 0, primary: "120mm", isSelectableCombatant: true },
+            primaryWeapon: {
+                maxRange: 5.75,
+                minRange: 0,
+                cooldownTicks: 0,
+                rules: { damage: 90, rof: 60, burst: 1 },
+                projectileRules: { isAntiGround: true },
+                warheadRules: { verses: new Map([[0, 1]]) },
+            },
+        });
+        const attacker = mkCombatTank(1, 0);
+        const rookieEnemy = mkCombatTank(2, 0);
+        const eliteEnemy = mkCombatTank(3, 2);
+        expect(chooseTacticalTarget(attacker, [rookieEnemy, eliteEnemy], new Map())?.id).toBe(eliteEnemy.id);
+
+        // Allied GI combined-arms support activates after War Factory + 2 Refineries + >= 3 core tanks
+        const alliedOwned: any[] = [
+            { name: "GAWEAP", rules: { name: "GAWEAP", weaponsFactory: true } },
+            { name: "GAREFN", rules: { name: "GAREFN", refinery: true } },
+            { name: "GAREFN", rules: { name: "GAREFN", refinery: true } },
+            { name: "CMIN", rules: { name: "CMIN", harvester: true } },
+            { name: "CMIN", rules: { name: "CMIN", harvester: true } },
+            { name: "MTNK", rules: { name: "MTNK" } },
+            { name: "MTNK", rules: { name: "MTNK" } },
+            { name: "MTNK", rules: { name: "MTNK" } },
+        ];
+        const enemyTank: any = { id: 99, name: "HTNK", owner: "enemy", type: ObjectType.Vehicle, tile: { rx: 40, ry: 40 }, rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true } };
+        const alliedGame: any = {
+            getCurrentTick: () => 6000,
+            getPlayers: () => ["bot", "enemy"],
+            areAlliedPlayers: () => false,
+            getPlayerData: (n: string) => ({ name: n, credits: 800, country: { name: "Americans" }, isCombatant: true }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? (pred(enemyTank.rules) ? [99] : []) : alliedOwned.filter((u) => pred(u.rules)).map((_, i) => i + 1),
+            getUnitData: () => enemyTank,
+            mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry }), isVisibleTile: () => true },
+        };
+        expect(getAlliedGiSupportRequest(alliedGame, alliedGame.getPlayerData("bot"), [{ name: "E1" } as any])).toEqual({
+            name: "E1",
+            priority: 62,
+        });
+
+        // Unprotected enemy Tech Oil Derrick (`CAOILD`, produceCashAmount > 0) is a valid raid target
+        const oilDerrick: any = {
+            id: 88,
+            name: "CAOILD",
+            owner: "enemy",
+            type: ObjectType.Building,
+            hitPoints: 500,
+            maxHitPoints: 500,
+            tile: { rx: 30, ry: 30 },
+            rules: { name: "CAOILD", type: ObjectType.Building, armor: 0, produceCashAmount: 20 },
+        };
+        expect(raidTargetIsSafe(oilDerrick, [attacker], [oilDerrick])).toBe(true);
     });
 });

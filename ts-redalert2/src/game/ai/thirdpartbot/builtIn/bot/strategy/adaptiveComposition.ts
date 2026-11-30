@@ -22,10 +22,10 @@ export function selectAdaptiveComposition(
     const land = threat?.totalOffensiveLandThreat ?? 0;
     const staticDefence = threat?.totalDefensiveThreat ?? 0;
     const needsAntiAir = air > 0 && air * 1.3 > antiAir;
-    // A tank-heavy opening keeps pressure on income. Siege only comes with
-    // evidence of fortifications, and never sacrifices the escort to build it.
-    const siege = !needsAntiAir && staticDefence > Math.max(2, land * 0.75)
-        ? choose(allied ? "alliedArtillery" : "sovietArtillery")
+    // A tank-heavy opening keeps pressure on income. Allied Prism (`alliedArtillery`) is elite,
+    // whereas Soviet `V3` (`sovietArtillery`) is slow/interceptable and loses to pure Rhino mobility!
+    const siege = !needsAntiAir && allied && staticDefence > Math.max(2, land * 0.75)
+        ? choose("alliedArtillery")
         : undefined;
     const selected = siege ?? core;
     const composition = { ...compositions[selected].composition };

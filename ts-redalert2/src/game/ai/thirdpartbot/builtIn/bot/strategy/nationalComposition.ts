@@ -95,8 +95,9 @@ export function selectNationalComposition(
         supportUnits[specialist] = 1;
     }
 
-    // Expensive late units supplement a functioning army; they do not replace its cheap core.
-    if (mature && enemy.vehicles >= 3 && !composition.SREF && !composition.V3) {
+    // Expensive late units supplement a functioning army; Allied Mirage (`MGTK`) is strong,
+    // while Soviet `APOC` ($1750, speed 4) is only admitted when overflowing with >= $3500 surplus cash!
+    if (mature && enemy.vehicles >= 3 && !composition.SREF && !composition.V3 && (allied || situation.credits >= 3500)) {
         const heavy = allied ? "MGTK" : "APOC";
         if (canSupport(heavy)) {
             composition[heavy] = 1;

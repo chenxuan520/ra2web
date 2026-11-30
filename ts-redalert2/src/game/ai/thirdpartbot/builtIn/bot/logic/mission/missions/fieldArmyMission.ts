@@ -11,7 +11,7 @@ import { DebugLogger } from "../../common/utils";
 import { Mission, releaseUnits, requestSpecificUnits, requestUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
-import { canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, getBrutalFirstKirovPriority, getBrutalGiReserveFloor, getMemoryAdjustedEnemyCounts, isPassableGroundSearchTile, shouldAllowBrutalSupportRequest, shouldHoldTrickleAssault, shouldKeepBrutalAirAssaultWhenDecimated, shouldLiftAirPlanTankCap } from "./brutalAssaultBrain";
+import { canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, getBrutalEffectiveGiFloor, getBrutalFirstKirovPriority, getMemoryAdjustedEnemyCounts, isPassableGroundSearchTile, shouldAllowBrutalSupportRequest, shouldHoldTrickleAssault, shouldKeepBrutalAirAssaultWhenDecimated, shouldLiftAirPlanTankCap } from "./brutalAssaultBrain";
 import { isArmedEnemyStructure } from "../../common/enemyIntel";
 
 const location = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry);
@@ -28,6 +28,9 @@ export class FieldArmyMission extends Mission {
     private searchDistance = Infinity;
     private failedSearches = new Map<string, number>();
     private lastEnemyLocation?: Vector2;
+    private stuckDirKey = "";
+    private stuckDirBestDist = Infinity;
+    private stuckDirSince = 0;
 
     constructor(private plan: SideComposition | null, private controller: MissionController, logger: DebugLogger) { super("fieldArmy", logger); }
 
@@ -109,7 +112,7 @@ export class FieldArmyMission extends Mission {
             armor.every(unit => unit.hitPoints >= unit.maxHitPoints * sp(game, player.name, 'assault.lateAdvantageMinHpFraction'));
         const holdTrickle = context.difficulty === "brutal" &&
             !earlyRookiePressure &&
-            shouldHoldTrickleAssault(tick, s.harvesters, armor, enemies, enemyInfantry, air.length, hasSiege);
+            shouldHoldTrickleAssault(tick, s.harvesters, armor, enemies, enemyInfantry, air.length, hasSiege, game, player.name);
         const canAssault = !holdTrickle && (earlyRookiePressure || (defenseReady && (
             lateArmorAdvantage || (enemyArmor === 0
                 ? armor.length >= minArmor && forceRatio >= sp(game, player.name, 'assault.emptyFieldForceRatio')
@@ -155,6 +158,7 @@ export class FieldArmyMission extends Mission {
 
         if (tick >= this.nextTargetCheck) {
             this.nextTargetCheck = tick + 30;
+            let onUnexploredStartMarch = false;
             if (!this.attacking) {
                 if (shouldDefendHomeThreat && nearestHomeThreat) {
                     this.attackArea = location(nearestHomeThreat);
@@ -209,12 +213,29 @@ export class FieldArmyMission extends Mission {
                     this.attackArea = this.lastEnemyLocation;
                 } else {
                     this.lastEnemyLocation = undefined;
+                    onUnexploredStartMarch = true;
                     const fallbackDir = rally;
                     const searchDirection = getKnownEnemyDirections(game, playerData)[0] ?? fallbackDir;
                     const startTile = game.mapApi.getTile(searchDirection.x, searchDirection.y);
-                    this.attackArea = startTile && game.mapApi.isVisibleTile(startTile, player.name)
+                    const dirKey = `${searchDirection.x},${searchDirection.y}`;
+                    const distToDir = center.distanceTo(searchDirection);
+                    if (dirKey !== this.stuckDirKey) {
+                        this.stuckDirKey = dirKey;
+                        this.stuckDirBestDist = distToDir;
+                        this.stuckDirSince = tick;
+                    } else if (distToDir < this.stuckDirBestDist - 2) {
+                        this.stuckDirBestDist = distToDir;
+                        this.stuckDirSince = tick;
+                    }
+                    const dirStuck = context.difficulty === "brutal" && isLateGame && tick - this.stuckDirSince > sp(game, player.name, 'assault.approachProgressTimeoutTicks');
+                    this.attackArea = (startTile && game.mapApi.isVisibleTile(startTile, player.name)) || dirStuck
                         ? this.searchUnexplored(game, player.name, center, searchDirection) : searchDirection;
                 }
+            }
+            if (!onUnexploredStartMarch) {
+                this.stuckDirKey = "";
+                this.stuckDirBestDist = Infinity;
+                this.stuckDirSince = tick;
             }
         }
         const isIntercepting = !this.attacking && isArmorFormed && incomingStrikeForce && center.distanceTo(rally) < sp(game, player.name, 'defense.interceptRallyRadius');
@@ -246,7 +267,7 @@ export class FieldArmyMission extends Mission {
         if (core >= sp(game, player.name, 'production.fieldCounterCoreCount') || airThreat > 0 || enemyInf >= sp(game, player.name, 'production.fieldInfantryResponseCount')) want(aa, aaTarget, enemyInf >= sp(game, player.name, 'production.fieldUrgentInfantryCount') ? sp(game, player.name, 'production.fieldUrgentCounterPriority') : sp(game, player.name, 'production.fieldCounterPriority'));
         for (const name of Object.keys(this.plan?.composition ?? {})) {
             if (name === tank || name === aa || name === "E1" || name === "E2" || name === "DESO") continue;
-            if (context.difficulty === "brutal" && !shouldAllowBrutalSupportRequest(name, factories, core, s.harvesters)) continue;
+            if (context.difficulty === "brutal" && !shouldAllowBrutalSupportRequest(name, factories, core, s.harvesters, s.credits)) continue;
             const openingAir = name === "JUMPJET" ? getOpeningAirBudget(game, playerData) : 0;
             const cap = name === "JUMPJET" ? s.harvesters < 2 ? openingAir : s.harvesters < sp(game, player.name, 'production.largeAirMinHarvesters') ? Math.max(openingAir, sp(game, player.name, 'production.mediumAirCap')) : sp(game, player.name, 'production.largeAirCap')
                 : name === "ZEP" ? sp(game, player.name, 'production.kirovCap') : name === "V3" || name === "SREF" ? sp(game, player.name, 'production.artilleryCap') : sp(game, player.name, 'production.otherSupportCap');
@@ -258,10 +279,12 @@ export class FieldArmyMission extends Mission {
         // Take command of free paradrops and returning units. The queue controller
         // caps ordinary infantry; this low request cannot borrow the locked reserve.
         const assigned = new Set(this.controller.getMissions().flatMap(mission => mission.getUnitIds()));
-        const giFloor = context.difficulty === "brutal" ? getBrutalGiReserveFloor() : sp(game, player.name, 'defense.freeGiReserveCount');
+        const giReserveFloor = context.difficulty === "brutal"
+            ? getBrutalEffectiveGiFloor(armor.length, sp(game, player.name, 'defense.freeGiReserveCount'))
+            : sp(game, player.name, 'defense.freeGiReserveCount');
         const free = game.getVisibleUnits(player.name, "self", rules => rules.isSelectableCombatant && !rules.harvester &&
             !["DESO", "DOG", "ADOG", "TERROR", "BEAG", "ORCA"].includes(rules.name) &&
-            (rules.name !== "E1" || (s.own.E1 ?? 0) > giFloor) &&
+            (rules.name !== "E1" || (s.own.E1 ?? 0) > giReserveFloor) &&
             (rules.name !== "E2" || (!mobileRoles && (s.own.E2 ?? 0) > conscripts.reserve)))
             .filter(id => !assigned.has(id));
         if (free.length) return requestSpecificUnits(free, sp(game, player.name, 'assault.freeUnitPriority'));

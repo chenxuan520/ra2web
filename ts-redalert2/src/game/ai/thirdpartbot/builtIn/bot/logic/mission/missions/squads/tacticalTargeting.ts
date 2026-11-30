@@ -115,6 +115,10 @@ export function chooseTacticalTarget(
         if (["SREF", "MGTK", "V3", "TTNK", "TNKD", "DESO"].includes(target.name) && distance <= attack.range + 2) {
             score += 38;
         }
+        // Prioritize eliminating promoted Veteran/Elite enemy combat vehicles first!
+        if (isCombatVehicle && (target.veteranLevel ?? 0) >= 1 && distance <= attack.range + 2) {
+            score += 28 * (target.veteranLevel ?? 1);
+        }
         // Lethal barrel-removal focus fire: armor/air units finish wounded enemy combat vehicles within 1-2 volleys
         // to immediately subtract enemy gun barrels (without causing overkill thanks to the -300 cap below).
         if (isCombatVehicle && attack.damage >= 45 && distance <= attack.range + 1.5 && remainingHealth <= attack.damage * 2.1) {

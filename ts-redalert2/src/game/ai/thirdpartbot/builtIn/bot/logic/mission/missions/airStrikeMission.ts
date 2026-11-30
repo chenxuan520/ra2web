@@ -115,6 +115,7 @@ export class AirStrikeMission extends Mission {
                         if (["V3", "SREF", "MGTK", "APOC", "TTNK"].includes(e.name)) score += 260;
                         else if (["GTGCAN", "TESLA", "ATESLA"].includes(e.name)) score += 240;
                         else if (e.rules.harvester) score += 220;
+                        else if ((e.rules.produceCashAmount ?? 0) > 0) score += 195;
                         else if (e.rules.weaponsFactory) score += 180;
                         else if (["HTNK", "MTNK"].includes(e.name)) score += 150;
                         else if ((e.rules.power ?? 0) > 0) score += 130;
