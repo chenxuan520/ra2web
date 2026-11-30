@@ -160,10 +160,16 @@ export class AirStrikeMission extends Mission {
 
         const isBlackEagle = jetRule.name === "BEAG";
         const minHarv = isBlackEagle ? 3 : 4;
-        const minTanks = isBlackEagle ? 4 : 6;
-        const minCash = isBlackEagle ? 500 : 1000;
+        const minTanks = isBlackEagle ? 5 : 6;
+        const minCash = isBlackEagle ? 800 : 1100;
+        const enemyDedicatedAa = game.getVisibleUnits(
+            player.name,
+            "enemy",
+            (r) => r.name === "HTK" || r.name === "NAFLAK" || r.name === "NASAM" || r.name === "FV",
+        ).length;
+        if (!committed && enemyDedicatedAa >= 2 && coreTanks < 7) return noop();
         if (committed || (harvesters >= minHarv && coreTanks >= minTanks && playerData.credits >= minCash)) {
-            return requestUnits({ [jetRule.name]: isBlackEagle ? 72 : 58 });
+            return requestUnits({ [jetRule.name]: isBlackEagle ? 70 : 58 });
         }
 
         return noop();

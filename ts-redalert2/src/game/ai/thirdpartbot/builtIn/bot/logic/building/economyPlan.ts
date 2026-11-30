@@ -2,7 +2,7 @@ import { sp } from "../../strategy/params";
 import { GameApi, ObjectType, PlayerData, TechnoRules, UnitData } from "../../../game-api";
 import { readStrategicSituation } from "../../strategy/nationalComposition";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
-import { getProactivePowerPriority, isConfirmedPassiveOpponent, shouldDeferTechForPassiveBoom } from "./brutalEconomyBoost";
+import { getLateWarFloatingFactoryPriority, getProactivePowerPriority, isConfirmedPassiveOpponent, shouldDeferTechForPassiveBoom } from "./brutalEconomyBoost";
 
 const lastDefenseBuiltTick = new WeakMap<GameApi, Map<string, number>>();
 
@@ -112,6 +112,8 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
                 return sp(game, player.name, 'assault.tankOpeningFactoryPriority');
             return rules.name === "NAWEAP" ? sp(game, player.name, 'economy.firstFactoryPrioritySoviet') : sp(game, player.name, 'economy.firstFactoryPriorityAllied');
         }
+        const lateFloatPrio = getLateWarFloatingFactoryPriority(game, factories, refineries, s.harvesters, s.credits);
+        if (lateFloatPrio !== undefined) return lateFloatPrio;
         if (factories === 1) {
             const hasIncomeForDual = (refineries >= sp(game, player.name, 'economy.secondFactoryMinRefineries') && s.harvesters >= sp(game, player.name, 'economy.secondFactoryMinHarvesters') && (s.credits >= sp(game, player.name, 'economy.secondFactoryMinCredits') || armor >= sp(game, player.name, 'economy.secondFactoryMinArmor'))) || s.harvesters >= sp(game, player.name, 'economy.secondFactoryHarvesterOverride');
             return (committed || hasIncomeForDual) ? sp(game, player.name, 'economy.extraFactoryPriority') : 0;

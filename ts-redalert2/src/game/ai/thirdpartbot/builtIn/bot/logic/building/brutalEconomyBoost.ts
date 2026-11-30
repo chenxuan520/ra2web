@@ -1,4 +1,5 @@
-import { GameApi, ObjectType, PlayerData, TechnoRules } from "../../../game-api";
+import { sp } from "../../strategy/params";
+import { GameApi, ObjectType, PlayerData, TechnoRules, UnitData } from "../../../game-api";
 import { countCoreTanks, readStrategicSituation } from "../../strategy/nationalComposition";
 import { isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { updateEnemyIntel } from "../common/enemyIntel";
@@ -136,6 +137,24 @@ export function canStreamStructureQueue(
     }
     if (miners >= 4) return myCredits >= Math.max(liquidityFloor, 400);
     return myCredits >= 900;
+}
+
+/**
+ * Late-game idle-bank multi-factory accelerator:
+ * Only activates after tick 10800 when floating >= $2600 cash so it NEVER starves early/mid
+ * tanks, harvesters, radar, or tech lab, while converting huge late-game bank floats into industrial capacity.
+ */
+export function getLateWarFloatingFactoryPriority(
+    game: GameApi,
+    factories: number,
+    refineries: number,
+    harvesters: number,
+    credits: number,
+): number | undefined {
+    if (game.getCurrentTick() < 10800 || credits < 2600) return undefined;
+    if (factories === 1 && refineries >= 2 && harvesters >= 3) return 62;
+    if (factories === 2 && refineries >= 2 && harvesters >= 4 && credits >= 3200) return 58;
+    return undefined;
 }
 
 /**

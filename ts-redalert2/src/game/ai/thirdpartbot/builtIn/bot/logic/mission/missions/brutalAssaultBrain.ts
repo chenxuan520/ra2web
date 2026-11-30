@@ -86,6 +86,51 @@ export function shouldHoldTrickleAssault(
     return false;
 }
 
+export function shouldKeepBrutalAirAssaultWhenDecimated(
+    airCount: number,
+    kirovCount: number,
+    enemyArmor: number,
+): boolean {
+    if (airCount === 0 && kirovCount === 0) return false;
+    // A single stray Rocketeer or single Kirov facing >= 3 enemy tanks must NOT prevent
+    // our wiped ground army from retreating and regrouping into a proper wave!
+    if (airCount <= 1 && kirovCount <= 1 && enemyArmor >= 3) return false;
+    return true;
+}
+
+export function canCleanupCrippledEnemy(
+    tick: number,
+    armorCount: number,
+    enemyArmor: number,
+    enemyDefences: number,
+    enemyAircraft: number,
+    enemies: UnitData[],
+): boolean {
+    if (tick < 14000 || armorCount < 2) return false;
+    if (enemyArmor > 0 || enemyDefences > 0 || enemyAircraft > 0) return false;
+    return enemies.some((e) => (e.type as any) === ObjectType.Building || e.rules?.type === ObjectType.Building);
+}
+
+export function shouldAllowBrutalSupportRequest(
+    name: string,
+    factories: number,
+    core: number,
+    harvesters: number,
+): boolean {
+    if (name === "ZEP") {
+        return factories >= 1 && core >= 4 && harvesters >= 3;
+    }
+    return true;
+}
+
+export function shouldLiftAirPlanTankCap(tick: number, credits: number): boolean {
+    return tick >= 13500 && credits >= 2200;
+}
+
+export function getBrutalFirstKirovPriority(): number {
+    return 68;
+}
+
 /**
  * Incorporate remembered unseen enemy armor/defenses/aircraft so the AI does not
  * hallucinate an empty battlefield the instant enemy forces step behind shroud.
@@ -190,6 +235,12 @@ export function chooseBrutalStrategicObjective(
                 } else if (!isArmedDef && covering > 0) {
                     value -= 35 * covering;
                 }
+            }
+
+            // Late-war decisive finisher: crush enemy production (War Factory & Construction Yard) instead of chasing stray units!
+            if (game.getCurrentTick() >= 12000 && (forceRatio >= 1.35 || !hasEnemyCombatVehicles) && covering <= 1) {
+                if (enemy.rules.weaponsFactory) value += 55;
+                else if (enemy.rules.constructionYard) value += 50;
             }
 
             value -= center.distanceTo(pt) * sp(game, playerName, "assault.targetDistancePenaltyFactor");

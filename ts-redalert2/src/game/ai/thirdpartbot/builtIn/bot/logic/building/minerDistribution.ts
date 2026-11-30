@@ -1,6 +1,7 @@
 import { sp } from "../../strategy/params";
 import { GameApi, OrderType, UnitData, Vector2 } from "../../../game-api";
 import { getVisibleResourcePatches } from "./baseStretchPlacement";
+import { getKnownEnemyBuildings } from "../common/enemyIntel";
 
 export type MinerOrderMemory = Map<number, { tick: number; activeSwitch: boolean }>;
 
@@ -37,10 +38,17 @@ export function distributeBrutalMiners(
         .filter((u): u is UnitData => !!u && !!u.tile);
 
     const enemyCombatants = enemies.filter((e) => e.rules.isSelectableCombatant);
+    const knownEnemyBuildings = game.getPlayers ? getKnownEnemyBuildings(game, playerName) : [];
     const gemHomeRadius = sp(game, playerName, "economy.gemHomeRadius");
     const gemRefineryRadius = sp(game, playerName, "economy.gemRefineryRadius");
     const gemThreatRadius = sp(game, playerName, "economy.gemThreatRadius");
     const minHpRatio = sp(game, playerName, "economy.gemMinerHpRatio");
+
+    // Only slow non-teleporting War Miners (`HARV`) suffer two-way travel starvation when alone;
+    // Chrono Miners (`CMIN`) teleport back to the refinery in 0 travel ticks!
+    const soleSlowMiner = allMiners.length === 1 && allMiners[0].name === "HARV";
+    const effectiveHomeGemRadius = soleSlowMiner ? 34 : gemHomeRadius;
+    const effectiveRefineryGemRadius = soleSlowMiner ? 26 : gemRefineryRadius;
 
     const gemResources = game.mapApi
         .getAllTilesResourceData()
@@ -48,17 +56,21 @@ export function distributeBrutalMiners(
             (res) =>
                 game.mapApi.isVisibleTile(res.tile, playerName) &&
                 res.gems > 0 &&
-                (home.distanceTo(new Vector2(res.tile.rx, res.tile.ry)) <= gemHomeRadius ||
+                (home.distanceTo(new Vector2(res.tile.rx, res.tile.ry)) <= effectiveHomeGemRadius ||
                     refineries.some(
                         (ref) =>
                             new Vector2(ref.tile.rx, ref.tile.ry).distanceTo(new Vector2(res.tile.rx, res.tile.ry)) <=
-                            gemRefineryRadius,
+                            effectiveRefineryGemRadius,
                     )) &&
                 !enemyCombatants.some(
                     (e) => (e.tile.rx - res.tile.rx) ** 2 + (e.tile.ry - res.tile.ry) ** 2 <= gemThreatRadius ** 2,
+                ) &&
+                !knownEnemyBuildings.some(
+                    (b) => (b.tile.rx - res.tile.rx) ** 2 + (b.tile.ry - res.tile.ry) ** 2 <= 22 * 22,
                 ),
         );
 
+    const maxAllowedPathLen = soleSlowMiner ? 38 : 52;
     const isReachable = (m: UnitData, targetTile: any): boolean => {
         if (!game.mapApi.findPath || m.rules.speedType === undefined) return true;
         const path = game.mapApi.findPath(
@@ -67,7 +79,11 @@ export function distributeBrutalMiners(
             { tile: targetTile, onBridge: false },
             { bestEffort: false, maxExpandedNodes: 512 },
         );
-        return path.some((node) => node.tile.rx === targetTile.rx && node.tile.ry === targetTile.ry);
+        return (
+            path.length > 0 &&
+            path.length <= maxAllowedPathLen &&
+            path.some((node) => node.tile.rx === targetTile.rx && node.tile.ry === targetTile.ry)
+        );
     };
 
     const isNearRefineryDock = (m: UnitData): boolean =>
@@ -169,6 +185,56 @@ export function distributeBrutalMiners(
                 if (candidateMiner && bestTile) {
                     actions.orderUnits([candidateMiner.id], OrderType.Gather, bestTile.tile.rx, bestTile.tile.ry);
                     orderMemory.set(candidateMiner.id, { tick, activeSwitch: true });
+                }
+            }
+        }
+    }
+
+    // Long-war ore depletion migration: when all served home patches run dry, guide idle empty miners
+    // to safe secondary/tertiary visible ore or gem patches across the map (up to 72-tile path).
+    if (tick >= 6000) {
+        const allSafePatches = getVisibleResourcePatches(game, playerData).filter(
+            (p) =>
+                p.isSafe &&
+                p.oreValue + p.gemValue >= 400 &&
+                !knownEnemyBuildings.some((b) => (b.tile.rx - p.center.x) ** 2 + (b.tile.ry - p.center.y) ** 2 <= 22 * 22),
+        );
+        const servedValue = allSafePatches
+            .filter((p) => p.isServed)
+            .reduce((sum, p) => sum + p.oreValue + p.gemValue, 0);
+        if (servedValue < 800 && allSafePatches.length > 0) {
+            const expansionPatches = [...allSafePatches]
+                .filter((p) => !p.isServed)
+                .sort((a, b) => Number(b.isGem) - Number(a.isGem) || a.distToStart - b.distToStart || a.id.localeCompare(b.id));
+            if (expansionPatches.length > 0) {
+                const isLongReachable = (m: UnitData, targetTile: any): boolean => {
+                    if (!game.mapApi.findPath || m.rules.speedType === undefined) return true;
+                    const path = game.mapApi.findPath(
+                        m.rules.speedType,
+                        { tile: m.tile, onBridge: !!m.onBridge },
+                        { tile: targetTile, onBridge: false },
+                        { bestEffort: false, maxExpandedNodes: 1024 },
+                    );
+                    return (
+                        path.length > 0 &&
+                        path.length <= 72 &&
+                        path.some((node) => node.tile.rx === targetTile.rx && node.tile.ry === targetTile.ry)
+                    );
+                };
+                for (const m of [...allMiners].sort((a, b) => a.id - b.id)) {
+                    if (m.id === excludedMinerId || !m.isIdle || m.hitPoints < m.maxHitPoints * minHpRatio) continue;
+                    const bails = (m.harvestedOre ?? 0) + (m.harvestedGems ?? 0);
+                    if (bails > 0 || isNearRefineryDock(m)) continue;
+                    const prev = orderMemory.get(m.id);
+                    if (prev && tick - prev.tick < 240) continue;
+                    for (const patch of expansionPatches) {
+                        const dest = patch.tiles.find((t) => isLongReachable(m, t.tile));
+                        if (dest) {
+                            actions.orderUnits([m.id], OrderType.Gather, dest.tile.rx, dest.tile.ry);
+                            orderMemory.set(m.id, { tick, activeSwitch: false });
+                            break;
+                        }
+                    }
                 }
             }
         }

@@ -11,7 +11,7 @@ import { DebugLogger } from "../../common/utils";
 import { Mission, releaseUnits, requestSpecificUnits, requestUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
-import { canEarlyRookiePressure, chooseBrutalStrategicObjective, getMemoryAdjustedEnemyCounts, shouldHoldTrickleAssault } from "./brutalAssaultBrain";
+import { canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, getBrutalFirstKirovPriority, getMemoryAdjustedEnemyCounts, shouldAllowBrutalSupportRequest, shouldHoldTrickleAssault, shouldKeepBrutalAirAssaultWhenDecimated, shouldLiftAirPlanTankCap } from "./brutalAssaultBrain";
 import { isArmedEnemyStructure } from "../../common/enemyIntel";
 
 const location = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry);
@@ -122,15 +122,21 @@ export class FieldArmyMission extends Mission {
             ))
         )));
         const infantryPush = openingInfantry && infantry.length >= this.plan!.minimumUnits && enemyArmor <= sp(game, player.name, 'assault.infantryPushEnemyArmorCap') && enemyAircraft === 0 && enemyDefences < sp(game, player.name, 'assault.infantryPushEnemyDefenseCount');
-        if (canAssault || infantryPush ||
-            air.length >= sp(game, player.name, 'assault.airAssaultCount') || units.some(unit => unit.name === "ZEP") || infantry.length >= sp(game, player.name, 'assault.infantryAssaultCount')) {
+        const kirovCount = units.filter(unit => unit.name === "ZEP").length;
+        const lateCleanup = context.difficulty === "brutal" &&
+            canCleanupCrippledEnemy(tick, armor.length, enemyArmor, enemyDefences, enemyAircraft, enemies);
+        if (canAssault || lateCleanup || infantryPush ||
+            air.length >= sp(game, player.name, 'assault.airAssaultCount') || kirovCount >= 1 || infantry.length >= sp(game, player.name, 'assault.infantryAssaultCount')) {
             this.attacking = true;
         }
         const outnumbered = enemyArmor > 0 && armor.length < Math.min(enemyArmor, sp(game, player.name, 'assault.retreatArmorCap'));
         const powerDeficit = enemyPower > sp(game, player.name, 'assault.retreatPowerFloor') && forceRatio < sp(game, player.name, 'assault.retreatForceRatio');
-        const decimated = armor.length < (isLateGame ? sp(game, player.name, 'assault.decimatedLate') : (hasHeavyDefences ? sp(game, player.name, 'assault.decimatedVsHeavyDefence') : sp(game, player.name, 'assault.decimatedEarly')));
-        if (!infantryPush && !earlyRookiePressure && (decimated || outnumbered || powerDeficit || (units.length < sp(game, player.name, 'assault.exhaustedArmyCount') && !air.length))) {
-            if (!air.length && !units.some(unit => unit.name === "ZEP")) {
+        const decimated = !lateCleanup && armor.length < (isLateGame ? sp(game, player.name, 'assault.decimatedLate') : (hasHeavyDefences ? sp(game, player.name, 'assault.decimatedVsHeavyDefence') : sp(game, player.name, 'assault.decimatedEarly')));
+        if (!infantryPush && !earlyRookiePressure && !lateCleanup && (decimated || outnumbered || powerDeficit || (units.length < sp(game, player.name, 'assault.exhaustedArmyCount') && !air.length))) {
+            const keepAirAssault = context.difficulty === "brutal"
+                ? shouldKeepBrutalAirAssaultWhenDecimated(air.length, kirovCount, enemyArmor)
+                : (air.length > 0 || kirovCount > 0);
+            if (!keepAirAssault) {
                 this.attacking = false;
             }
         }
@@ -230,17 +236,24 @@ export class FieldArmyMission extends Mission {
         const core = countCoreTanks(s);
         const airPlan = this.plan?.composition.JUMPJET || this.plan?.composition.ZEP;
         if (heavyTank && available.has(heavyTank) && heavyTank !== tank) want(heavyTank, sp(game, player.name, 'production.heavyTankCap'), sp(game, player.name, 'production.heavyTankPriority'));
-        want(tank, airPlan ? sp(game, player.name, 'production.airPlanTankCap') : sp(game, player.name, 'production.fieldTankCap'), core < sp(game, player.name, 'production.initialCoreTankCount') ? sp(game, player.name, 'production.fieldInitialTankPriority') : core < sp(game, player.name, 'production.mediumCoreTankCount') ? sp(game, player.name, 'production.fieldMediumTankPriority') : sp(game, player.name, 'production.fieldLargeTankPriority'));
+        const tankCap = (airPlan && !(context.difficulty === "brutal" && shouldLiftAirPlanTankCap(tick, s.credits)))
+            ? sp(game, player.name, 'production.airPlanTankCap')
+            : sp(game, player.name, 'production.fieldTankCap');
+        want(tank, tankCap, core < sp(game, player.name, 'production.initialCoreTankCount') ? sp(game, player.name, 'production.fieldInitialTankPriority') : core < sp(game, player.name, 'production.mediumCoreTankCount') ? sp(game, player.name, 'production.fieldMediumTankPriority') : sp(game, player.name, 'production.fieldLargeTankPriority'));
         const airThreat = matchAwareness.getThreatCache()?.totalOffensiveAirThreat ?? 0;
         const enemyInf = s.enemy.infantry ?? 0;
         const aaTarget = airThreat > 0 ? Math.max(2, Math.ceil(core / sp(game, player.name, 'production.corePerAirCounterFactor'))) : enemyInf >= sp(game, player.name, 'production.fieldInfantryResponseCount') ? Math.min(sp(game, player.name, 'production.fieldInfantryCounterCap'), Math.max(1, Math.ceil(enemyInf / sp(game, player.name, 'production.infantryPerArmorFactor')))) : Math.max(1, Math.ceil(core / sp(game, player.name, 'production.corePerIdleCounterFactor')));
         if (core >= sp(game, player.name, 'production.fieldCounterCoreCount') || airThreat > 0 || enemyInf >= sp(game, player.name, 'production.fieldInfantryResponseCount')) want(aa, aaTarget, enemyInf >= sp(game, player.name, 'production.fieldUrgentInfantryCount') ? sp(game, player.name, 'production.fieldUrgentCounterPriority') : sp(game, player.name, 'production.fieldCounterPriority'));
         for (const name of Object.keys(this.plan?.composition ?? {})) {
             if (name === tank || name === aa || name === "E1" || name === "E2" || name === "DESO") continue;
+            if (context.difficulty === "brutal" && !shouldAllowBrutalSupportRequest(name, factories, core, s.harvesters)) continue;
             const openingAir = name === "JUMPJET" ? getOpeningAirBudget(game, playerData) : 0;
             const cap = name === "JUMPJET" ? s.harvesters < 2 ? openingAir : s.harvesters < sp(game, player.name, 'production.largeAirMinHarvesters') ? Math.max(openingAir, sp(game, player.name, 'production.mediumAirCap')) : sp(game, player.name, 'production.largeAirCap')
                 : name === "ZEP" ? sp(game, player.name, 'production.kirovCap') : name === "V3" || name === "SREF" ? sp(game, player.name, 'production.artilleryCap') : sp(game, player.name, 'production.otherSupportCap');
-            want(name, cap, name === "ZEP" && !(s.own.ZEP > 0) && s.harvesters >= 2 ? sp(game, player.name, 'production.firstKirovPriority') : sp(game, player.name, 'production.supportUnitPriority'));
+            const supportPrio = name === "ZEP" && !(s.own.ZEP > 0) && s.harvesters >= 2
+                ? (context.difficulty === "brutal" ? getBrutalFirstKirovPriority() : sp(game, player.name, 'production.firstKirovPriority'))
+                : sp(game, player.name, 'production.supportUnitPriority');
+            want(name, cap, supportPrio);
         }
         // Take command of free paradrops and returning units. The queue controller
         // caps ordinary infantry; this low request cannot borrow the locked reserve.
