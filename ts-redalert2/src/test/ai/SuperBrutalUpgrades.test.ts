@@ -36,6 +36,7 @@ import {
 } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/brutalEconomyBoost";
 import { chooseTacticalTarget } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/tacticalTargeting";
 import { raidTargetIsSafe } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/strategicTargets";
+import { ArmoredHeistMission, ArmoredHeistMissionFactory, planArmoredHeist } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/armoredHeistMission";
 import { ActionBatcher } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher";
 import { CombatSquad } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/combatSquad";
 import { MissionController } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
@@ -711,5 +712,220 @@ describe("Super-Brutal AI upgrades", () => {
             rules: { name: "CAOILD", type: ObjectType.Building, armor: 0, produceCashAmount: 20 },
         };
         expect(raidTargetIsSafe(oilDerrick, [attacker], [oilDerrick])).toBe(true);
+    });
+
+    test("V4 Special Topic (Armored Heist): computes map-edge flank route, vetoes Tesla-ringed targets, preserves passenger limbo ID, and sells captured ConYard under fire", () => {
+        const enemyConYard: any = {
+            id: 500,
+            name: "NACNST",
+            owner: "enemy",
+            type: ObjectType.Building,
+            hitPoints: 1000,
+            maxHitPoints: 1000,
+            tile: { rx: 70, ry: 50 },
+            foundation: { width: 4, height: 4 },
+            rules: { name: "NACNST", type: ObjectType.Building, capturable: true, constructionYard: true, power: 0 },
+        };
+        const teslaCoil: any = {
+            id: 501,
+            name: "TESLA",
+            owner: "enemy",
+            type: ObjectType.Building,
+            hitPoints: 600,
+            maxHitPoints: 600,
+            tile: { rx: 71, ry: 51 },
+            rules: { name: "TESLA", type: ObjectType.Building, primary: "TeslaZap" },
+            primaryWeapon: { maxRange: 8.5, projectileRules: { isAntiGround: true } },
+        };
+
+        let includeTesla = false;
+        const planGame: any = {
+            getCurrentTick: () => 6000,
+            getPlayers: () => ["bot", "enemy"],
+            areAlliedPlayers: () => false,
+            getPlayerData: (n: string) => ({ name: n, isCombatant: true }),
+            getVisibleUnits: (_n: string, rel: string) =>
+                rel === "enemy" ? (includeTesla ? [500, 501] : [500]) : [],
+            getUnitData: (id: number) => (id === 500 ? enemyConYard : id === 501 ? teslaCoil : undefined),
+            mapApi: {
+                getRealMapSize: () => ({ width: 100, height: 100 }),
+                getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }),
+                isVisibleTile: () => true,
+                hasBridgeOnTile: () => false,
+                isPassableTile: () => true,
+                findPath: (_s: any, start: any, end: any) => [end, start],
+            },
+        };
+
+        // 1. Unshielded ConYard yields a 3-waypoint map-edge flank route to its rear side (rx >= 74)
+        const plan = planArmoredHeist(planGame, "bot", new Vector2(10, 50), SpeedType.Wheel, new Vector2(40, 50));
+        expect(plan).toBeDefined();
+        expect(plan!.targetId).toBe(500);
+        expect(plan!.waypoints).toHaveLength(3);
+        expect(plan!.dropTile.x).toBeGreaterThanOrEqual(74);
+        // Lateral waypoint skirts well off the y=50 central battle line
+        expect(Math.abs(plan!.waypoints[0].y - 50)).toBeGreaterThanOrEqual(14);
+
+        // 2. Heavy Tesla Coil covering every perimeter tile cleanly vetoes the heist
+        includeTesla = true;
+        expect(planArmoredHeist(planGame, "bot", new Vector2(10, 50), SpeedType.Wheel, new Vector2(40, 50))).toBeUndefined();
+        includeTesla = false;
+
+        // 3. Boarding -> Limbo Passenger Identity Preservation -> Unloading -> Capture -> Emergency Cash-Out Sell
+        const engineer: any = {
+            id: 201,
+            name: "ENGINEER",
+            owner: "bot",
+            type: ObjectType.Infantry,
+            hitPoints: 100,
+            maxHitPoints: 100,
+            isIdle: true,
+            tile: { rx: 12, ry: 50 },
+            rules: { name: "ENGINEER", type: ObjectType.Infantry },
+        };
+        const ifv: any = {
+            id: 202,
+            name: "FV",
+            owner: "bot",
+            type: ObjectType.Vehicle,
+            hitPoints: 200,
+            maxHitPoints: 200,
+            passengerSlotCount: 0,
+            isIdle: true,
+            canMove: true,
+            tile: { rx: 13, ry: 50 },
+            rules: { name: "FV", type: ObjectType.Vehicle, speedType: SpeedType.Wheel },
+        };
+        let engineerInLimbo = false;
+        let tick = 6000;
+        const orders: any[][] = [];
+        const soldBuildings: number[] = [];
+
+        const liveUnits = () => (engineerInLimbo ? [ifv] : [engineer, ifv]);
+        const controller = new MissionController(() => {});
+        let capturedIdRecorded: number | undefined;
+
+        const mission = new ArmoredHeistMission(
+            "armoredHeist_test",
+            plan!,
+            "ENGINEER",
+            "FV",
+            new Vector2(10, 50),
+            6000,
+            (bId) => {
+                capturedIdRecorded = bId;
+            },
+            controller,
+            () => {},
+        );
+        controller.addMission(mission);
+        mission.addUnit(engineer.id);
+        mission.addUnit(ifv.id);
+
+        const runStep = () => {
+            const batcher = new ActionBatcher();
+            const res = mission.onAiUpdate({
+                difficulty: "brutal",
+                game: {
+                    ...planGame,
+                    getCurrentTick: () => tick,
+                    getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                        rel === "enemy" ? [500] : liveUnits().filter((u) => pred(u.rules)).map((u) => u.id),
+                    getUnitData: (id: number) => [...liveUnits(), enemyConYard].find((u) => u.id === id),
+                    getGameObjectData: (id: number) => [...liveUnits(), enemyConYard].find((u) => u.id === id),
+                },
+                actionBatcher: batcher,
+                player: {
+                    name: "bot",
+                    actions: {
+                        orderUnits: (...args: any[]) => orders.push(args),
+                        sellBuilding: (bId: number) => soldBuildings.push(bId),
+                    },
+                },
+            } as any);
+            batcher.resolve({ orderUnits: (...args: any[]) => orders.push(args) } as any);
+            return res;
+        };
+
+        // Step A: Prepare -> Boarding issues EnterTransport
+        runStep();
+        expect(mission.getState()).toBe("boarding");
+        expect(orders).toContainEqual([[201], OrderType.EnterTransport, 202]);
+
+        // Step B: Engineer enters limbo inside IFV -> transitions to flanking along map edge
+        orders.length = 0;
+        engineerInLimbo = true;
+        ifv.passengerSlotCount = 1;
+        mission.removeUnit(engineer.id);
+        tick = 6030;
+        runStep();
+        expect(mission.getState()).toBe("flanking");
+        expect(orders).toContainEqual([[202], OrderType.Move, plan!.waypoints[0].x, plan!.waypoints[0].y]);
+
+        // Step C: IFV traverses flank waypoints [0] -> [1] -> rear drop zone -> issues DeploySelected to unload
+        ifv.tile = { rx: plan!.waypoints[0].x, ry: plan!.waypoints[0].y };
+        tick = 6150;
+        runStep();
+        ifv.tile = { rx: plan!.waypoints[1].x, ry: plan!.waypoints[1].y };
+        tick = 6220;
+        runStep();
+        orders.length = 0;
+        ifv.tile = { rx: plan!.dropTile.x, ry: plan!.dropTile.y };
+        tick = 6300;
+        runStep();
+        expect(mission.getState()).toBe("unloading");
+        expect(orders).toContainEqual([[202], OrderType.DeploySelected]);
+
+        // Step D: Engineer unlimbos at drop zone -> immediately reclaimed by exact ID and ordered to Capture ConYard #500
+        orders.length = 0;
+        engineerInLimbo = false;
+        ifv.passengerSlotCount = 0;
+        engineer.tile = { rx: plan!.dropTile.x, ry: plan!.dropTile.y };
+        tick = 6312;
+        expect(runStep()).toEqual({ type: "requestSpecific", unitIds: [201], priority: 96 });
+        mission.addUnit(engineer.id);
+        tick = 6314;
+        runStep();
+        expect(mission.getState()).toBe("capturing");
+        expect(orders).toContainEqual([[201], OrderType.Capture, 500]);
+
+        // Step E: Ownership flips to bot -> mission records capture & disbands cleanly, and Factory sells under enemy tank threat!
+        enemyConYard.owner = "bot";
+        tick = 6330;
+        expect(runStep()).toEqual({ type: "disband", reason: "captured" });
+        expect(capturedIdRecorded).toBe(500);
+
+        const factory = new ArmoredHeistMissionFactory();
+        (factory as any).capturedWatch.set(500, 6330);
+        const closingEnemyTank: any = {
+            id: 600,
+            name: "HTNK",
+            owner: "enemy",
+            type: ObjectType.Vehicle,
+            hitPoints: 400,
+            maxHitPoints: 400,
+            tile: { rx: 74, ry: 50 },
+            rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true },
+        };
+        factory.maybeCreateMissions(
+            {
+                difficulty: "brutal",
+                game: {
+                    ...planGame,
+                    getCurrentTick: () => 6360,
+                    getPlayerData: () => ({ name: "bot", credits: 500, power: { isLowPower: false } }),
+                    getVisibleUnits: (_n: string, rel: string) => (rel === "enemy" ? [600] : [500]),
+                    getUnitData: (id: number) => (id === 500 ? enemyConYard : id === 600 ? closingEnemyTank : undefined),
+                },
+                player: {
+                    name: "bot",
+                    actions: { sellBuilding: (bId: number) => soldBuildings.push(bId) },
+                    production: { getAvailableObjects: () => [] },
+                },
+            } as any,
+            controller,
+            () => {},
+        );
+        expect(soldBuildings).toEqual([500]);
     });
 });

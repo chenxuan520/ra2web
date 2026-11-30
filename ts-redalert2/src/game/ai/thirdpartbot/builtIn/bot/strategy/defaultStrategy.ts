@@ -9,6 +9,7 @@ import { EngineerMissionFactory } from "../logic/mission/missions/engineerMissio
 import { ParaDropSupport } from "../logic/mission/missions/paraDropSupport";
 import { SuperWeaponSupport } from "../logic/mission/missions/superWeaponSupport";
 import { SneakCaptureMissionFactory } from "../logic/mission/missions/sneakCaptureMission";
+import { ArmoredHeistMissionFactory } from "../logic/mission/missions/armoredHeistMission";
 import { ensureBaseReserve } from "../logic/mission/missions/baseReserveMission";
 import { ensureInfantryHome } from "../logic/mission/missions/infantryHomeMission";
 import { MinerDefence } from "../logic/mission/missions/minerDefence";
@@ -118,6 +119,7 @@ export class DefaultStrategy implements Strategy {
     private paraDropSupport = new ParaDropSupport();
     private superWeaponSupport = new SuperWeaponSupport();
     private sneakCaptureFactory = new SneakCaptureMissionFactory();
+    private armoredHeistFactory = new ArmoredHeistMissionFactory();
     private minerDefence = new MinerDefence();
     private fieldArmy?: FieldArmyMission;
     private dogEscort?: DogEscortMission;
@@ -161,6 +163,7 @@ export class DefaultStrategy implements Strategy {
         this.defenceFactory.maybeCreateMissions(context, missionController, logger);
         this.engineerFactory.maybeCreateMissions(context, missionController, logger);
         this.sneakCaptureFactory.maybeCreateMissions(context, missionController, logger);
+        this.armoredHeistFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
 
         return this;
     }

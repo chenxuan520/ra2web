@@ -120,31 +120,54 @@ export class PerimeterScoutMission extends Mission {
             return noop();
         }
 
-        // Perimeter revealed: act as entrance anti-scout / anti-engineer / anti-spy sentinel
+        // Perimeter revealed: act as anti-heist ConYard bodyguard & anti-engineer / anti-spy sentinel
         const start = playerData.startLocation;
         const rally = matchAwareness.getMainRallyPoint();
-        const intruder = game
+        const conYardId = game.getVisibleUnits(player.name, "self", (r) => r.constructionYard)[0];
+        const conYard = conYardId !== undefined ? game.getUnitData(conYardId) : undefined;
+        const yardPos = conYard?.tile ? new Vector2(conYard.tile.rx + 1, conYard.tile.ry + 1) : start;
+
+        const visibleHostiles = game
             .getVisibleUnits(player.name, "enemy")
             .map((id) => game.getUnitData(id))
-            .filter((e): e is UnitData => {
-                if (!isObservedLivingUnit(e) || (e.type as any) !== ObjectType.Infantry) return false;
+            .filter((e): e is UnitData => isObservedLivingUnit(e));
+
+        const intruder = visibleHostiles
+            .filter((e) => {
+                if ((e.type as any) !== ObjectType.Infantry) return false;
                 if (e.zone !== undefined && (e.zone as any) !== 0) return false;
                 const p = new Vector2(e.tile.rx, e.tile.ry);
-                return p.distanceTo(start) <= 26 || p.distanceTo(rally) <= 16;
+                return p.distanceTo(yardPos) <= 28 || p.distanceTo(start) <= 26 || p.distanceTo(rally) <= 16;
             })
-            .sort(
-                (a, b) =>
+            .sort((a, b) => {
+                const aUrgent = ["ENGINEER", "SENGINEER", "SPY"].includes(a.name) ? 0 : 1;
+                const bUrgent = ["ENGINEER", "SENGINEER", "SPY"].includes(b.name) ? 0 : 1;
+                if (aUrgent !== bUrgent) return aUrgent - bUrgent;
+                return (
                     new Vector2(a.tile.rx, a.tile.ry).distanceTo(new Vector2(dog.tile.rx, dog.tile.ry)) -
                         new Vector2(b.tile.rx, b.tile.ry).distanceTo(new Vector2(dog.tile.rx, dog.tile.ry)) ||
-                    a.id - b.id,
-            )[0];
+                    a.id - b.id
+                );
+            })[0];
+
+        const incomingEnemyTransport = visibleHostiles
+            .filter((e) => (e.name === "FV" || e.name === "HTK") && new Vector2(e.tile.rx, e.tile.ry).distanceTo(yardPos) <= 22)
+            .sort((a, b) => new Vector2(a.tile.rx, a.tile.ry).distanceTo(yardPos) - new Vector2(b.tile.rx, b.tile.ry).distanceTo(yardPos))[0];
 
         if (intruder) {
             player.actions.orderUnits([dog.id], OrderType.Attack, intruder.id);
-        } else {
+        } else if (incomingEnemyTransport) {
+            // Shadow our Construction Yard closely so the moment an enemy Engineer unloads, our dog bites it in < 10 ticks!
             const dogPos = new Vector2(dog.tile.rx, dog.tile.ry);
-            if (dogPos.distanceTo(rally) > 4) {
-                issueBrutalScoutOrder(context, dog, rally);
+            if (dogPos.distanceTo(yardPos) > 3) {
+                player.actions.orderUnits([dog.id], OrderType.Move, yardPos.x, yardPos.y);
+            }
+        } else {
+            const guardPost = yardPos.clone().add(rally.clone().sub(yardPos).multiplyScalar(0.35));
+            guardPost.set(Math.round(guardPost.x), Math.round(guardPost.y));
+            const dogPos = new Vector2(dog.tile.rx, dog.tile.ry);
+            if (dogPos.distanceTo(guardPost) > 4) {
+                issueBrutalScoutOrder(context, dog, guardPost);
             } else if (!dog.isIdle) {
                 player.actions.orderUnits([dog.id], OrderType.Stop);
             }
