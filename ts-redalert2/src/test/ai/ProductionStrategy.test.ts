@@ -27,6 +27,7 @@ function productionScenario(credits = 100, difficulty?: "normal" | "brutal") {
     const actions = {
         queueForProduction: mock(() => {}), unqueueFromProduction: mock(() => {}),
         pauseProduction: mock(() => {}), resumeProduction: mock(() => {}),
+        placeBuilding: mock(() => {}),
     };
     const context = {
         difficulty,
@@ -151,7 +152,7 @@ function gridBeforeSecondFactory(credits: number, country = "Russians") {
         mapApi: { getAllTilesResourceData: () => [], getTilesInRect: () => [{ id: "6,0", rx: 6, ry: 0 }] },
         canPlaceBuilding: (_player: string, name: string) => {
             if (name === plantName) placement.checks++;
-            return placement.permitted && name === plantName;
+            return (placement.permitted && name === plantName) || name === "TESLA";
         },
     });
     s.context.campaign = { intent: "develop", development: "factory", reserveCredits: soviet ? 900 : 700, incomePerTick: 0 };
@@ -201,16 +202,67 @@ describe("campaign power investment", () => {
         expect(blocked.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Structures, blocked.factory.name, ObjectType.Building, 1);
     });
 
-    test("an already active powered defense can justify generation even without an optional structure", () => {
+    test("a newly approved optional defense waits for affordable generation to be placed", () => {
+        const s = gridBeforeSecondFactory(3000);
+        s.context.campaign = { intent: "press", reserveCredits: 900, incomePerTick: 0 };
+        const defense = s.request(QueueType.Armory, "TESLA", 55, 1500);
+        Object.assign(defense, { type: ObjectType.Building, power: -75, adjacent: 14 });
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Structures, s.plant.name, ObjectType.Building, 1]]);
+
+        const queue = s.queues.get(QueueType.Structures)!;
+        queue.status = QueueStatus.Active;
+        queue.items = [{ rules: s.plant, quantity: 1, creditsEach: 600, creditsSpent: 200 }];
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledTimes(1);
+
+        queue.status = QueueStatus.Ready;
+        s.run();
+        expect(s.actions.placeBuilding).toHaveBeenCalledWith(s.plant.name, 6, 0);
+        expect(s.actions.queueForProduction).toHaveBeenCalledTimes(1);
+
+        queue.status = QueueStatus.Idle;
+        queue.items = [];
+        s.power.total = 300;
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls[1]).toEqual([QueueType.Armory, defense.name, ObjectType.Building, 1]);
+    });
+
+    test("an already paid powered defense can finish and place without waiting for a power plant", () => {
         const s = gridBeforeSecondFactory(2600);
         s.context.campaign = { intent: "press", reserveCredits: 900, incomePerTick: 0 };
         const defense = s.request(QueueType.Armory, "TESLA", 55, 1500, QueueStatus.Active);
-        const head = s.queues.get(QueueType.Armory)!.items[0];
-        Object.assign(defense, { type: ObjectType.Building, power: -75 });
-        head.rules = defense;
-        Object.assign(head, { creditsEach: 1500, creditsSpent: 400 });
+        Object.assign(defense, { type: ObjectType.Building, power: -75, adjacent: 14 });
+        const queue = s.queues.get(QueueType.Armory)!;
+        queue.items = [{ rules: defense, quantity: 1, creditsEach: 1500, creditsSpent: 400 }];
         s.run();
-        expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Structures, s.plant.name, ObjectType.Building, 1]]);
+        expect(s.actions.queueForProduction).not.toHaveBeenCalled();
+        expect(s.actions.pauseProduction).not.toHaveBeenCalled();
+
+        queue.status = QueueStatus.Ready;
+        s.run();
+        expect(s.actions.placeBuilding).toHaveBeenCalledWith(defense.name, 6, 0);
+    });
+
+    test("placement failure and observed local threats release an optional defense from the power prerequisite", () => {
+        const s = gridBeforeSecondFactory(3000);
+        s.context.campaign = { intent: "press", reserveCredits: 900, incomePerTick: 0 };
+        const defense = s.request(QueueType.Armory, "TESLA", 55, 1500);
+        Object.assign(defense, { type: ObjectType.Building, power: -75, adjacent: 14 });
+        const queue = s.queues.get(QueueType.Structures)!;
+        queue.status = QueueStatus.Ready;
+        queue.items = [{ rules: s.plant, quantity: 1 }];
+        s.placement.permitted = false;
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Armory, defense.name, ObjectType.Building, 1);
+
+        s.placement.permitted = true;
+        s.actions.queueForProduction.mockClear();
+        s.context.campaign = { ...s.context.campaign, homeThreat: {
+            asset: new Vector2(), position: new Vector2(10, 0), eta: 60, ground: 1, air: 0,
+        } };
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Armory, defense.name, ObjectType.Building, 1);
     });
 });
 

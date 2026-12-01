@@ -73,6 +73,13 @@ const REPAIR_CHECK_INTERVAL = 30;
 const PLACEMENT_FAILURE_RETRY_THRESHOLD = 3;
 const PLACEMENT_FAILURE_CANCEL_THRESHOLD = 10;
 
+function getQueuePlacementFallback(game: GameApi, player: PlayerData, building: TechnoRules) {
+    const conYards = game.getVisibleUnits(player.name, "self", rules => rules.constructionYard);
+    const yardTile = conYards.length > 0 ? game.getUnitData(conYards[0])?.tile : undefined;
+    const center = yardTile ? new Vector2(yardTile.rx, yardTile.ry) : player.startLocation;
+    return getDefaultPlacementLocation(game, player, center, building);
+}
+
 export class QueueController {
     private queueStates: QueueState[] = [];
     private lastRepairCheckAt = 0;
@@ -458,7 +465,8 @@ export class QueueController {
             }
         }
         if (campaign.intent === "develop" || campaign.intent === "press") {
-            this.planPowerForApprovedBuildings(game, playerData, player.production, campaign.incomePerTick, reserve, orders, spends, admitted);
+            this.planPowerForApprovedBuildings(game, playerData, player.production, campaign.incomePerTick, reserve,
+                !campaign.homeThreat, orders, spends, admitted);
         }
         for (const queue of admitted) orders.get(queue)!.admitted = true;
         return orders;
@@ -466,37 +474,48 @@ export class QueueController {
 
     private planPowerForApprovedBuildings(
         game: GameApi, player: PlayerData, production: ProductionApi, incomePerTick: number, reserve: number,
-        orders: Map<QueueType, CampaignQueueOrder>, spends: readonly CampaignQueueSpend[], admitted: Set<QueueType>,
+        canDeferNewDefense: boolean, orders: Map<QueueType, CampaignQueueOrder>,
+        spends: readonly CampaignQueueSpend[], admitted: Set<QueueType>,
     ): void {
         const structures = orders.get(QueueType.Structures)!;
         const power = player.power;
-        if (!power || power.isLowPower || power.total <= 0 || structures.snapshot.status !== QueueStatus.Idle ||
-            (structures.decision && structures.decision.unit.power > 0)) return;
+        if (!power || power.isLowPower || power.total <= 0) return;
 
-        let additionalDrain = 0;
-        let priority = 1;
-        for (const queue of [QueueType.Structures, QueueType.Armory]) {
-            const { snapshot, decision } = orders.get(queue)!;
-            const rule = snapshot.status === QueueStatus.Idle ? decision?.unit : snapshot.items[0]?.rules;
-            const drain = -(rule?.power ?? 0);
-            if (drain <= 0 || (snapshot.status !== QueueStatus.Ready &&
-                snapshot.status !== QueueStatus.Active && !admitted.has(queue))) continue;
-            // Placed buildings already contribute to the public drain at spawn.
-            additionalDrain += drain;
-            priority = Math.max(priority, decision?.priority ?? 0);
+        const armory = orders.get(QueueType.Armory)!;
+        const spare = power.total - power.drain;
+        // Existing Armory commitments finish on their original schedule. Placed loads already count in drain.
+        const armoryDrain = canDeferNewDefense && armory.snapshot.status === QueueStatus.Idle && admitted.has(QueueType.Armory)
+            ? Math.max(0, -(armory.decision?.unit.power ?? 0)) : 0;
+        const armoryShortage = armoryDrain - spare;
+
+        const approvedStructure = admitted.has(QueueType.Structures) ? structures.decision : undefined;
+        if (structures.snapshot.status !== QueueStatus.Idle || (structures.decision?.unit.power ?? 0) > 0) {
+            const head = structures.snapshot.items[0]?.rules as TechnoRules | undefined;
+            const plant = head ?? approvedStructure?.unit;
+            const buildingPlant = !!head && structures.snapshot.status === QueueStatus.Active;
+            if (armoryShortage > 0 && plant && plant.power >= armoryShortage &&
+                (buildingPlant || (structures.snapshot.status === QueueStatus.Ready || admitted.has(QueueType.Structures)) &&
+                    getQueuePlacementFallback(game, player, plant))) {
+                admitted.delete(QueueType.Armory);
+            }
+            return;
         }
-        const shortage = power.drain + additionalDrain - power.total;
+
+        const structureDrain = Math.max(0, -(approvedStructure?.unit.power ?? 0));
+        const shortage = structureDrain + armoryDrain - spare;
         if (!(shortage > 0)) return;
 
         const reservedPayments = spends.reduce((total, spend) => total + remainingQueueCost(spend.snapshot) +
             (spend.snapshot.status === QueueStatus.Idle && admitted.has(spend.queue) ? spend.price : 0), 0);
+        const priority = Math.max(1, approvedStructure?.priority ?? 0, armoryDrain > 0 ? armory.decision?.priority ?? 0 : 0);
         for (const plant of production.getAvailableObjects(QueueType.Structures)) {
             if (!isDemandManagedPowerPlant(plant) || !(plant.power >= shortage) ||
                 !canFundCampaignDevelopment(player.credits - reservedPayments, incomePerTick, plant.cost, reserve) ||
-                !BUILDING_NAME_TO_RULES.get(plant.name)?.getPlacementLocation(game, player, plant, "brutal")) continue;
+                !getQueuePlacementFallback(game, player, plant)) continue;
             // Reserve the approved load's budget but use the shared Structures slot for the plant first.
             structures.decision = { unit: plant, priority };
             admitted.add(QueueType.Structures);
+            if (armoryShortage > 0) admitted.delete(QueueType.Armory);
             return;
         }
     }
@@ -616,12 +635,7 @@ export class QueueController {
 
                 if (!canPlace || failures >= (difficulty === "brutal" ? sp(game, playerData.name, 'production.placementRetryCount') : PLACEMENT_FAILURE_RETRY_THRESHOLD)) {
                     // After threshold, find an alternative placement location
-                    const conYards = game.getVisibleUnits(playerData.name, "self", (r: TechnoRules) => r.constructionYard);
-                    const conYardData = conYards.length > 0 ? game.getUnitData(conYards[0]) : undefined;
-                    const centerPoint = conYardData?.tile
-                        ? new Vector2(conYardData.tile.rx, conYardData.tile.ry)
-                        : playerData.startLocation;
-                    const altLocation = getDefaultPlacementLocation(game, playerData, centerPoint, readyUnit);
+                    const altLocation = getQueuePlacementFallback(game, playerData, readyUnit);
                     if (altLocation) {
                         logger(`Retrying ${readyUnit.name} at alternative location (${altLocation.rx},${altLocation.ry}) after ${failures} failures`);
                         placeX = altLocation.rx;
