@@ -283,7 +283,7 @@ export class CombatSquad implements Squad {
                             (this.visibleCrusherTiles ??= new Map()).set(id, { rx, ry, z });
                         }
                         if (this.crushEgress.has(unit.id)) continue;
-                        const deployed = (unit.stance as any) === StanceType.Deployed;
+                        const deployed = Number(unit.stance) === StanceType.Deployed;
                         const canUndeploy = deployed && Number.isFinite(unit.rules.speed) && unit.rules.speed > 0 && !isFiringBurst(unit);
                         const sidestep = (canUndeploy || canSidestepCrusher(unit)) && crushers.length && previousCrushers &&
                             tick >= (this.maneuverUntil.get(unit.id) ?? 0)
@@ -501,7 +501,7 @@ export class CombatSquad implements Squad {
         const { game, player, actionBatcher } = context;
         const elevation = defender.tile.z + defender.tileElevation;
         const canRespond = defender.ammo !== 0 && (!defense.deployedGiOnly ||
-            (defender.name === "E1" && defender.stance === StanceType.Deployed));
+            (defender.name === "E1" && Number(defender.stance) === StanceType.Deployed));
         const target = canRespond ? defense.threats.find(engineer => {
             if (defender.zone !== engineer.zone || !!defender.onBridge !== !!engineer.onBridge ||
                 elevation !== engineer.tile.z + engineer.tileElevation) return false;
@@ -509,7 +509,7 @@ export class CombatSquad implements Squad {
             if (!shot) return false;
             // A deployed GI can aim at the engineer while its previous single shot cools down.
             // A first aim, burst in progress, or zero/unknown cooldown stays uninterrupted.
-            if (coolingShotOnly && (defender.isFiring !== false || defender.attackState !== AttackState.PrepareToFire ||
+            if (coolingShotOnly && (defender.isFiring !== false || Number(defender.attackState) !== AttackState.PrepareToFire ||
                 !(shot.weapon.cooldownTicks > 0) || (shot.weapon.rules.burst ?? 1) !== 1)) return false;
             const distance = shot.weapon.rules.cellRangefinding ? getDistanceBetweenUnits(defender, engineer) :
                 defender.worldPosition.distanceTo(engineer.worldPosition) / Coords.LEPTONS_PER_TILE;
