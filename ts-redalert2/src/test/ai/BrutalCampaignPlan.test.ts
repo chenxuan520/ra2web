@@ -61,7 +61,7 @@ describe("a shared Brutal campaign plan", () => {
         f.own.push(f.tank(6, 26, 24), f.tank(7, 32, 24), f.tank(8, 33, 24));
         expect(f.at(24).intent).toBe("develop");
 
-        f.enemies.push(f.tank(10, 33, 24, "HTNK"), f.tank(11, 35, 24, "HTNK"));
+        f.enemies.push(f.tank(10, 31, 24, "HTNK"), f.tank(11, 33, 24, "HTNK"));
         f.own.splice(5);
         const emergency = f.at(48);
         expect(emergency.intent).toBe("recover");
@@ -112,6 +112,18 @@ describe("a shared Brutal campaign plan", () => {
         expect(advance.homeThreat?.ground).toBe(2);
         expect(advance.homeThreat?.asset).toEqual(new Vector2(40, 24));
         expect(advance.homeThreat?.eta).toBe(160);
+    });
+
+    test("a distant stationary armored group does not keep production locked in defense", () => {
+        const f = fixture();
+        f.enemies.push(f.tank(10, 41, 24, "HTNK"), f.tank(11, 43, 24, "HTNK"));
+        for (const tick of [0, 24, 240]) {
+            const plan = f.at(tick);
+            expect(plan.homeThreat).toBeUndefined();
+            expect(plan.intent).toBe("develop");
+        }
+        f.enemies.forEach(enemy => { enemy.tile.rx -= 4; });
+        expect(f.at(264).intent).toBe("defend");
     });
 
     test("forecasts only observed near-dock unloading and recurring oil", () => {

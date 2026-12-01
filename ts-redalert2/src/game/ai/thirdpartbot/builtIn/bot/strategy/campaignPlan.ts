@@ -71,16 +71,19 @@ function findHomeThreat(game: GameApi, assets: { unit: UnitData; anchor: UnitDat
             if (["DRON", "TERROR"].includes(unit.name) && (!asset.rules.harvester || distance > reach + 4)) return [];
             const approach = Math.max(0, distance - reach - 1);
             const nominalEta = Math.ceil(approach * Coords.LEPTONS_PER_TILE / (mobile * 1.5));
-            const near = distance <= reach + 14 && nominalEta <= 360;
+            // Static proximity is enough only near actual firing range. In the outer band use
+            // observed movement instead of assuming a distant group can or will cross the route.
+            const near = distance <= reach + (airborne ? 8 : 5) && nominalEta <= 360;
             const prior = priorPositions.get(unit.id);
             const closure = prior ? prior.distanceTo(point) - distance : 0;
             const estimatedArrival = closure > 0.75 ? Math.ceil(approach * elapsed / closure) : Infinity;
-            const approaching = !airborne && unit.rules.type === ObjectType.Vehicle && distance <= 32 && estimatedArrival <= 360;
+            const approachRange = unit.rules.type === ObjectType.Vehicle ? 32 : 22;
+            const approaching = !airborne && distance <= approachRange && estimatedArrival <= 360;
             if (!near && !approaching) return [];
-            return [{ id: unit.id, position, airborne, distance, reach, eta: Math.min(nominalEta, estimatedArrival), near }];
+            return [{ id: unit.id, position, airborne, eta: Math.min(nominalEta, estimatedArrival), near }];
         }).sort((a, b) => a.eta - b.eta || a.id - b.id);
         const first = contacts[0];
-        if (!first || (contacts.length === 1 && (!first.near || first.distance > first.reach + (first.airborne ? 8 : 5)))) continue;
+        if (!first || (contacts.length === 1 && !first.near)) continue;
         const ground = contacts.filter(contact => !contact.airborne).length;
         const air = contacts.length - ground;
         const rank = (asset.rules.constructionYard ? 80 : 0) + Math.min(5, contacts.length) * 40 - first.eta;
