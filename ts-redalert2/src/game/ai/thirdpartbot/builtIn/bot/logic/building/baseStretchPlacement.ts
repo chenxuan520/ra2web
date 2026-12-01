@@ -3,6 +3,7 @@ import { sp } from "../../strategy/params";
 import { getKnownEnemyBuildings } from "../common/enemyIntel";
 import { getAdjacencyTiles, getDefaultPlacementLocation } from "./buildingRules";
 import { hasClearWarFactoryExit } from "./firstFactoryPlacement";
+import { compareOpeningRefineryRoutes, MAX_OPENING_REFINERY_SITES } from "./openingRefineryRoute";
 
 export interface VisibleResourcePatch {
     id: string;
@@ -411,6 +412,7 @@ export function getBrutalRefineryPlacement(
     playerData: PlayerData,
     technoRules: TechnoRules,
     requiredPatch?: VisibleResourcePatch,
+    verifyOpeningRoute = false,
 ): { rx: number; ry: number } | undefined {
     const placementData = game.getBuildingPlacementData(technoRules.name) as any;
     const fw = placementData?.foundation?.width ?? 4;
@@ -428,6 +430,8 @@ export function getBrutalRefineryPlacement(
         if (usefulSite) return usefulSite;
     }
 
+    const isLegalRefinerySite = (tile: Tile) => !blocksExistingProductionExit(game, playerData, tile, fw, fh) &&
+        hasClearRefineryExit(game, tile, fw, fh) && game.canPlaceBuilding(playerData.name, technoRules.name, tile);
     for (const minSpace of [2, 1, 0]) {
         const tiles = getAdjacencyTiles(game, playerData, technoRules, false, minSpace);
         if (tiles.length === 0) continue;
@@ -458,16 +462,17 @@ export function getBrutalRefineryPlacement(
             })
             .sort((a, b) => b.score - a.score || a.tile.rx - b.tile.rx || a.tile.ry - b.tile.ry);
 
-        for (const entry of scored) {
-            if (
-                entry.tile &&
-                !blocksExistingProductionExit(game, playerData, entry.tile, fw, fh) &&
-                hasClearRefineryExit(game, entry.tile, fw, fh) &&
-                game.canPlaceBuilding(playerData.name, technoRules.name, entry.tile)
-            ) {
-                return entry.tile;
-            }
+        const incumbent = scored.findIndex(({ tile }) => isLegalRefinerySite(tile));
+        if (incumbent < 0) continue;
+        if (verifyOpeningRoute && existingRefineries.length === 0 && technoRules.name === "NAREFN" && technoRules.freeUnit === "HARV" &&
+            placementData?.foundation?.width > 0 && placementData?.foundation?.height > 0 &&
+            !game.getVisibleUnits(playerData.name, "self", rules => rules.weaponsFactory).length) {
+            const serviceRadius = sp(game, playerData.name, "economy.refineryServiceRadius");
+            return compareOpeningRefineryRoutes(game, playerData.name, fw, fh,
+                scored.slice(incumbent, incumbent + MAX_OPENING_REFINERY_SITES).map(({ tile }) => tile),
+                isLegalRefinerySite, queue => getVisibleResourceTilesNear(game, playerData, queue, serviceRadius));
         }
+        return scored[incumbent].tile;
     }
     return undefined;
 }

@@ -1,4 +1,4 @@
-import { GameApi, PlayerData, QueueType, TechnoRules } from "../../../../game-api";
+import { GameApi, PlayerData, QueueStatus, QueueType, TechnoRules } from "../../../../game-api";
 import { MissionContext } from "../../common/context";
 import { DebugLogger, maxBy } from "../../common/utils";
 import { buildStructureAtLocation, Mission, MissionAction, noop } from "../mission";
@@ -44,9 +44,9 @@ export class BaseBuildingMission extends Mission {
 
         const { game, matchAwareness } = context;
         const threatCache = matchAwareness.getThreatCache();
-        const committedNames = context.difficulty === "brutal"
-            ? new Set(context.player.production.getQueueData(this.queueType).items.map(item => item.rules.name))
-            : new Set<string>();
+        const production = context.difficulty === "brutal" ? context.player.production.getQueueData(this.queueType) : undefined;
+        const committedNames = new Set(production?.items.map(item => item.rules.name));
+        const readyRefinery = production?.status === QueueStatus.Ready && production.items[0]?.rules.name === "NAREFN";
         const campaign = context.difficulty === "brutal" ? context.campaign : undefined;
         const situation = campaign && readStrategicSituation(game, playerData);
         const budgetPower = campaign?.intent === "develop" || campaign?.intent === "press";
@@ -91,7 +91,7 @@ export class BaseBuildingMission extends Mission {
                     ? (game.canPlaceBuilding(playerData.name, site.name, site.tile) ? site.tile : undefined)
                     : campaign?.development === "refinery" && candidate.development === "refinery"
                         ? getBrutalRefineryPlacement(game, playerData, candidate.option)
-                        : this.getBestLocationForStructure(game, playerData, candidate.option, context.difficulty);
+                        : this.getBestLocationForStructure(game, playerData, candidate.option, context.difficulty, readyRefinery);
                 if (location) {
                     return buildStructureAtLocation(candidate.option.name, candidate.priority, location.rx, location.ry);
                 }
@@ -155,7 +155,12 @@ export class BaseBuildingMission extends Mission {
         playerData: PlayerData,
         objectReady: TechnoRules,
         difficulty?: "normal" | "brutal",
+        readyRefinery = false,
     ): { rx: number; ry: number } | undefined {
+        if (readyRefinery && objectReady.name === "NAREFN") {
+            const site = getBrutalRefineryPlacement(game, playerData, objectReady, undefined, true);
+            if (site) return site;
+        }
         if (difficulty === "brutal" && objectReady.name === "GTGCAN") {
             return selectOptimalDefenseMatrixTile(game, playerData, objectReady) ?? getGrandCannonPlacement(game, playerData, objectReady);
         }
