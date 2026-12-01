@@ -134,9 +134,9 @@ export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: D
         // Pack the ConYard (`OrderType.Move` -> `UndeployIntoTask`) toward our War Factory so the Engineer cannot capture it!
         const retreatTarget = factories[0]
             ? posOf(factories[0])
-            : cyCenter.clone().add(cyCenter.clone().sub(posOf(nearbyEngineer)));
+            : cyCenter.clone().add(cyCenter.clone().sub(posOf(closingEngineer)));
         player.actions.orderUnits([cy.id], OrderType.Move, Math.round(retreatTarget.x), Math.round(retreatTarget.y));
-        logger?.(`Anti-Heist Reflex: packing ConYard #${cy.id} to dodge enemy ${nearbyEngineer.name} #${nearbyEngineer.id}!`);
+        logger?.(`Anti-Heist Reflex: packing ConYard #${cy.id} to dodge enemy ${closingEngineer.name} #${closingEngineer.id}!`);
     }
 }
 

@@ -1,4 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
+import { BuildStatus } from "../../game/gameobject/Building";
 import {
     AttackState,
     LandType,
@@ -1613,6 +1614,7 @@ describe("Super-Brutal AI upgrades", () => {
             zone: ZoneType.Ground,
             hitPoints: 1000,
             maxHitPoints: 1000,
+            canMove: true,
             tile: { rx: 35, ry: 35, z: 0 },
             rules: { name: "CMIN", type: ObjectType.Vehicle, harvester: true },
         };
@@ -1623,6 +1625,7 @@ describe("Super-Brutal AI upgrades", () => {
             type: ObjectType.Building,
             hitPoints: 1000,
             maxHitPoints: 1000,
+            buildStatus: BuildStatus.Ready,
             tile: { rx: 20, ry: 20, z: 0 },
             rules: { name: "GAREFN", type: ObjectType.Building, refinery: true },
         };
@@ -1704,6 +1707,19 @@ describe("Super-Brutal AI upgrades", () => {
 
         pTick = 3120;
         cmin.hitPoints = 850;
+        expect(isVehicleParasiteInfested(parasiteGame, "allied", 501)).toBe(false);
+
+        pTick = 3121;
+        cmin.hasActiveParasite = true;
+        expect(isVehicleParasiteInfested(parasiteGame, "allied", 501)).toBe(true);
+        pTick = 3122;
+        cmin.hasActiveParasite = false;
+        expect(isVehicleParasiteInfested(parasiteGame, "allied", 501)).toBe(false);
+        pTick = 3123;
+        cmin.hitPoints = 800;
+        updateParasiteWatch(parasiteGame, "allied");
+        pTick = 3124;
+        cmin.hitPoints = 750;
         expect(isVehicleParasiteInfested(parasiteGame, "allied", 501)).toBe(false);
 
         let engCredits = 350;
