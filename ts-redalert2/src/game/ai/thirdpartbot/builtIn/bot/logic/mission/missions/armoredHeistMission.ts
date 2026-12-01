@@ -75,9 +75,9 @@ export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: D
         .filter((e): e is UnitData => isObservedLivingUnit(e) && !!e.tile);
     if (enemyEngineers.length === 0) return;
 
-    const ownBunkersAndDogs = game
+    const ownAntiInfantryDefenders = game
         .getVisibleUnits(player.name, "self", (r) =>
-            ["GAPILL", "NALASR", "DOG", "ADOG"].includes(r.name),
+            ["GAPILL", "NALASR", "DOG", "ADOG", "E1", "E2", "FV", "HTK", "DRON", "MTNK", "HTNK"].includes(r.name),
         )
         .map((id) => game.getUnitData(id))
         .filter((u): u is UnitData => !!u && !!u.tile && u.hitPoints > 0);
@@ -92,22 +92,42 @@ export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: D
         if (!cy?.tile) continue;
         const cyCenter = new Vector2(cy.tile.rx + 1.5, cy.tile.ry + 1.5);
 
-        const closingEngineer = enemyEngineers.find((eng) => posOf(eng).distanceTo(cyCenter) <= 5.8);
-        if (!closingEngineer) continue;
+        const nearbyEngineer = enemyEngineers.find((eng) => posOf(eng).distanceTo(cyCenter) <= 6.5);
+        if (!nearbyEngineer) continue;
 
-        // Check if an already-placed Pillbox/Sentry Gun or adjacent Dog has this Engineer covered
-        const coveredByDefense = ownBunkersAndDogs.some((g) => {
-            const maxR = g.name === "DOG" || g.name === "ADOG" ? 3.5 : 6.0;
-            return posOf(g).distanceTo(posOf(closingEngineer)) <= maxR;
+        // First order nearby mobile defenders (`<= 6` tiles) to intercept/bite/crush the dismounted Engineer!
+        const mobileInterceptors = ownAntiInfantryDefenders.filter(
+            (g) => g.canMove && posOf(g).distanceTo(posOf(nearbyEngineer)) <= 6.0,
+        );
+        if (mobileInterceptors.length > 0) {
+            player.actions.orderUnits(
+                mobileInterceptors.slice(0, 2).map((g) => g.id),
+                OrderType.Attack,
+                nearbyEngineer.id,
+            );
+        }
+
+        // Pro `CP07` Discipline: NEVER pack ConYard for transports (`FV`/`HTK`), ONLY when an on-foot Engineer is within <= 5.6 tiles
+        // (`ConYard 4x4 footprint radius is 2.1 tiles + ~22-tick UndeployInto animation requires >= 5.5 tiles from cyCenter!`)
+        if (posOf(nearbyEngineer).distanceTo(cyCenter) > 5.6) continue;
+
+        const coveredByDefense = ownAntiInfantryDefenders.some((g) => {
+            const maxR =
+                g.name === "DOG" || g.name === "ADOG"
+                    ? 3.6
+                    : g.name === "GAPILL" || g.name === "NALASR"
+                      ? 6.0
+                      : 0;
+            return maxR > 0 && posOf(g).distanceTo(posOf(nearbyEngineer)) <= maxR;
         });
         if (coveredByDefense) continue;
 
         // Pack the ConYard (`OrderType.Move` -> `UndeployIntoTask`) toward our War Factory so the Engineer cannot capture it!
         const retreatTarget = factories[0]
             ? posOf(factories[0])
-            : cyCenter.clone().add(cyCenter.clone().sub(posOf(closingEngineer)));
+            : cyCenter.clone().add(cyCenter.clone().sub(posOf(nearbyEngineer)));
         player.actions.orderUnits([cy.id], OrderType.Move, Math.round(retreatTarget.x), Math.round(retreatTarget.y));
-        logger?.(`Anti-Heist Reflex: packing ConYard #${cy.id} to dodge enemy ${closingEngineer.name} #${closingEngineer.id}!`);
+        logger?.(`Anti-Heist Reflex: packing ConYard #${cy.id} to dodge enemy ${nearbyEngineer.name} #${nearbyEngineer.id}!`);
     }
 }
 

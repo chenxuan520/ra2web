@@ -12,6 +12,7 @@ import { DebugLogger, toPathNode, toVector2 } from "../../common/utils";
 import { computeAdjacentRect, getAdjacentTiles } from "../../common/tileUtils";
 import { MissionContext, SupabotContext } from "../../common/context";
 import { UnitComposition } from "../../../strategy/strategy";
+import { sampleBattlefieldAt } from "../../common/battlefieldField";
 
 const CAPTURE_COOLDOWN_TICKS = 30;
 
@@ -152,48 +153,93 @@ export class EngineerMissionFactory {
             return;
         }
         this.lastCheckAt = game.getCurrentTick();
+        const isBrutal = context.difficulty === "brutal";
+        const tick = game.getCurrentTick();
+
+        // Pro 3-Gate Tech Capture Discipline (`能占、能守、不伤首波重工节奏`):
+        // Never drain $500-$1500 on multiple early Engineers before Refinery #1 + War Factory #1 or when low on cash!
+        if (isBrutal) {
+            const refineries = game.getVisibleUnits(playerData.name, "self", (r) => r.refinery).length;
+            const factories = game.getVisibleUnits(playerData.name, "self", (r) => r.weaponsFactory).length;
+            if (refineries < 1 || playerData.credits < 600) return;
+            if (factories < 1 && playerData.credits < 1400) return;
+            const activeEngMissions = missionController
+                .getMissions()
+                .filter((m) => m instanceof EngineerMission).length;
+            const maxConcurrent = tick < 7200 ? 1 : 2;
+            if (activeEngMissions >= maxConcurrent) return;
+        }
+
         const eligibleTechBuildings = game.getVisibleUnits(
             playerData.name,
             "hostile",
-            (r) => r.capturable && r.produceCashAmount > 0,
+            (r) => r.capturable && (r.produceCashAmount > 0 || (isBrutal && r.name === "CAOUTP")),
         );
-        const enemyCombatants = context.difficulty === "brutal"
-            ? game.getVisibleUnits(playerData.name, "enemy", (r) => r.isSelectableCombatant || Boolean(r.primary || r.secondary || r.canBeOccupied))
-                .map((id) => game.getUnitData(id))
-                .filter((u): u is UnitData => !!u && !!u.tile)
+        const enemyCombatants = isBrutal
+            ? game
+                  .getVisibleUnits(
+                      playerData.name,
+                      "enemy",
+                      (r) => r.isSelectableCombatant || Boolean(r.primary || r.secondary || r.canBeOccupied),
+                  )
+                  .map((id) => game.getUnitData(id))
+                  .filter((u): u is UnitData => !!u && !!u.tile)
             : [];
 
-        eligibleTechBuildings.forEach((techBuildingId) => {
+        const startLoc = playerData.startLocation;
+        const sortedTargets = isBrutal && startLoc
+            ? [...eligibleTechBuildings].sort((a, b) => {
+                  const ta = game.getGameObjectData(a)?.tile;
+                  const tb = game.getGameObjectData(b)?.tile;
+                  const da = ta ? (ta.rx - startLoc.x) ** 2 + (ta.ry - startLoc.y) ** 2 : Infinity;
+                  const db = tb ? (tb.rx - startLoc.x) ** 2 + (tb.ry - startLoc.y) ** 2 : Infinity;
+                  return da - db || a - b;
+              })
+            : eligibleTechBuildings;
+
+        let spawnedThisCheck = 0;
+        sortedTargets.forEach((techBuildingId) => {
+            if (isBrutal && spawnedThisCheck >= 1) return;
             if (
                 this.lostEngineerCounts[techBuildingId] >= MAX_CAPTURE_ATTEMPT_COUNT ||
                 this.noPathCounts[techBuildingId] >= MAX_CAPTURE_ATTEMPT_COUNT
             ) {
                 return;
             }
-            if (context.difficulty === "brutal") {
+            if (isBrutal) {
                 const targetObj = game.getGameObjectData(techBuildingId);
                 if (!targetObj?.tile) return;
-                // Do not feed unescorted $500 engineers into an enemy-camped oil derrick
+                const factories = game.getVisibleUnits(playerData.name, "self", (r) => r.weaponsFactory).length;
+                if (factories < 1 && startLoc && Math.hypot(targetObj.tile.rx - startLoc.x, targetObj.tile.ry - startLoc.y) > 26) {
+                    return;
+                }
+                // Do not feed unescorted $500 engineers into an enemy-camped or high-threat oil derrick
                 const camped = enemyCombatants.some(
-                    (e) => Math.hypot(e.tile.rx - targetObj.tile.rx, e.tile.ry - targetObj.tile.ry) <= 12,
+                    (e) => Math.hypot(e.tile.rx - targetObj.tile.rx, e.tile.ry - targetObj.tile.ry) <= 13,
                 );
-                if (camped && (this.lostEngineerCounts[techBuildingId] ?? 0) === 0) {
+                const fieldSample = sampleBattlefieldAt(game, playerData.name, targetObj.tile.rx, targetObj.tile.ry);
+                if ((camped || fieldSample.enemyThreat > 25) && (this.lostEngineerCounts[techBuildingId] ?? 0) === 0) {
                     return;
                 }
             }
             const escortLevel = (this.lostEngineerCounts[techBuildingId] ?? 0) + 1;
-            missionController.addMission(
-                new EngineerMission("capture-" + techBuildingId, 100, techBuildingId, escortLevel, logger).withOnFinish(
-                    (unitIds, reason) => {
-                        if (reason === LOST_ENGINEER) {
-                            this.lostEngineerCounts[techBuildingId] =
-                                (this.lostEngineerCounts[techBuildingId] ?? 0) + 1;
-                        } else if (reason === NO_PATH) {
-                            this.noPathCounts[techBuildingId] = (this.noPathCounts[techBuildingId] ?? 0) + 1;
-                        }
-                    },
-                ),
+            const added = missionController.addMission(
+                new EngineerMission(
+                    "capture-" + techBuildingId,
+                    isBrutal ? 78 : 100,
+                    techBuildingId,
+                    escortLevel,
+                    logger,
+                ).withOnFinish((unitIds, reason) => {
+                    if (reason === LOST_ENGINEER) {
+                        this.lostEngineerCounts[techBuildingId] =
+                            (this.lostEngineerCounts[techBuildingId] ?? 0) + 1;
+                    } else if (reason === NO_PATH) {
+                        this.noPathCounts[techBuildingId] = (this.noPathCounts[techBuildingId] ?? 0) + 1;
+                    }
+                }),
             );
+            if (added) spawnedThisCheck++;
         });
     }
 }

@@ -26,6 +26,11 @@ import {
     selectTerrainAdvantageStagingPoint,
 } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/utilityEngine";
 import { runAssetMicroDirector } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/assetMicroDirector";
+import { hasActiveParasiteEmergency, isVehicleParasiteInfested, updateParasiteWatch } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/parasiteCure";
+import { computeVisibleSafeResourcePool, getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getLateWarFloatingFactoryPriority } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/brutalEconomyBoost";
+import { evacuateLiveDamagedMiners } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/minerEscortMission";
+import { EngineerMissionFactory } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/engineerMission";
+import { MissionController } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
 import { evaluateTerrorDroneProductionPriority } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/terrorDroneMission";
 import { McvRelocateMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/mcvRelocateMission";
 import {
@@ -1528,5 +1533,210 @@ describe("Super-Brutal AI upgrades", () => {
         dirTick = 4296;
         runAssetMicroDirector(dirCtx, () => {});
         expect(soldIds).toContain(35);
+    });
+
+    test("pro macro refinery-sell harvester boom, 4-5 war factories, parasite instant cure & 3-gate tech capture", () => {
+        const richTiles = Array.from({ length: 40 }, (_, idx) => ({
+            tile: { rx: 20 + (idx % 10), ry: 20 + Math.floor(idx / 10), z: 0 },
+            ore: 12,
+            gems: idx < 10 ? 8 : 0,
+            spawnsOre: idx === 0 || idx === 1,
+        }));
+        let macroTick = 8400;
+        let enemyMinersCount = 0;
+        let enemyFactoriesCount = 0;
+        const sovPlayer: any = {
+            name: "sov",
+            country: { name: "Russians", side: 1 },
+            credits: 1200,
+            power: { total: 400, drain: 200, isLowPower: false },
+            startLocation: new Vector2(18, 18),
+        };
+        const macroGame: any = {
+            getCurrentTick: () => macroTick,
+            getPlayerData: () => sovPlayer,
+            getPlayers: () => ["sov", "enemy"],
+            areAlliedPlayers: () => false,
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) => {
+                if (rel === "enemy") {
+                    const out: number[] = [];
+                    if (pred({ harvester: true, type: ObjectType.Vehicle })) {
+                        for (let i = 0; i < enemyMinersCount; i++) out.push(200 + i);
+                    }
+                    if (pred({ weaponsFactory: true, type: ObjectType.Building })) {
+                        for (let i = 0; i < enemyFactoriesCount; i++) out.push(300 + i);
+                    }
+                    return out;
+                }
+                return [];
+            },
+            getUnitData: () => undefined,
+            getGameObjectData: () => undefined,
+            mapApi: {
+                getRealMapSize: () => ({ width: 120, height: 120 }),
+                isVisibleTile: () => true,
+                getAllTilesResourceData: () => richTiles,
+            },
+        };
+        const pool = computeVisibleSafeResourcePool(macroGame, sovPlayer);
+        expect(pool.targetMiners).toBeGreaterThanOrEqual(8);
+        expect(pool.targetMiners).toBeLessThanOrEqual(10);
+
+        expect(getBrutalThirdRefineryBoost(macroGame, 2, 2, 4, 6, 900, false, sovPlayer)).toBe(46);
+        enemyFactoriesCount = 2;
+        enemyMinersCount = 2;
+        const fiveEnemyTanksGame: any = {
+            ...macroGame,
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) => {
+                if (rel === "enemy") {
+                    if (pred({ type: ObjectType.Vehicle, isSelectableCombatant: true, harvester: false })) return [1, 2, 3, 4, 5];
+                    if (pred({ harvester: true, type: ObjectType.Vehicle })) return [201, 202];
+                    if (pred({ weaponsFactory: true, type: ObjectType.Building })) return [301, 302];
+                }
+                return [];
+            },
+        };
+        expect(getBrutalThirdRefineryBoost(fiveEnemyTanksGame, 2, 2, 4, 6, 900, false, sovPlayer)).toBeUndefined();
+
+        macroTick = 10200;
+        expect(getLateWarFloatingFactoryPriority(macroGame, 2, 2, 6, 1800)).toBe(52);
+        expect(getLateWarFloatingFactoryPriority(macroGame, 3, 2, 7, 1500)).toBe(50);
+        macroTick = 13200;
+        expect(getLateWarFloatingFactoryPriority(macroGame, 4, 2, 9, 2400)).toBe(48);
+
+        let pTick = 3000;
+        const cmin: any = {
+            id: 501,
+            name: "CMIN",
+            owner: "allied",
+            type: ObjectType.Vehicle,
+            zone: ZoneType.Ground,
+            hitPoints: 1000,
+            maxHitPoints: 1000,
+            tile: { rx: 35, ry: 35, z: 0 },
+            rules: { name: "CMIN", type: ObjectType.Vehicle, harvester: true },
+        };
+        const alliedRef: any = {
+            id: 601,
+            name: "GAREFN",
+            owner: "allied",
+            type: ObjectType.Building,
+            hitPoints: 1000,
+            maxHitPoints: 1000,
+            tile: { rx: 20, ry: 20, z: 0 },
+            rules: { name: "GAREFN", type: ObjectType.Building, refinery: true },
+        };
+        let externalTankNear = false;
+        const externalEnemyTank: any = {
+            id: 701,
+            name: "HTNK",
+            owner: "sov",
+            type: ObjectType.Vehicle,
+            zone: ZoneType.Ground,
+            hitPoints: 400,
+            maxHitPoints: 400,
+            tile: { rx: 38, ry: 35, z: 0 },
+            rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true, primary: "120mm" },
+        };
+        const parasiteGame: any = {
+            getCurrentTick: () => pTick,
+            getPlayers: () => ["allied", "sov"],
+            areAlliedPlayers: () => false,
+            getPlayerData: (n: string) => ({
+                name: n,
+                country: { name: n === "sov" ? "Russians" : "Americans", side: n === "sov" ? 1 : 0 },
+                credits: 900,
+                power: { total: 300, drain: 150, isLowPower: false },
+            }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) => {
+                if (rel === "enemy") {
+                    return externalTankNear && pred(externalEnemyTank.rules) ? [701] : [];
+                }
+                return [cmin, alliedRef].filter((u) => pred(u.rules)).map((u) => u.id);
+            },
+            getUnitData: (id: number) => [cmin, alliedRef, externalEnemyTank].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [cmin, alliedRef, externalEnemyTank].find((u) => u.id === id),
+        };
+        updateParasiteWatch(parasiteGame, "allied");
+        externalTankNear = true;
+        pTick = 3012;
+        cmin.hitPoints = 940;
+        updateParasiteWatch(parasiteGame, "allied");
+        pTick = 3024;
+        cmin.hitPoints = 880;
+        expect(isVehicleParasiteInfested(parasiteGame, "allied", 501)).toBe(false);
+
+        externalTankNear = false;
+        pTick = 3060;
+        cmin.hitPoints = 830;
+        updateParasiteWatch(parasiteGame, "allied");
+        pTick = 3090;
+        cmin.hitPoints = 780;
+        expect(isVehicleParasiteInfested(parasiteGame, "allied", 501)).toBe(true);
+        expect(hasActiveParasiteEmergency(parasiteGame, "allied")).toBe(true);
+        expect(
+            getBrutalMidLateRadarPriority(
+                parasiteGame,
+                parasiteGame.getPlayerData("allied"),
+                "GADEPT",
+                0,
+                2,
+                1,
+                3,
+                4,
+                900,
+                false,
+            ),
+        ).toBe(68);
+
+        const cminOrders: any[][] = [];
+        evacuateLiveDamagedMiners(
+            parasiteGame,
+            "allied",
+            { orderUnits: (...args: any[]) => cminOrders.push(args) },
+            [cmin],
+            [],
+            0.35,
+            12,
+            14,
+        );
+        expect(cminOrders.some((o) => o[0][0] === 501 && o[1] === OrderType.Dock && o[2] === 601)).toBe(true);
+
+        pTick = 3120;
+        cmin.hitPoints = 850;
+        expect(isVehicleParasiteInfested(parasiteGame, "allied", 501)).toBe(false);
+
+        let engCredits = 350;
+        const oilObj: any = { id: 901, name: "CAOILD", owner: "Neutral", tile: { rx: 28, ry: 20, z: 0 }, rules: { name: "CAOILD", capturable: true, produceCashAmount: 20 } };
+        const shopObj: any = { id: 902, name: "CAOUTP", owner: "Neutral", tile: { rx: 24, ry: 20, z: 0 }, rules: { name: "CAOUTP", capturable: true, produceCashAmount: 0 } };
+        const ownRefUnit: any = { id: 910, name: "NAREFN", owner: "sov", tile: { rx: 18, ry: 18, z: 0 }, rules: { name: "NAREFN", refinery: true } };
+        const ownWfUnit: any = { id: 911, name: "NAWEAP", owner: "sov", tile: { rx: 20, ry: 22, z: 0 }, rules: { name: "NAWEAP", weaponsFactory: true } };
+        let engTick = 2400;
+        const engGame: any = {
+            getCurrentTick: () => engTick,
+            getPlayerData: () => ({ name: "sov", credits: engCredits, startLocation: new Vector2(18, 18), country: { name: "Russians", side: 1 } }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) => {
+                if (rel === "hostile") return [oilObj, shopObj].filter((u) => pred(u.rules)).map((u) => u.id);
+                if (rel === "enemy") return [];
+                return [ownRefUnit, ownWfUnit].filter((u) => pred(u.rules)).map((u) => u.id);
+            },
+            getUnitData: (id: number) => [oilObj, shopObj, ownRefUnit, ownWfUnit].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [oilObj, shopObj, ownRefUnit, ownWfUnit].find((u) => u.id === id),
+            mapApi: {
+                getRealMapSize: () => ({ width: 80, height: 80 }),
+                getTile: (rx: number, ry: number) => ({ rx, ry, z: 0, landType: LandType.Clear }),
+                isPassableTile: () => true,
+            },
+        };
+        const factory = new EngineerMissionFactory();
+        const mc = new MissionController(() => {});
+        factory.maybeCreateMissions({ difficulty: "brutal", game: engGame, player: { name: "sov" } } as any, mc, () => {});
+        expect(mc.getMissions().length).toBe(0);
+
+        engCredits = 1000;
+        engTick = 2500;
+        factory.maybeCreateMissions({ difficulty: "brutal", game: engGame, player: { name: "sov" } } as any, mc, () => {});
+        expect(mc.getMissions().length).toBe(1);
+        expect((mc.getMissions()[0] as any).targetId).toBe(902);
     });
 });

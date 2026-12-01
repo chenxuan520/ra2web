@@ -12,6 +12,10 @@ const RING_DIRS: readonly [number, number][] = [
     [1, 1], [-1, 1], [-1, -1], [1, -1],
 ];
 
+function otherSpocketsCloser(pt: Vector2, dSelf: number, otherSpawns: Vector2[]): boolean {
+    return otherSpawns.every((sp) => dSelf <= pt.distanceTo(sp) * 0.92);
+}
+
 /**
  * Immediate home-perimeter scout & anti-scout sentinel:
  * 1. As soon as Barracks completes, trains 1 dog at high priority to sweep shrouded tiles within 16-26 tiles
@@ -55,6 +59,50 @@ export class PerimeterScoutMission extends Mission {
                     continue;
                 }
                 pts.push(new Vector2(rx, ry));
+            }
+        }
+
+        // Append up to 2 close natural-pocket corners (`<= 38` tiles from startLocation) so nearby natural Oil Derricks
+        // (`CAOILD`) & Machine Shops (`CAOUTP`) are unshrouded WITHOUT pulling our sentinel dog far from our ConYard!
+        const mapSize = game.mapApi?.getRealMapSize?.();
+        if (mapSize && mapSize.width >= 40 && mapSize.height >= 40) {
+            const margin = 8;
+            const candidates = [
+                new Vector2(margin, margin),
+                new Vector2(mapSize.width - margin, margin),
+                new Vector2(margin, mapSize.height - margin),
+                new Vector2(mapSize.width - margin, mapSize.height - margin),
+                new Vector2(start.x, margin),
+                new Vector2(start.x, mapSize.height - margin),
+                new Vector2(margin, start.y),
+                new Vector2(mapSize.width - margin, start.y),
+            ];
+            const otherSpawns = (game.mapApi?.getStartingLocations?.() ?? []).filter(
+                (sp) => sp.distanceTo(start) > 8,
+            );
+            const nearPockets = candidates
+                .filter((pt) => {
+                    const dSelf = pt.distanceTo(start);
+                    if (dSelf < 24 || dSelf > 38) return false;
+                    return otherSpocketsCloser(pt, dSelf, otherSpawns);
+                })
+                .sort((a, b) => a.distanceTo(start) - b.distanceTo(start))
+                .slice(0, 2);
+
+            for (const raw of nearPockets) {
+                for (let r = 0; r <= 4; r++) {
+                    let placed = false;
+                    for (let dx = -r; dx <= r && !placed; dx++) {
+                        for (let dy = -r; dy <= r && !placed; dy++) {
+                            const t = game.mapApi?.getTile?.(Math.round(raw.x + dx), Math.round(raw.y + dy));
+                            if (t && (!game.mapApi?.isPassableTile || game.mapApi.isPassableTile(t, SpeedType.Foot, false, true))) {
+                                pts.push(new Vector2(t.rx, t.ry));
+                                placed = true;
+                            }
+                        }
+                    }
+                    if (placed) break;
+                }
             }
         }
         return pts;

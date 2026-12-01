@@ -5,6 +5,7 @@ import { isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { getKnownEnemyBuildings, updateEnemyIntel } from "../common/enemyIntel";
 import { getVisibleResourcePatches } from "./baseStretchPlacement";
 import { evaluateDefenseMatrixPriority, getRequiredMatrixPowerBuffer } from "../common/utilityEngine";
+import { hasActiveParasiteEmergency } from "../common/parasiteCure";
 
 /**
  * Strictly confirmed passive/idle opponent boom detector:
@@ -97,11 +98,55 @@ export function getSpySatBuildingPriority(
     return 0;
 }
 
+type ResourcePoolCache = { tick: number; totalSafeValue: number; targetMiners: number };
+const resourcePoolByGame = new WeakMap<GameApi, Map<string, ResourcePoolCache>>();
+
 /**
- * Adaptive harvester scaling:
- * - Against a confirmed passive/idle opponent: aggressively boom to 6-7 miners and 3-4 refineries!
- * - Against any contested or unscouted opponent: strictly prioritize tank mass first (`core >= 5..7` or rich floating cash)
- *   so our War Factory never falls behind in the critical mid-game tank war!
+ * Estimate total visible harvestable & regenerating resource value for dynamic harvester target sizing.
+ * Cached for 60 ticks (`4s` deterministic simulation window) so 16k-tile map scans never slow simulation!
+ */
+export function computeVisibleSafeResourcePool(game: GameApi, playerData: PlayerData): {
+    totalSafeValue: number;
+    targetMiners: number;
+} {
+    const tick = game.getCurrentTick();
+    let byPlayer = resourcePoolByGame.get(game);
+    if (!byPlayer) {
+        byPlayer = new Map();
+        resourcePoolByGame.set(game, byPlayer);
+    }
+    const cached = byPlayer.get(playerData.name);
+    if (cached && tick >= cached.tick && tick - cached.tick < 60) {
+        return { totalSafeValue: cached.totalSafeValue, targetMiners: cached.targetMiners };
+    }
+
+    const patches = getVisibleResourcePatches(game, playerData).filter((p) => p.isSafe);
+    let totalSafeValue = 0;
+    for (const p of patches) {
+        totalSafeValue += p.oreValue + p.gemValue;
+    }
+    if (game.mapApi?.getAllTilesResourceData && game.mapApi?.isVisibleTile) {
+        const drills = game.mapApi
+            .getAllTilesResourceData()
+            .filter((r) => r.spawnsOre && game.mapApi.isVisibleTile(r.tile, playerData.name)).length;
+        totalSafeValue += drills * 2400;
+    }
+    const mapSize = game.mapApi?.getRealMapSize?.() ?? { width: 90, height: 90 };
+    const isLargeMap = Math.max(mapSize.width, mapSize.height) >= 92;
+    const maxCap = isLargeMap ? 10 : 7;
+    const rawTarget = 3 + Math.floor(totalSafeValue / 2500);
+    const targetMiners = Math.max(3, Math.min(maxCap, rawTarget));
+    byPlayer.set(playerData.name, { tick, totalSafeValue, targetMiners });
+    return { totalSafeValue, targetMiners };
+}
+
+/**
+ * Adaptive harvester scaling (`QueueType.Vehicles` backup supplement):
+ * Primary mid/late-game miner growth comes from **Refinery-Sell Booming in `QueueType.Structures`**
+ * so our War Factories pump tanks non-stop! `QueueType.Vehicles` only supplements miners when:
+ * - Passive opponent boom is confirmed, OR
+ * - Recovering from <= 2 miners with rich floating cash, OR
+ * - Multiple War Factories (`>= 2`) already exist with high tank mass (`core >= 7`) and rich bank float!
  */
 export function getHighScalingMinerPriority(
     game: GameApi,
@@ -114,20 +159,28 @@ export function getHighScalingMinerPriority(
 ): number {
     if (baseUnderSiege || !hasOreFields) return 0;
     const passiveBoom = game.getCurrentTick() >= 3000 && core >= 2 && isConfirmedPassiveOpponent(game, playerData);
-    const richCash = playerData.credits >= 2200;
+    const factories = game.getVisibleUnits(playerData.name, "self", (r) => r.weaponsFactory).length;
+    const { targetMiners } = computeVisibleSafeResourcePool(game, playerData);
 
-    if (passiveBoom) {
-        if (miners === 2 && refineries >= 2) return 92;
-        if (miners === 3 && refineries >= 2) return 90;
-        if (miners === 4 && refineries >= 2) return 88;
-        if (miners === 5 && refineries >= 2) return 86;
-        if (miners === 6 && refineries >= 3) return 76;
+    if (passiveBoom && miners < targetMiners) {
+        if (miners <= 5 && refineries >= 2) return 90 - miners * 2;
+        if (miners <= 8 && refineries >= 2) return 76;
     }
 
     // Break bank-float deadlock when a harvester was lost while core < 4!
-    if (miners === 2 && refineries >= 2 && playerData.credits >= 2000) return 82;
-    if (miners === 4 && refineries >= 2 && (core >= 7 || (core >= 5 && richCash))) return 72;
-    if (miners === 5 && refineries >= 3 && (core >= 9 || (core >= 6 && richCash))) return 66;
+    if (miners === 2 && refineries >= 2 && playerData.credits >= 1800) return 82;
+
+    // When 2+ War Factories (`1.25x-1.95x` speed) are online and tank line is dominant + bank is overflowing, allow supplementing!
+    if (
+        factories >= 2 &&
+        refineries >= 2 &&
+        miners >= 3 &&
+        miners < targetMiners &&
+        core >= 8 &&
+        playerData.credits >= 2200
+    ) {
+        return 76;
+    }
     return 0;
 }
 
@@ -148,9 +201,10 @@ export function canStreamStructureQueue(
 }
 
 /**
- * Late-game idle-bank multi-factory accelerator:
- * Only activates after tick 10800 when floating >= $2600 cash so it NEVER starves early/mid
- * tanks, harvesters, radar, or tech lab, while converting huge late-game bank floats into industrial capacity.
+ * Income-Matched Multi-Factory Scaling (`MultipleFactory = 0.8` -> `1 / 0.8^(n-1)` throughput!):
+ * Preserves V6's safe mid-game liquidity floor for WF #2 (`economyPlan.ts` already builds WF #2 at prio 35
+ * when 3 miners + 5 tanks exist), while unlocking WF #3 (`1.56x`), WF #4 (`1.95x`), and WF #5 (`2.44x`)
+ * once harvester income and bank liquidity safely support them without starving frontline tank production!
  */
 export function getLateWarFloatingFactoryPriority(
     game: GameApi,
@@ -159,12 +213,25 @@ export function getLateWarFloatingFactoryPriority(
     harvesters: number,
     credits: number,
 ): number | undefined {
-    if (factories === 1 && refineries >= 2 && harvesters >= 2 && credits >= 2400 && game.getCurrentTick() >= 6600) {
+    const tick = game.getCurrentTick();
+    if (factories === 1 && refineries >= 2 && harvesters >= 2 && credits >= 2400 && tick >= 6600) {
         return 64;
     }
-    if (game.getCurrentTick() < 10800 || credits < 2600) return undefined;
-    if (factories === 1 && refineries >= 2 && harvesters >= 2) return 64;
-    if (factories === 2 && refineries >= 2 && harvesters >= 3 && credits >= 3000) return 58;
+    if (factories === 2 && refineries >= 2 && tick >= 9000) {
+        if ((harvesters >= 5 && credits >= 1700) || (harvesters >= 4 && credits >= 2600)) {
+            return 52;
+        }
+    }
+    if (factories === 3 && refineries >= 2 && tick >= 9600) {
+        if ((harvesters >= 6 && credits >= 1450) || (harvesters >= 5 && credits >= 2400)) {
+            return 50;
+        }
+    }
+    if (factories === 4 && refineries >= 2 && tick >= 12600) {
+        if ((harvesters >= 9 && credits >= 2300) || credits >= 3800) {
+            return 48;
+        }
+    }
     return undefined;
 }
 
@@ -219,6 +286,16 @@ export function getBrutalMidLateRadarPriority(
 ): number | undefined {
     if (ruleName === "GADEPT" || ruleName === "NADEPT") {
         if (count >= 1) return 0;
+        // Emergency Service Depot (`$800`) when a friendly War Miner or Tank is internally spider-infested!
+        if (
+            !player.power?.isLowPower &&
+            factories >= 1 &&
+            refineries >= 2 &&
+            (committed || credits >= 650) &&
+            hasActiveParasiteEmergency(game, player.name)
+        ) {
+            return committed ? 74 : 68;
+        }
         return undefined;
     }
     if (ruleName === "NATECH") {
@@ -258,6 +335,35 @@ export function getBrutalMidLateRadarPriority(
             return committed ? 46 : 42;
         }
     }
+    // Smooth Allied Radar + Battle Lab (`GATECH` -> Prism/Mirage!) unlock once Dual War Factory + 3+ Chrono Miners exist
+    // so Refinery-Sell Chrono Miner booming NEVER starves Allied T3 Prism Tank tech!
+    const isAllied = !isSovietCountry(country);
+    if (isAllied && (ruleName === "AMRADR" || ruleName === "GAAIRC") && count === 0) {
+        if (
+            !player.power?.isLowPower &&
+            tick >= 6600 &&
+            refineries >= 2 &&
+            factories >= 2 &&
+            harvesters >= 3 &&
+            armor >= 4 &&
+            (committed || credits >= 600)
+        ) {
+            return committed ? 50 : 44;
+        }
+    }
+    if (isAllied && ruleName === "GATECH" && count === 0) {
+        if (
+            !player.power?.isLowPower &&
+            tick >= 7200 &&
+            refineries >= 2 &&
+            factories >= 2 &&
+            harvesters >= 3 &&
+            armor >= 4 &&
+            (committed || credits >= 800)
+        ) {
+            return committed ? 52 : 46;
+        }
+    }
     if (ruleName === "GTGCAN" && country === "French") {
         return evaluateDefenseMatrixPriority(
             game,
@@ -283,6 +389,12 @@ export function getBrutalMidLateRadarPriority(
  * Once dual War Factories, 4 Harvesters, and 5+ Tanks are established (`tick >= 8400`, `credits >= 1200`),
  * elevates the 3rd Refinery priority from 18 to 48 so the AI stretches onto secondary ore before home ore depletes!
  */
+/**
+ * Pro "Refinery-Sell Harvester Booming (`建筑栏造矿场换牛、重工不断坦`)" + Expansion Stretch:
+ * - Instead of halting our War Factory for 35s to build a $1400 Harvester, uses `QueueType.Structures`
+ *   to stretch new Refineries toward unserved ore/gems AND spawn FREE $1400 Harvesters up to `targetMiners` (`7~10` 牛 on rich maps)!
+ * - Excess / exhausted old Refineries are then cleanly liquidated by `assetMicroDirector` (`+$300` Soylent + `+50` Power + `1` free infantry).
+ */
 export function getBrutalThirdRefineryBoost(
     game: GameApi,
     refineries: number,
@@ -293,9 +405,9 @@ export function getBrutalThirdRefineryBoost(
     committed: boolean,
     player?: PlayerData,
 ): number | undefined {
-    // Immediate Expansion Refinery after MCV Relocation (`拉基地落地秒起分矿场`):
-    // When our ConYard sits within 12 tiles of an unserved safe resource patch with 0 Refineries nearby!
-    if (player && refineries >= 2 && refineries < 4 && factories >= 1 && armor >= 3 && (committed || credits >= 700)) {
+    const tick = game.getCurrentTick();
+    // 1. Immediate Expansion Refinery after MCV Relocation (`拉基地落地秒起分矿场`):
+    if (player && refineries >= 2 && refineries < 5 && factories >= 1 && armor >= 3 && (committed || credits >= 650)) {
         const conyards = game
             .getVisibleUnits(player.name, "self", (r) => r.constructionYard)
             .map((id) => game.getGameObjectData?.(id)?.tile)
@@ -321,7 +433,68 @@ export function getBrutalThirdRefineryBoost(
             }
         }
     }
-    if (refineries !== 2 || game.getCurrentTick() < 8400) return undefined;
+
+    // 2. Pro Two-Gate Refinery-Boom Harvester Scaling (`造矿场换牛不断坦`, up to `targetMiners` = 7..10 on rich maps!):
+    // Strictly obeys THREE pro competitive invariants:
+    //   (a) Never double-queue a Refinery while `QueueType.Vehicles` is already building a Harvester (`prevents $3400 cash freeze!`);
+    //   (b) Wait until `tick >= 7800` & `harvesters >= 3` & (`factories >= 2` or `credits >= 2000`) so the critical 1-factory tank clash is never starved;
+    //   (c) Require `credits >= 1200` liquidity buffer so War Factories NEVER stall at $0 while ConYard builds the Refinery!
+    if (
+        player &&
+        refineries >= 2 &&
+        refineries < 5 &&
+        factories >= 1 &&
+        harvesters >= 3 &&
+        tick >= 7800 &&
+        !player.power?.isLowPower
+    ) {
+        if (committed) return 48;
+        if (factories >= 2 || credits >= 2000) {
+            const start = player.startLocation;
+            const underSiege =
+                !!start &&
+                game
+                    .getVisibleUnits(player.name, "enemy", (r) => r.isSelectableCombatant && !r.harvester)
+                    .some((id) => {
+                        const e = game.getUnitData?.(id);
+                        return !!e?.tile && (e.tile.rx - start.x) ** 2 + (e.tile.ry - start.y) ** 2 <= 24 * 24;
+                    });
+            const visibleEnemyTanks = game.getVisibleUnits(
+                player.name,
+                "enemy",
+                (r) => r.type === ObjectType.Vehicle && r.isSelectableCombatant && !r.harvester,
+            ).length;
+            const visEnemyMiners = game.getVisibleUnits(player.name, "enemy", (r) => r.harvester).length;
+            const visEnemyFactories = game.getVisibleUnits(player.name, "enemy", (r) => r.weaponsFactory).length;
+            // Opponent 2-Factory Low-Miner All-In Guard (`RA2 1.006 Report` Counterplay): hold extra boom until +2 tank margin!
+            const enemyLowEcoAllIn = visEnemyFactories >= 2 && visEnemyMiners > 0 && visEnemyMiners <= 2 && tick < 9600;
+            const requiredArmorMargin = enemyLowEcoAllIn ? visibleEnemyTanks + 2 : visibleEnemyTanks;
+            // Gate 1 (Survival Gate): home is safe and our tank force (`>= 6`) meets enemy armor margin!
+            const survivalGate = !underSiege && armor >= 6 && armor >= requiredArmorMargin;
+            if (survivalGate) {
+                const { totalSafeValue, targetMiners } = computeVisibleSafeResourcePool(game, player);
+                // Opponent `+1 Miner Catch-Up`: if opponent already fielded more visible miners, lower cash buffer by $200!
+                const behindOpponentEco = visEnemyMiners >= harvesters + 1;
+                const baseCashThreshold = harvesters <= 4 ? 850 : 1050;
+                const cashThreshold = behindOpponentEco ? baseCashThreshold - 200 : baseCashThreshold;
+                // Gate 2 (Marginal NPV Gate): remaining map ore supports more harvesters without starving War Factories!
+                if (harvesters < targetMiners && totalSafeValue >= 2800 && credits >= cashThreshold) {
+                    const soviet = isSovietCountry(player.country?.name);
+                    if (!soviet) {
+                        const hasBattleLab =
+                            game.getVisibleUnits(player.name, "self", (r) => r.name === "GATECH").length > 0;
+                        // Before Battle Lab (`GATECH` Prism Tanks!), cap Allied at 4 Chrono Miners (`prio 22 < AMRADR 24 / GATECH 30`);
+                        // Once `GATECH` is online, unleash full 5..10 Chrono Miner booming at prio 42!
+                        if (!hasBattleLab && harvesters >= 4) return 22;
+                        return 42;
+                    }
+                    return 46;
+                }
+            }
+        }
+    }
+
+    if (refineries !== 2 || tick < 8400) return undefined;
     if (committed) return 48;
     if (factories >= 2 && harvesters >= 4 && armor >= 5 && credits >= 1200) {
         return 48;

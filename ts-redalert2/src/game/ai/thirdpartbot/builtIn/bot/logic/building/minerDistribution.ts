@@ -5,6 +5,8 @@ import { getKnownEnemyBuildings } from "../common/enemyIntel";
 
 export type MinerOrderMemory = Map<number, { tick: number; activeSwitch: boolean }>;
 
+const lastCashBridgeDumpTickByPlayer = new WeakMap<GameApi, Map<string, number>>();
+
 /**
  * Risk-Distance-Yield Balanced Harvester Dispatcher (`储量价值 ÷ 往返路程 - 动态危险度`):
  * - Evaluates visible Gem and Gold Ore patches using `scoreResourcePatchUtility` (incorporating
@@ -107,6 +109,49 @@ export function distributeBrutalMiners(
     const isNearRefineryDock = (m: UnitData): boolean =>
         refineries.some((ref) => (ref.tile.rx - m.tile.rx) ** 2 + (ref.tile.ry - m.tile.ry) ** 2 <= 16);
 
+    // 0. Pro Manual Cash-Bridge Dump (`兰博手动控牛：仅在<$80真卡钱时让几乎满载的超时空矿车瞬移或贴门矿车秒倒！`)
+    // NEVER pull a walking `HARV` >5 tiles off the ore field (which previously doubled round-trip walking time)!
+    if (tick >= 1800 && playerData.credits < 80 && refineries.length > 0) {
+        let dumpByPlayer = lastCashBridgeDumpTickByPlayer.get(game);
+        if (!dumpByPlayer) {
+            dumpByPlayer = new Map();
+            lastCashBridgeDumpTickByPlayer.set(game, dumpByPlayer);
+        }
+        const prevGlobalDump = dumpByPlayer.get(playerName) ?? -Infinity;
+        const anyAlreadyDocking = allMiners.some((m) => isNearRefineryDock(m));
+        if (!anyAlreadyDocking && (tick < prevGlobalDump || tick - prevGlobalDump >= 450)) {
+            let bestPair: { miner: UnitData; ref: UnitData; score: number } | undefined;
+            for (const m of allMiners) {
+                if (m.id === excludedMinerId) continue;
+                const prev = orderMemory.get(m.id);
+                if (prev && tick - prev.tick < 600) continue;
+                const isChrono = m.name === "CMIN";
+                const cargoCash = (m.harvestedOre ?? 0) * 25 + (m.harvestedGems ?? 0) * 50;
+                // Require >= 75% cargo (`$375+` for $500 CMIN; `$750+` for $1000 HARV already within 5.5 tiles!)
+                if (cargoCash < (isChrono ? 375 : 750)) continue;
+                for (const ref of refineries) {
+                    const occupied = allMiners.some(
+                        (o) => o.id !== m.id && (o.tile.rx - ref.tile.rx) ** 2 + (o.tile.ry - ref.tile.ry) ** 2 <= 12,
+                    );
+                    if (occupied) continue;
+                    const dist = Math.hypot(m.tile.rx - ref.tile.rx, m.tile.ry - ref.tile.ry);
+                    if (!isChrono && dist > 5.5) continue;
+                    if (isChrono && dist > 45) continue;
+                    const score = cargoCash - dist * 10;
+                    if (!bestPair || score > bestPair.score) {
+                        bestPair = { miner: m, ref, score };
+                    }
+                }
+            }
+            if (bestPair) {
+                actions.orderUnits([bestPair.miner.id], OrderType.Dock, bestPair.ref.id);
+                orderMemory.set(bestPair.miner.id, { tick, activeSwitch: true });
+                dumpByPlayer.set(playerName, tick);
+                return;
+            }
+        }
+    }
+
     // 1. Utility-filtered Gem allocation (capped at 75% of fleet, never interrupting mid-road travel)
     if (gemResources.length > 0) {
         const desiredGemMiners = Math.min(gemResources.length, Math.max(1, Math.ceil(allMiners.length * 0.75)));
@@ -185,21 +230,23 @@ export function distributeBrutalMiners(
                     .sort((a, b) => a.d - b.d)[0];
                 if (nearest) countOnPatch.get(nearest.p.id)!.push(m);
             }
-            const emptyPatch = servedPatches.find((p) => (countOnPatch.get(p.id)?.length ?? 0) === 0);
+            const underServedPatch = servedPatches
+                .filter((p) => (countOnPatch.get(p.id)?.length ?? 0) <= (allMiners.length >= 6 ? 1 : 0))
+                .sort((a, b) => (countOnPatch.get(a.id)?.length ?? 0) - (countOnPatch.get(b.id)?.length ?? 0))[0];
             const crowdedEntry = [...countOnPatch.entries()]
                 .filter(([, list]) => list.length >= 3)
                 .sort((a, b) => b[1].length - a[1].length)[0];
-            if (emptyPatch && crowdedEntry) {
+            if (underServedPatch && crowdedEntry) {
                 const candidateMiner = [...crowdedEntry[1]]
                     .sort((a, b) => a.id - b.id)
                     .find((m) => {
                         if (m.id === excludedMinerId || m.hitPoints < m.maxHitPoints * minHpRatio) return false;
                         const prev = orderMemory.get(m.id);
-                        if (prev && tick - prev.tick < 450) return false;
+                        if (prev && tick - prev.tick < 240) return false;
                         const bails = (m.harvestedOre ?? 0) + (m.harvestedGems ?? 0);
                         return typeof m.harvestedOre === "number" && bails <= 4 && !isNearRefineryDock(m);
                     });
-                const bestTile = emptyPatch.tiles.find((t) => candidateMiner && isReachable(candidateMiner, t.tile));
+                const bestTile = underServedPatch.tiles.find((t) => candidateMiner && isReachable(candidateMiner, t.tile));
                 if (candidateMiner && bestTile) {
                     actions.orderUnits([candidateMiner.id], OrderType.Gather, bestTile.tile.rx, bestTile.tile.ry);
                     orderMemory.set(candidateMiner.id, { tick, activeSwitch: true });

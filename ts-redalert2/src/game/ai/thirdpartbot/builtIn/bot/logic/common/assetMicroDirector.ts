@@ -5,9 +5,19 @@ import { defendOwnConYardAgainstHeist } from "../mission/missions/armoredHeistMi
 import { getVisibleResourcePatches } from "../building/baseStretchPlacement";
 import { markPocketBunkerConsumed } from "./utilityEngine";
 
-type BuildingDamageRecord = { hp: number; recentLoss: number; tick: number };
+type BuildingDamageRecord = { hp: number; recentLoss: number; tick: number; firstTick: number };
 const buildingHpByGame = new WeakMap<GameApi, Map<string, Map<number, BuildingDamageRecord>>>();
 const lastDirectorSaleTick = new WeakMap<GameApi, Map<string, number>>();
+
+function getBuildingAgeTicks(game: GameApi, buildingId: number, currentTick: number): number {
+    const byPlayer = buildingHpByGame.get(game);
+    if (!byPlayer) return 0;
+    for (const state of byPlayer.values()) {
+        const rec = state.get(buildingId);
+        if (rec) return Math.max(0, currentTick - rec.firstTick);
+    }
+    return 0;
+}
 
 function getLastSaleTick(game: GameApi, playerName: string): number {
     return lastDirectorSaleTick.get(game)?.get(playerName) ?? -Infinity;
@@ -45,12 +55,12 @@ function updateBuildingDamageWatch(
     for (const b of buildings) {
         const prev = state.get(b.id);
         if (!prev || tick < prev.tick) {
-            state.set(b.id, { hp: b.hitPoints, recentLoss: 0, tick });
+            state.set(b.id, { hp: b.hitPoints, recentLoss: 0, tick, firstTick: tick });
             continue;
         }
         const deltaLoss = Math.max(0, prev.hp - b.hitPoints);
         const decayedLoss = prev.recentLoss * 0.55 + deltaLoss;
-        state.set(b.id, { hp: b.hitPoints, recentLoss: decayedLoss, tick });
+        state.set(b.id, { hp: b.hitPoints, recentLoss: decayedLoss, tick, firstTick: prev.firstTick });
     }
     return state;
 }
@@ -216,6 +226,58 @@ export function runAssetMicroDirector(context: SupabotContext, logger: DebugLogg
                     recordSaleTick(game, player.name, tick);
                     logger(
                         `AssetMicro: cash-stall sold redundant/dry ${worst.ref.name} #${worst.ref.id} (oreDist=${Math.round(worst.oreDist)}, refs=${refineries.length}, miners=${harvesters})!`,
+                    );
+                    return;
+                }
+            }
+        }
+
+        // 3B. Pro "Refinery-Sell Harvester Booming (`造矿场拿牛 -> 按阵营最优矿场比卖掉多余/干涸旧矿场`)"
+        // Soviet 40-bail `HARV` needs ~1 Refinery per 3 miners (`2` up to 6 miners, `3` for 7-10 miners).
+        // Allied 20-bail teleporting `CMIN` needs ~1 Refinery per 2.5 miners (`2` up to 5, `3` for 6-7, `4` for 8-10).
+        // Never drops below 2 Refineries (preserving dual-refinery Radar & Multi-Factory unlocks!).
+        if (refineries.length >= 3 && tick >= 5400) {
+            const isSoviet = refineries.some((r) => r.name === "NAREFN");
+            const idealStandingRefs = isSoviet
+                ? Math.max(2, Math.min(3, Math.ceil(harvesters / 3)))
+                : Math.max(2, Math.min(4, Math.ceil(harvesters / 2.5)));
+            if (refineries.length > idealStandingRefs) {
+                const patches = getVisibleResourcePatches(game, playerData).filter((p) => p.oreValue + p.gemValue >= 200);
+                const minOreDist = (ref: UnitData) => {
+                    if (patches.length === 0) return 0;
+                    return Math.min(
+                        ...patches.map((p) => Math.hypot(p.center.x - ref.tile.rx, p.center.y - ref.tile.ry)),
+                    );
+                };
+                const refsWithDist = refineries
+                    .filter((r) => getBuildingAgeTicks(game, r.id, tick) >= 90)
+                    .map((r) => ({ ref: r, oreDist: minOreDist(r) }))
+                    .sort((a, b) => b.oreDist - a.oreDist || a.ref.id - b.ref.id);
+
+                const candidate = refsWithDist.find(({ ref, oreDist }) => {
+                    const minerNearDock = game
+                        .getVisibleUnits(player.name, "self", (r) => r.harvester)
+                        .some((id) => {
+                            const m = game.getUnitData(id);
+                            return !!m?.tile && (m.tile.rx - ref.tile.rx) ** 2 + (m.tile.ry - ref.tile.ry) ** 2 <= 25;
+                        });
+                    if (minerNearDock) return false;
+                    const hasClusteredPeerRef = refineries.some(
+                        (other) =>
+                            other.id !== ref.id &&
+                            (other.tile.rx - ref.tile.rx) ** 2 + (other.tile.ry - ref.tile.ry) ** 2 <= 12 * 12,
+                    );
+                    const hasBetterActiveRef = refineries.some(
+                        (other) => other.id !== ref.id && minOreDist(other) <= 12,
+                    );
+                    return hasClusteredPeerRef || (oreDist > 15 && hasBetterActiveRef);
+                });
+
+                if (candidate) {
+                    sellBuilding(candidate.ref.id);
+                    recordSaleTick(game, player.name, tick);
+                    logger(
+                        `AssetMicro: pro refinery-boom sold excess ${candidate.ref.name} #${candidate.ref.id} (oreDist=${Math.round(candidate.oreDist)}, refs=${refineries.length}->${refineries.length - 1}, miners=${harvesters})!`,
                     );
                     return;
                 }

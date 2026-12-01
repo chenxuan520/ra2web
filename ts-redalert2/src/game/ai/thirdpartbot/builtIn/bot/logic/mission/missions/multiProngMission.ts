@@ -451,11 +451,18 @@ export class MultiProngMissionFactory {
                             utility += Math.min(65, distFromEnemyArmy * 1.8);
                         }
                         if (
+                            visibleEnemies.some((e) => e.rules.harvester && posOf(e).distanceTo(objVec) <= 14)
+                        ) {
+                            // Prioritize exposed enemy Harvesters (`分兵第一目标猎牛车`)!
+                            utility += 75;
+                        } else if (
                             visibleEnemies.some(
-                                (e) => (e.rules.refinery || e.rules.harvester) && posOf(e).distanceTo(objVec) <= 13,
+                                (e) => (e.rules.refinery || (e.rules.power ?? 0) > 0) && posOf(e).distanceTo(objVec) <= 13,
                             ) ||
                             knownBuildings.some(
-                                (b) => ["GAREFN", "NAREFN"].includes(b.name) && new Vector2(b.tile.rx, b.tile.ry).distanceTo(objVec) <= 13,
+                                (b) =>
+                                    ["GAREFN", "NAREFN", "GAPOWR", "NAPOWR", "NAAPWR"].includes(b.name) &&
+                                    new Vector2(b.tile.rx, b.tile.ry).distanceTo(objVec) <= 13,
                             )
                         ) {
                             utility += 55;
@@ -494,7 +501,15 @@ export class MultiProngMissionFactory {
         }
 
         // === 3. STANDOFF LURE FEINT (`僵持期诱敌拉扯`: pull enemy tanks into our high-ground / Grand Cannon umbrella!) ===
-        if (!fieldArmy.isAttacking() && totalArmyTanks >= 8 && fastHealthyTanks.length >= 2 && tick >= this.nextFeintTick) {
+        // Pro Economy-Transition Guard (`红警之家分兵铁律`): never peel tanks into stand-off feints during low-cash transitions!
+        const playerCredits = game.getPlayerData(player.name).credits;
+        if (
+            !fieldArmy.isAttacking() &&
+            playerCredits >= 300 &&
+            totalArmyTanks >= 8 &&
+            fastHealthyTanks.length >= 2 &&
+            tick >= this.nextFeintTick
+        ) {
             const frontVec = armyCenter.clone().add(enemyBasePt.clone().sub(armyCenter).multiplyScalar(0.76));
             const feintTile = findPassableNear(game, clampX(frontVec.x), clampY(frontVec.y), 6);
             if (feintTile && !inHeavyKillZone(new Vector2(feintTile.rx, feintTile.ry)) && canTrackReach(game, originTile, feintTile)) {

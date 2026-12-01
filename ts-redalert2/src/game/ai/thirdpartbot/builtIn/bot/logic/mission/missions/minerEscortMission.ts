@@ -7,6 +7,7 @@ import { Mission, MissionAction, noop, releaseUnits, requestSpecificUnits } from
 import { MissionController } from "../missionController";
 import { chooseTacticalTarget, getCombatWeapon, isFiringBurst } from "./squads/tacticalTargeting";
 import { predictIncomingThreatsToPoint } from "../../common/enemyIntel";
+import { updateParasiteWatch } from "../../common/parasiteCure";
 
 const ESCORT_VEHICLE_NAMES = new Set(["HTNK", "MTNK", "FV", "HTK", "MGTK"]);
 
@@ -17,6 +18,7 @@ type HazardMarker = { x: number; y: number; tick: number; intensity: number };
 
 const minerDamageByGame = new WeakMap<GameApi, Map<string, MinerDamageState>>();
 const minerHazardsByGame = new WeakMap<GameApi, Map<string, HazardMarker[]>>();
+const lastChronoPurgeTick = new WeakMap<GameApi, Map<number, number>>();
 
 const HAZARD_DECAY_TICKS = 675; // 45s ambush memory on raided ore/gem patches
 
@@ -113,8 +115,44 @@ export function evacuateLiveDamagedMiners(
     safeRefineryRadius: number,
 ): void {
     const activelyDamaged = updateMinerDamageWatch(game, playerName, allMiners);
+    const infestedIds = updateParasiteWatch(game, playerName);
+    const tick = game.getCurrentTick();
     for (const m of allMiners) {
         const mPos = posOf(m);
+
+        // Pro Zero-Cost Allied Chrono Miner Spider Purge (`超时空矿车瞬移秒甩蜘蛛`):
+        // In `ParasiteableTrait:169` + `ReturnOreTask:230`, chrono-teleporting onto a free `GAREFN` dock (> 1.5 tiles away)
+        // instantly evicts and stuns the internal `DRON` parasite for 10s at zero cost!
+        if (m.name === "CMIN" && infestedIds.has(m.id)) {
+            let purgeMap = lastChronoPurgeTick.get(game);
+            if (!purgeMap) {
+                purgeMap = new Map();
+                lastChronoPurgeTick.set(game, purgeMap);
+            }
+            const lastPurge = purgeMap.get(m.id) ?? -Infinity;
+            if (tick < lastPurge || tick - lastPurge >= 90) {
+                const openTeleportRef = game
+                    .getVisibleUnits(playerName, "self", (r) => r.refinery)
+                    .map((id) => game.getUnitData(id))
+                    .filter(
+                        (ref): ref is UnitData =>
+                            !!ref?.tile &&
+                            posOf(ref).distanceTo(mPos) > 2.2 &&
+                            !allMiners.some(
+                                (o) =>
+                                    o.id !== m.id &&
+                                    (o.tile.rx - ref.tile.rx) ** 2 + (o.tile.ry - ref.tile.ry) ** 2 <= 12,
+                            ),
+                    )
+                    .sort((a, b) => posOf(a).distanceTo(mPos) - posOf(b).distanceTo(mPos) || a.id - b.id)[0];
+                if (openTeleportRef) {
+                    actions.orderUnits([m.id], OrderType.Dock, openTeleportRef.id);
+                    purgeMap.set(m.id, tick);
+                    continue;
+                }
+            }
+        }
+
         // Immediate pre-emptive spider dodge: if an enemy Terror Drone (`DRON`) is within 14 tiles
         // or moving on an intercept trajectory toward this harvester, pull back to Refinery immediately!
         const spiderClosing =
