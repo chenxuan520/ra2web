@@ -11,7 +11,9 @@ type PaidQueueItem = PublicQueueSnapshot["items"][number] & {
 };
 export type OwnQueueSnapshot = Omit<PublicQueueSnapshot, "items"> & { items: readonly PaidQueueItem[] };
 
-const CASH_FORECAST_TICKS = 360;
+export const CASH_FORECAST_TICKS = 360;
+export const CAMPAIGN_QUEUES = [QueueType.Structures, QueueType.Armory, QueueType.Infantry,
+    QueueType.Vehicles, QueueType.Aircrafts, QueueType.Ships];
 const IMMINENT_CONTACT_TICKS = 180;
 const MIN_PRODUCTION_TICKS = 54;
 const VEHICLE_QUEUE_COMMAND_TICKS = 4;
@@ -32,6 +34,21 @@ export function remainingQueueCost(snapshot: OwnQueueSnapshot): number {
     }, 0);
 }
 
+export function campaignBuildTicks(game: GameApi, producers: number, cost: number, multiplier: number): number | undefined {
+    const rules = game.getGeneralRules?.();
+    const tickRate = game.getBaseTickRate?.();
+    if (!rules || !Number.isFinite(tickRate) || tickRate <= 0 || !Number.isFinite(rules.buildSpeed) || rules.buildSpeed <= 0 ||
+        !Number.isFinite(rules.multipleFactory) || rules.multipleFactory <= 0 || producers < 1 ||
+        !Number.isFinite(cost) || cost <= 0 || !Number.isFinite(multiplier) || multiplier <= 0) return;
+    const timePerCredit = 60 * rules.buildSpeed * tickRate / 1000 * Math.pow(rules.multipleFactory, producers - 1);
+    return Math.max(MIN_PRODUCTION_TICKS, floorTo(cost * timePerCredit * multiplier, MIN_PRODUCTION_TICKS));
+}
+
+export function canFundCampaignDevelopment(unreservedCash: number, incomePerTick: number,
+    price: number, reserve: number, forecastTicks = CASH_FORECAST_TICKS): boolean {
+    return unreservedCash >= reserve && unreservedCash + Math.max(0, incomePerTick) * forecastTicks >= price + reserve;
+}
+
 /** Compare the two orders using own authoritative payments and the currently ready factory budget. */
 export function shouldSwitchCampaignVehicle(
     game: GameApi, player: PlayerData, queue: OwnQueueSnapshot, response: TechnoRules, asset: Vector2,
@@ -44,24 +61,17 @@ export function shouldSwitchCampaignVehicle(
     if (typeof creditsEach !== "number" || !Number.isFinite(creditsEach) || creditsEach <= 0 ||
         typeof creditsSpent !== "number" || !Number.isFinite(creditsSpent) || creditsSpent < 0 || creditsSpent >= creditsEach) return false;
 
-    const rules = game.getGeneralRules?.();
     const tickRate = game.getBaseTickRate?.();
     const factories = game.getVisibleUnits(player.name, "self", rule => rule.weaponsFactory)
         .map(id => game.getUnitData(id)).filter(isObservedLivingUnit)
         .filter(unit => Number(unit.buildStatus) === BuildStatus.Ready && unit.isPoweredOn !== false);
-    if (!rules || !Number.isFinite(tickRate) || tickRate <= 0 || !Number.isFinite(rules.buildSpeed) || rules.buildSpeed <= 0 ||
-        !Number.isFinite(rules.multipleFactory) || rules.multipleFactory <= 0 || !factories.length ||
-        factories.some(factory => !factory.tile || !factory.foundation) ||
-        !Number.isFinite(response.speed) || response.speed <= 0 || !Number.isFinite(response.cost) || response.cost <= 0 ||
-        !Number.isFinite(response.buildTimeMultiplier) || response.buildTimeMultiplier <= 0 ||
-        !Number.isFinite(head.rules.buildTimeMultiplier) || head.rules.buildTimeMultiplier <= 0) return false;
-
-    const timePerCredit = 60 * rules.buildSpeed * tickRate / 1000 * Math.pow(rules.multipleFactory, factories.length - 1);
-    const buildTicks = (cost: number, multiplier: number) => Math.max(MIN_PRODUCTION_TICKS,
-        floorTo(cost * timePerCredit * multiplier, MIN_PRODUCTION_TICKS));
+    if (!Number.isFinite(tickRate) || factories.some(factory => !factory.tile || !factory.foundation) ||
+        !Number.isFinite(response.speed) || response.speed <= 0) return false;
+    const fullHeadTicks = campaignBuildTicks(game, factories.length, creditsEach, head.rules.buildTimeMultiplier);
+    const responseTicks = campaignBuildTicks(game, factories.length, response.cost, response.buildTimeMultiplier);
+    if (fullHeadTicks === undefined || responseTicks === undefined) return false;
     const unpaid = creditsEach - creditsSpent;
-    const headTicks = Math.ceil(buildTicks(creditsEach, head.rules.buildTimeMultiplier) * unpaid / creditsEach);
-    const responseTicks = buildTicks(response.cost, response.buildTimeMultiplier);
+    const headTicks = Math.ceil(fullHeadTicks * unpaid / creditsEach);
     const factoryTravelTicks = Math.max(...factories.map(factory => {
         const exit = new Vector2(factory.tile.rx + factory.foundation.width,
             factory.tile.ry + Math.floor(factory.foundation.height / 2));
@@ -86,6 +96,7 @@ export interface CampaignQueueSpend {
     priority: number;
     price: number;
     tier: "emergency" | "essential" | "development" | "support";
+    developmentForecastTicks?: number;
 }
 
 const fundingOrder = { emergency: 0, essential: 1, development: 2, support: 3 };
@@ -96,7 +107,6 @@ export function admitCampaignProduction(
 ): Set<QueueType> {
     const committed = queues.reduce((total, entry) => total + remainingQueueCost(entry.snapshot), 0);
     let unreservedCash = cash - committed;
-    let projectedCash = unreservedCash + Math.max(0, incomePerTick) * CASH_FORECAST_TICKS;
     let hasEmergencyProgress = queues.some(entry => entry.tier === "emergency" && entry.snapshot.status === QueueStatus.Active);
     let hasEssentialProgress = hasEmergencyProgress || queues.some(entry => entry.tier === "essential" && entry.snapshot.status === QueueStatus.Active);
     const admitted = new Set<QueueType>();
@@ -109,8 +119,10 @@ export function admitCampaignProduction(
         const essential = emergency || entry.tier === "essential";
         // Held items already paid into the shared commitment. Count only new starts here.
         const cost = entry.snapshot.status === QueueStatus.Idle ? entry.price : 0;
-        const floor = essential ? 0 : reserve;
-        const funded = projectedCash >= cost + floor && (essential || unreservedCash >= floor);
+        const funded = essential
+            ? unreservedCash + Math.max(0, incomePerTick) * CASH_FORECAST_TICKS >= cost
+            : canFundCampaignDevelopment(unreservedCash, incomePerTick, cost, reserve,
+                entry.tier === "development" && entry.snapshot.status === QueueStatus.Idle ? entry.developmentForecastTicks : undefined);
         // Once no essential queue can progress, stream one recovery item into available cash.
         const canStream = (emergency ? !hasEmergencyProgress : essential && !hasEssentialProgress) && (cash > 0 || incomePerTick > 0);
         if (!funded && !canStream) continue;
@@ -118,7 +130,6 @@ export function admitCampaignProduction(
         hasEmergencyProgress ||= emergency;
         hasEssentialProgress ||= essential;
         unreservedCash -= cost;
-        projectedCash -= cost;
     }
     return admitted;
 }

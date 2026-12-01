@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { ObjectType, QueueStatus, QueueType, Vector2 } from "../../game/ai/thirdpartbot/builtIn/game-api";
 import { BaseBuildingMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/baseBuildingMission";
+import type { BrutalCampaignPlan } from "../../game/ai/thirdpartbot/builtIn/bot/strategy/campaignPlan";
 
 const refinery = { name: "GAREFN", type: ObjectType.Building, adjacent: 14, cost: 2000, refinery: true, freeUnit: "CMIN" };
 const factory = { name: "GAWEAP", type: ObjectType.Building, adjacent: 12, cost: 2000, weaponsFactory: true };
@@ -53,7 +54,7 @@ function fixture(existingRefineries = 2, existingFactories = 1) {
     };
     return { player, hidden, ore, pathCalls: () => pathCalls,
         threaten() { enemies.push(building({ name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true }, 23, 10)); },
-        propose(options: object[], campaign?: ReturnType<typeof development> | ReturnType<typeof defend>,
+        propose(options: object[], campaign?: BrutalCampaignPlan,
             status = QueueStatus.Idle, committed?: object, queue = QueueType.Structures, difficulty = "brutal") {
             tick += 2;
             return new BaseBuildingMission(queue, () => {}).onAiUpdate({ difficulty, game, campaign,
@@ -90,6 +91,14 @@ test("eligible optional capacity and tech protect the cash reserve", () => {
     expect(f.propose([factory], development("factory", 6000))).toMatchObject({ rulesName: factory.name });
     expect(f.propose([lab], development("tech", 6001))).toEqual({ type: "noop" });
     expect(f.propose([lab], development("tech", 6000))).toMatchObject({ rulesName: lab.name });
+});
+
+test("a legal campaign refinery site reaches the shared ledger when income can fund the remaining reserve", () => {
+    const f = fixture(1);
+    f.player.credits = 2500;
+    expect(f.propose([refinery], development("refinery", 700))).toEqual({ type: "noop" });
+    expect(f.propose([refinery], { ...development("refinery", 700), incomePerTick: 0.5, developmentForecastTicks: 900 }))
+        .toMatchObject({ rulesName: refinery.name, rx: 24, ry: 10 });
 });
 
 test.each([QueueStatus.Active, QueueStatus.OnHold, QueueStatus.Ready])("an existing lab request survives campaign changes in queue status %s", status => {

@@ -2,9 +2,12 @@ import { Coords } from "@/game/Coords";
 import { BuildStatus } from "@/game/gameobject/Building";
 import { GameApi, ObjectType, PlayerData, QueueStatus, QueueType, UnitData, Vector2, ZoneType } from "../../game-api";
 import { getVisibleResourcePatches } from "../logic/building/baseStretchPlacement";
+import { CAMPAIGN_QUEUES, CASH_FORECAST_TICKS, campaignBuildTicks, canFundCampaignDevelopment,
+    remainingQueueCost, type OwnQueueSnapshot } from "../logic/building/campaignProductionBudget";
 import type { SupabotContext } from "../logic/common/context";
 import { estimatedCombatWeapons, isObservedLivingUnit } from "../logic/common/observedUnit";
 import { isSovietCountry } from "./basicInfantryBudget";
+import { sp } from "./params";
 
 export type CampaignDevelopment = "refinery" | "miner" | "factory" | "tech";
 
@@ -24,6 +27,7 @@ export interface BrutalCampaignPlan {
     /** Lower estimate from observed deliveries and recurring oil, excluding sales and refunds. */
     readonly incomePerTick: number;
     readonly development?: CampaignDevelopment;
+    readonly developmentForecastTicks?: number;
 }
 
 const ASSESS_INTERVAL = 24;
@@ -37,6 +41,23 @@ const BATTLE_LABS = new Set(["GATECH", "NATECH"]);
 const pointOf = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry);
 const isReady = (unit: UnitData) => Number(unit.buildStatus) === BuildStatus.Ready && unit.isPoweredOn !== false;
 const isCore = (unit: UnitData) => CORE_ARMOR.has(unit.name);
+const developmentQueue = (operation: CampaignDevelopment) => operation === "miner" ? QueueType.Vehicles : QueueType.Structures;
+
+type DevelopmentChoice = { operation: CampaignDevelopment; forecastTicks?: number };
+type PendingDevelopment = { operation: CampaignDevelopment; until: number; waitingForSlot: boolean };
+
+function queueWaitTicks(game: GameApi, snapshot: OwnQueueSnapshot, producers: number): number | undefined {
+    if (producers < 1) return;
+    if (snapshot.status === QueueStatus.Idle) return 0;
+    const item = snapshot.items[0];
+    if (!item || snapshot.items.length !== 1 || item.quantity !== 1) return;
+    if (snapshot.status === QueueStatus.Ready) return ASSESS_INTERVAL;
+    if (snapshot.status !== QueueStatus.Active || typeof item.creditsEach !== "number" || !Number.isFinite(item.creditsSpent)) return;
+    const buildTicks = campaignBuildTicks(game, producers, item.creditsEach, item.rules.buildTimeMultiplier);
+    if (buildTicks === undefined) return;
+    const unpaid = remainingQueueCost(snapshot);
+    return Math.max(1, Math.ceil(buildTicks * unpaid / item.creditsEach));
+}
 
 function mineIncomeValues(game: GameApi): readonly [number, number] {
     // The implementation supplies the merged INI, including map overrides.
@@ -101,8 +122,7 @@ export class BrutalCampaignPlanner {
     private observedSince = 0;
     private operated = false;
     private peakArmor = 0;
-    private committedUntil = -Infinity;
-    private previousDevelopment?: CampaignDevelopment;
+    private pendingDevelopment?: PendingDevelopment;
     private previousAssets = "";
     private readonly deferred = new Map<CampaignDevelopment, number>();
     private incomeValues?: readonly [number, number];
@@ -113,6 +133,13 @@ export class BrutalCampaignPlanner {
 
     update({ game, player }: Pick<SupabotContext, "game" | "player">): BrutalCampaignPlan {
         const tick = game.getCurrentTick();
+        const pending = this.pendingDevelopment;
+        // The production controller can use an Idle slot between strategic assessments.
+        if (pending?.waitingForSlot && tick <= pending.until &&
+            player.production.getQueueData(developmentQueue(pending.operation)).status === QueueStatus.Idle) {
+            pending.waitingForSlot = false;
+            pending.until = tick + INVESTMENT_WINDOW;
+        }
         if (this.previous && tick < this.lastAssessment + ASSESS_INTERVAL) return this.previous;
         if (!this.previous) this.observedSince = tick;
         const elapsed = tick - this.lastAssessment;
@@ -155,25 +182,31 @@ export class BrutalCampaignPlanner {
         const rules = player.production.getAvailableObjects();
         const tankName = isSovietCountry(data.country?.name) ? "HTNK" : "MTNK";
         const tankCost = rules.find(unit => unit.name === tankName)?.cost ?? 0;
-        const reserveCredits = intent === "defend" || intent === "recover" ? tankCost :
-            intent === "develop" && core.length >= 3 ? Math.floor(tankCost / 2) : 0;
+        const reserveCredits = intent === "opening" ? 0 : tankCost;
         const hasLab = units.some(unit => BATTLE_LABS.has(unit.name));
         const assetsKey = `${refineries.length}:${factories.length}:${miners.length}:${hasLab}`;
-        if (assetsKey !== this.previousAssets) this.deferred.clear();
-        const development = intent === "develop" ? this.chooseDevelopment(game, data, player.production, {
-            refineries: refineries.length, factories: factories.length, miners: miners.length, armor: core.length,
-            incomePerTick, reserveCredits, assetsKey, rules, enemies, hasLab,
-        }) : undefined;
-        if (development !== this.previousDevelopment || assetsKey !== this.previousAssets) {
-            this.committedUntil = tick + INVESTMENT_WINDOW;
-            this.previousDevelopment = development;
+        if (assetsKey !== this.previousAssets) {
+            this.deferred.clear();
+            this.pendingDevelopment = undefined;
             this.previousAssets = assetsKey;
         }
+        if (intent !== "develop") this.pendingDevelopment = undefined;
+        const guardedIncome = intent === "develop" && !homeThreat && !data.power?.isLowPower &&
+            factories.some(factory => core.filter(unit => unit.zone === ZoneType.Ground && unit.name === tankName &&
+                unit.hitPoints! >= unit.maxHitPoints! * sp(game, data.name, 'assault.lateAdvantageMinHpFraction') &&
+                pointOf(unit).distanceTo(pointOf(factory)) <= sp(game, data.name, 'pressure.armyHomeThreatRadius')).length >=
+                    sp(game, data.name, 'economy.safeExpansionCoreCount'));
+        const choice = intent === "develop" ? this.chooseDevelopment(game, data, player.production, {
+            refineries: refineries.length, factories: factories.length,
+            yards: assets.filter(({ unit }) => unit.rules.constructionYard).length,
+            miners: miners.length, armor: core.length, incomePerTick, reserveCredits, guardedIncome, rules, enemies, hasLab,
+        }) : undefined;
+        const development = choice?.operation;
 
         const pressureReady = !development && core.length >= 4 && miners.length >= 2 &&
             (enemies.some(isCore) || core.length >= 6);
         this.previous = { intent: intent === "develop" && pressureReady ? "press" : intent,
-            homeThreat, reserveCredits, incomePerTick, development };
+            homeThreat, reserveCredits, incomePerTick, development, developmentForecastTicks: choice?.forecastTicks };
         return this.previous;
     }
 
@@ -201,44 +234,76 @@ export class BrutalCampaignPlanner {
     }
 
     private chooseDevelopment(game: GameApi, data: PlayerData, production: SupabotContext["player"]["production"], limits: {
-        refineries: number; factories: number; miners: number; armor: number; incomePerTick: number;
-        reserveCredits: number; assetsKey: string; rules: UnitData["rules"][]; enemies: UnitData[]; hasLab: boolean;
-    }): CampaignDevelopment | undefined {
-        const { refineries, factories, miners, armor, incomePerTick, reserveCredits, assetsKey, rules, enemies, hasLab } = limits;
+        refineries: number; factories: number; yards: number; miners: number; armor: number; incomePerTick: number;
+        reserveCredits: number; guardedIncome: boolean; rules: UnitData["rules"][]; enemies: UnitData[]; hasLab: boolean;
+    }): DevelopmentChoice | undefined {
+        const { refineries, factories, yards, miners, armor, incomePerTick, reserveCredits, guardedIncome, rules, enemies, hasLab } = limits;
         if (!factories || !refineries || !miners || armor < 2) return undefined;
         const tick = game.getCurrentTick();
-        const affordable = (rule: UnitData["rules"], incomeFraction = 0) =>
-            data.credits + incomePerTick * INVESTMENT_WINDOW * incomeFraction >= rule.cost + reserveCredits;
         const refinery = rules.find(rule => rule.refinery);
         const miner = rules.find(rule => rule.harvester);
         const factory = rules.find(rule => rule.weaponsFactory);
         const tech = rules.find(rule => BATTLE_LABS.has(rule.name));
+        const candidateRules = { refinery, miner, factory, tech };
         const structure = production.getQueueData(QueueType.Structures);
         const vehicle = production.getQueueData(QueueType.Vehicles);
-        if (structure.items.some(item => item.rules.refinery)) return "refinery";
-        if (structure.items.some(item => item.rules.weaponsFactory)) return "factory";
-        if (structure.items.some(item => BATTLE_LABS.has(item.rules.name))) return "tech";
-        if (vehicle.items.some(item => item.rules.harvester) && miners >= 2) return "miner";
-        if (this.previousDevelopment && assetsKey === this.previousAssets) {
-            if (tick < this.committedUntil) return this.previousDevelopment;
-            this.deferred.set(this.previousDevelopment, tick + INVESTMENT_WINDOW);
+        const queued = structure.items.some(item => item.rules.refinery) ? "refinery"
+            : structure.items.some(item => item.rules.weaponsFactory) ? "factory"
+            : structure.items.some(item => BATTLE_LABS.has(item.rules.name)) ? "tech"
+            : miners >= 2 && vehicle.items.some(item => item.rules.harvester) ? "miner" : undefined;
+        if (queued) {
+            this.pendingDevelopment = undefined;
+            return { operation: queued };
         }
 
-        const available = (operation: CampaignDevelopment) => tick >= (this.deferred.get(operation) ?? -Infinity);
+        const forecast = (operation: CampaignDevelopment, rule: UnitData["rules"]) => {
+            if (!guardedIncome || (operation !== "refinery" && operation !== "miner")) return CASH_FORECAST_TICKS;
+            const buildTicks = campaignBuildTicks(game, operation === "miner" ? factories : yards, rule.cost, rule.buildTimeMultiplier);
+            return Math.max(CASH_FORECAST_TICKS, Math.min(INCOME_WINDOW, buildTicks ?? CASH_FORECAST_TICKS));
+        };
+        const pending = this.pendingDevelopment;
+        if (pending) {
+            const rule = candidateRules[pending.operation];
+            if (rule && tick < pending.until) return { operation: pending.operation, forecastTicks: forecast(pending.operation, rule) };
+            this.deferred.set(pending.operation, tick + INVESTMENT_WINDOW);
+            this.pendingDevelopment = undefined;
+        }
+
+        const unreserved = data.credits - CAMPAIGN_QUEUES.reduce((cost, queue) => cost + remainingQueueCost(
+            queue === QueueType.Vehicles ? vehicle : queue === QueueType.Structures ? structure : production.getQueueData(queue)), 0);
+        const offer = (operation: CampaignDevelopment, rule: UnitData["rules"]): DevelopmentChoice | undefined => {
+            if (tick < (this.deferred.get(operation) ?? -Infinity)) return;
+            const forecastTicks = forecast(operation, rule);
+            if (!canFundCampaignDevelopment(unreserved, incomePerTick, rule.cost, reserveCredits, forecastTicks)) return;
+            const waitTicks = operation === "miner" && !vehicle.items.every(item => CORE_ARMOR.has(item.rules.name)) ? undefined :
+                queueWaitTicks(game, operation === "miner" ? vehicle : structure, operation === "miner" ? factories : yards);
+            if (waitTicks === undefined || (waitTicks > 0 && data.power?.isLowPower)) return;
+            this.pendingDevelopment = { operation, waitingForSlot: waitTicks > 0,
+                until: tick + Math.max(INVESTMENT_WINDOW, waitTicks + ASSESS_INTERVAL) };
+            return { operation, forecastTicks };
+        };
 
         const patches = getVisibleResourcePatches(game, data).filter(patch => patch.isSafe);
         const servedValue = patches.filter(patch => patch.isServed).reduce((total, patch) => total + patch.oreValue + patch.gemValue, 0);
         const reachableExpansion = patches.some(patch => !patch.isServed && patch.distToRefinery <= 18 &&
             patch.oreValue + patch.gemValue >= (refinery?.cost ?? Infinity));
-        if (refinery && available("refinery") && refineries < 3 && structure.status === QueueStatus.Idle && affordable(refinery, 0.5) &&
-            (refineries === 1 && servedValue >= refinery.cost || reachableExpansion && servedValue < refinery.cost * 2)) return "refinery";
-        if (miner && available("miner") && miners < 4 && refineries >= 2 && armor >= (miners === 2 ? 3 : 5) &&
-            servedValue >= miner.cost * miners && affordable(miner, 0.5)) return "miner";
+        if (refinery && refineries < 3 &&
+            (refineries === 1 && servedValue >= refinery.cost || reachableExpansion && servedValue < refinery.cost * 2)) {
+            const choice = offer("refinery", refinery);
+            if (choice) return choice;
+        }
+        if (miner && miners < 4 && refineries >= 2 && armor >= (miners === 2 ? 3 : 5) && servedValue >= miner.cost * miners) {
+            const choice = offer("miner", miner);
+            if (choice) return choice;
+        }
 
         const armoredThreat = enemies.some(enemy => enemy.name === "HTNK" || enemy.name === "APOC");
-        if (tech && available("tech") && !hasLab && miners >= 3 && armor >= 6 && armoredThreat && affordable(tech)) return "tech";
+        if (tech && !hasLab && miners >= 3 && armor >= 6 && armoredThreat) {
+            const choice = offer("tech", tech);
+            if (choice) return choice;
+        }
         const supplyingArmor = vehicle.status === QueueStatus.Active && vehicle.items.some(item => CORE_ARMOR.has(item.rules.name));
-        if (factory && available("factory") && factories < 3 && miners >= 3 && armor >= 4 && supplyingArmor &&
-            incomePerTick * INVESTMENT_WINDOW >= factory.cost / 2 && affordable(factory)) return "factory";
+        if (factory && factories < 3 && miners >= 3 && armor >= 4 && supplyingArmor &&
+            incomePerTick * INVESTMENT_WINDOW >= factory.cost / 2) return offer("factory", factory);
     }
 }

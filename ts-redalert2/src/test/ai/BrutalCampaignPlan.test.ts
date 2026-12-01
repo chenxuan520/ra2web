@@ -11,19 +11,22 @@ function fixture() {
     const planner = new BrutalCampaignPlanner();
     const player = { name: "ally", country: { name: "Americans" }, credits: 5200, startLocation: new Vector2(24, 24) };
     const hit = { rules: { damage: 65 }, projectileRules: { isAntiGround: true }, maxRange: 5 };
-    const queueItems = new Map<number, { rules: { name: string; harvester?: boolean; refinery?: boolean } }[]>();
+    const queueItems = new Map<number, { rules: { name: string; harvester?: boolean; refinery?: boolean }; quantity?: number;
+        creditsEach?: number; creditsSpent?: number }[]>();
+    const queueStatus = new Map<QueueType, QueueStatus>();
     const yard = { id: 1, name: "GACNST", type: ObjectType.Building, tile: { rx: 24, ry: 24 },
         buildStatus: BuildStatus.Ready, hitPoints: 1000, rules: { name: "GACNST", constructionYard: true } };
     const ref = { id: 2, name: "GAREFN", type: ObjectType.Building, tile: { rx: 24, ry: 20 },
-        buildStatus: BuildStatus.Ready, hitPoints: 1000, rules: { name: "GAREFN", refinery: true, cost: 2000 } };
+        buildStatus: BuildStatus.Ready, hitPoints: 1000, rules: { name: "GAREFN", refinery: true, cost: 2000, buildTimeMultiplier: 1 } };
     const factory = { id: 3, name: "GAWEAP", type: ObjectType.Building, tile: { rx: 27, ry: 26 },
         buildStatus: BuildStatus.Ready, hitPoints: 1000, rules: { name: "GAWEAP", weaponsFactory: true, cost: 2000 } };
     const miner = { id: 4, name: "CMIN", type: ObjectType.Vehicle, tile: { rx: 26, ry: 22 },
         zone: ZoneType.Ground, hitPoints: 1000, harvestedOre: 0, harvestedGems: 0,
-        rules: { name: "CMIN", harvester: true, cost: 1400 } };
+        rules: { name: "CMIN", harvester: true, cost: 1400, buildTimeMultiplier: 1 } };
     const tank = (id: number, x: number, y: number, name = "MTNK") => ({
-        id, name, type: ObjectType.Vehicle, tile: { rx: x, ry: y }, zone: ZoneType.Ground, hitPoints: 300,
-        primaryWeapon: hit, rules: { name, type: ObjectType.Vehicle, isSelectableCombatant: true, speed: 7, primary: "105mm", cost: 700 },
+        id, name, type: ObjectType.Vehicle, tile: { rx: x, ry: y }, zone: ZoneType.Ground, hitPoints: 300, maxHitPoints: 300,
+        primaryWeapon: hit, rules: { name, type: ObjectType.Vehicle, isSelectableCombatant: true,
+            speed: 7, primary: "105mm", cost: 700, buildTimeMultiplier: 1 },
     });
     const own: any[] = [yard, ref, factory, miner, tank(5, 27, 24)];
     const enemies: ReturnType<typeof tank>[] = [];
@@ -33,6 +36,8 @@ function fixture() {
         game: {
             getCurrentTick: () => tick,
             getPlayerData: () => player,
+            getGeneralRules: () => ({ buildSpeed: 0.7, multipleFactory: 0.8 }),
+            getBaseTickRate: () => 15,
             getVisibleUnits: (_name: string, owner: string, filter = (_rules: any) => true) =>
                 (owner === "self" ? own : enemies).filter(unit => filter(unit.rules)).map(unit => unit.id),
             getUnitData: (id: number) => [...own, ...enemies].find(unit => unit.id === id),
@@ -42,17 +47,72 @@ function fixture() {
             getAvailableObjects: () => [ref.rules, factory.rules, miner.rules, tank(0, 0, 0).rules],
             getQueueData: (type: QueueType) => {
                 const items = queueItems.get(type) ?? [];
-                return { status: items.length ? QueueStatus.Active : QueueStatus.Idle, items };
+                return { status: queueStatus.get(type) ?? (items.length ? QueueStatus.Active : QueueStatus.Idle), items };
             },
         } },
     } as unknown as SupabotContext;
-    return { player, own, enemies, ref, factory, miner, tank, queueItems, at: (n: number) => {
+    return { player, own, enemies, ref, factory, miner, tank, queueItems, queueStatus, at: (n: number) => {
         tick = n;
         return planner.update(context);
     } };
 }
 
+function minerDevelopmentFixture(armor = 4) {
+    const f = fixture();
+    f.own.push({ ...f.ref, id: 12 }, { ...f.miner, id: 13 });
+    for (let i = 1; i < armor; i++) f.own.push(f.tank(20 + i, 25 + i, 24));
+    return f;
+}
+
 describe("a shared Brutal campaign plan", () => {
+    test("a guarded miner investment forecasts its actual build while keeping the full tank reserve", () => {
+        const setup = (guards: number) => {
+            const f = minerDevelopmentFixture(guards);
+            f.player.credits = 1800;
+            f.own.push({ ...f.ref, id: 30, name: "CAOILD", rules: { name: "CAOILD", produceCashAmount: 50, produceCashDelay: 100 } });
+            return f;
+        };
+        expect(setup(4).at(0)).toMatchObject({ development: "miner", developmentForecastTicks: 864,
+            reserveCredits: 700, incomePerTick: 0.5 });
+        expect(setup(3).at(0).development).toBeUndefined();
+
+        const committed = setup(4);
+        committed.queueItems.set(QueueType.Infantry, [{ rules: { name: "E1" }, quantity: 1, creditsEach: 200, creditsSpent: 0 }]);
+        expect(committed.at(0).development).toBeUndefined();
+
+        const threatened = setup(4);
+        threatened.enemies.push(threatened.tank(31, 28, 24, "HTNK"));
+        expect(threatened.at(0).development).toBeUndefined();
+    });
+
+    test("waits for an eligible tank past the old deadline and notices the first idle slot between assessments", () => {
+        const f = minerDevelopmentFixture();
+        const tank = f.tank(0, 0, 0);
+        f.queueItems.set(QueueType.Vehicles, [{ rules: tank.rules, quantity: 1, creditsEach: 700, creditsSpent: 0 }]);
+        expect(f.at(0).development).toBe("miner");
+        expect(f.at(360).development).toBe("miner");
+        f.queueStatus.set(QueueType.Vehicles, QueueStatus.Ready);
+        expect(f.at(432).development).toBe("miner");
+
+        f.queueStatus.set(QueueType.Vehicles, QueueStatus.Idle);
+        f.queueItems.delete(QueueType.Vehicles);
+        expect(f.at(434).development).toBe("miner");
+        expect(f.at(600).development).toBe("miner");
+        expect(f.at(800).development).toBeUndefined();
+    });
+
+    test("does not wait for a paused head and expires a blocked active head on a finite deadline", () => {
+        const f = minerDevelopmentFixture();
+        f.queueItems.set(QueueType.Vehicles, [{ rules: f.tank(0, 0, 0).rules, quantity: 1, creditsEach: 700, creditsSpent: 0 }]);
+        f.queueStatus.set(QueueType.Vehicles, QueueStatus.OnHold);
+        expect(f.at(0).development).toBeUndefined();
+        f.queueStatus.set(QueueType.Vehicles, QueueStatus.Active);
+        expect(f.at(24).development).toBe("miner");
+        expect(f.at(500).development).toBeUndefined();
+        f.queueStatus.set(QueueType.Vehicles, QueueStatus.Idle);
+        f.queueItems.delete(QueueType.Vehicles);
+        expect(f.at(530).development).toBeUndefined();
+    });
     test("reacts to visible attackers, commits to recovery after lost armor, and waits for a clear window", () => {
         const f = fixture();
         f.factory.buildStatus = BuildStatus.BuildUp;

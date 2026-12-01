@@ -22,16 +22,9 @@ import { isHoldingHeistBunker } from "../mission/missions/armoredHeistMission";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
 import type { BrutalCampaignPlan, CampaignDevelopment } from "../../strategy/campaignPlan";
 import { canStreamStructureQueue, getAlliedGiSupportRequest, getAlliedRocketeerSupportRequest, getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest, isConfirmedPassiveOpponent, shouldCapMidGameDogs } from "./brutalEconomyBoost";
-import { admitCampaignProduction, isImminentCampaignContact, remainingQueueCost, shouldSwitchCampaignVehicle, type CampaignQueueSpend, type OwnQueueSnapshot } from "./campaignProductionBudget";
+import { admitCampaignProduction, CAMPAIGN_QUEUES, isImminentCampaignContact, remainingQueueCost, shouldSwitchCampaignVehicle, type CampaignQueueSpend, type OwnQueueSnapshot } from "./campaignProductionBudget";
 
-export const QUEUES = [
-    QueueType.Structures,
-    QueueType.Armory,
-    QueueType.Infantry,
-    QueueType.Vehicles,
-    QueueType.Aircrafts,
-    QueueType.Ships,
-];
+export const QUEUES = CAMPAIGN_QUEUES;
 
 function isBuildingQueue(queueType: QueueType): boolean {
     return queueType === QueueType.Structures || queueType === QueueType.Armory;
@@ -422,7 +415,9 @@ export class QueueController {
             const essential = unit && (CORE_VEHICLES.has(unit.name) || unit.harvester && situation.harvesters < 2 ||
                 unit.refinery && !refineries || unit.weaponsFactory && !factories || unit.power > 0 && playerData.power?.isLowPower);
             const tier = imminentDefense ? "emergency" : essential ? "essential" : unit && developmentOf(unit) ? "development" : "support";
-            const spend: CampaignQueueSpend = { queue, snapshot, priority: decision?.priority ?? 0, price: decision?.unit.cost ?? 0, tier };
+            const spend: CampaignQueueSpend = { queue, snapshot, priority: decision?.priority ?? 0,
+                price: decision?.unit.cost ?? 0, tier,
+                developmentForecastTicks: development === campaign.development ? campaign.developmentForecastTicks : undefined };
             if (!head && tier === "development" && queue === QueueType.Vehicles && fallbackTank) chosenMiner = spend;
             spends.push(spend);
             orders.set(queue, { snapshot, decision, admitted: false, replaceForDefense });

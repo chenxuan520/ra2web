@@ -55,7 +55,9 @@ export class BaseBuildingMission extends Mission {
                 const defer = campaign.development === undefined
                     ? campaign.intent === "defend" || campaign.intent === "recover"
                     : campaign.development !== development;
-                const crossesReserve = campaign.reserveCredits > 0 && playerData.credits - option.cost < campaign.reserveCredits;
+                // Production applies the shared forecast after it accounts for other queue proposals.
+                const usesLedger = campaign.development === development && campaign.developmentForecastTicks !== undefined;
+                const crossesReserve = !usesLedger && campaign.reserveCredits > 0 && playerData.credits - option.cost < campaign.reserveCredits;
                 if (defer || crossesReserve) return { option, priority: 0, development };
             }
             return {

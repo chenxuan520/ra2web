@@ -130,6 +130,23 @@ function knownCampaignFactories(s: ReturnType<typeof thirdAlliedMinerScenario>, 
 const homeFactoryExit = new Vector2(5, 1);
 
 describe("campaign production commitments", () => {
+    test("the selected miner and scheduler share the guarded forecast and authoritative unpaid costs", () => {
+        const run = (developmentForecastTicks?: number, competingCost = 0, intent: "develop" | "defend" = "develop") => {
+            const s = thirdAlliedMinerScenario(1800);
+            const options = s.available.get(QueueType.Vehicles)!;
+            options.find(unit => unit.name === "MTNK").cost = 700;
+            options.find(unit => unit.name === "CMIN").cost = 1400;
+            if (competingCost > 0) s.request(QueueType.Structures, "GAPOWR", 50, competingCost, QueueStatus.Active);
+            s.context.campaign = { intent, development: "miner", reserveCredits: 700, incomePerTick: 0.5, developmentForecastTicks };
+            s.run();
+            return s.actions.queueForProduction.mock.calls;
+        };
+        expect(run()).toEqual([[QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1]]);
+        expect(run(864)).toEqual([[QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1]]);
+        expect(run(864, 200)).toEqual([[QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1]]);
+        expect(run(864, 0, "defend")).toEqual([[QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1]]);
+    });
+
     test("restores ground production instead of starting an optional second factory during recovery", () => {
         const s = secondAlliedFactoryScenario(3500);
         Object.assign(s.available.get(QueueType.Structures)![0], { weaponsFactory: true });
