@@ -129,6 +129,91 @@ function knownCampaignFactories(s: ReturnType<typeof thirdAlliedMinerScenario>, 
 
 const homeFactoryExit = new Vector2(5, 1);
 
+function gridBeforeSecondFactory(credits: number, country = "Russians") {
+    const s = productionScenario(credits, "brutal");
+    s.country(country);
+    s.at(4608);
+    const soviet = country === "Russians";
+    const factoryName = soviet ? "NAWEAP" : "GAWEAP";
+    const plantName = soviet ? "NAPOWR" : "GAPOWR";
+    const yard = { name: soviet ? "NACNST" : "GACNST", type: ObjectType.Building, constructionYard: true, baseNormal: true };
+    s.owned.push(yard, { name: factoryName, type: ObjectType.Building, weaponsFactory: true });
+    const power = { total: soviet ? 150 : 200, drain: 135, isLowPower: false };
+    const getPlayerData = s.context.game.getPlayerData;
+    const getBuilding = (id: number) => ({ rules: s.owned[id], tile: { rx: 0, ry: 0 }, foundation: { width: 3, height: 3 } });
+    const plant = Object.assign(s.request(QueueType.Structures, plantName, 0, soviet ? 600 : 800), { power: power.total, adjacent: 14 });
+    const factory = Object.assign(s.request(QueueType.Structures, factoryName, 55, 2000), { power: -25, weaponsFactory: true });
+    const placement = { permitted: true, checks: 0 };
+    Object.assign(s.context.game, {
+        getPlayerData: () => ({ ...getPlayerData(), power, startLocation: new Vector2() }),
+        getGameObjectData: getBuilding, getUnitData: getBuilding,
+        getBuildingPlacementData: () => ({ foundation: { width: 2, height: 2 } }),
+        mapApi: { getAllTilesResourceData: () => [], getTilesInRect: () => [{ id: "6,0", rx: 6, ry: 0 }] },
+        canPlaceBuilding: (_player: string, name: string) => {
+            if (name === plantName) placement.checks++;
+            return placement.permitted && name === plantName;
+        },
+    });
+    s.context.campaign = { intent: "develop", development: "factory", reserveCredits: soviet ? 900 : 700, incomePerTick: 0 };
+    return { ...s, factory, plant, power, placement };
+}
+
+describe("campaign power investment", () => {
+    test("the Allied 200–135 grid can add a factory without buying redundant power", () => {
+        const s = gridBeforeSecondFactory(4200, "Americans");
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Structures, s.factory.name, ObjectType.Building, 1]]);
+        expect(s.placement.checks).toBe(0);
+    });
+
+    test("the Soviet 150–135 grid funds capacity ahead of a jointly affordable factory", () => {
+        const s = gridBeforeSecondFactory(3500);
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Structures, s.plant.name, ObjectType.Building, 1]]);
+
+        const queue = s.queues.get(QueueType.Structures)!;
+        queue.status = QueueStatus.Active;
+        queue.items = [{ rules: s.plant, quantity: 1 }];
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledTimes(1);
+        expect(s.actions.pauseProduction).not.toHaveBeenCalled();
+
+        queue.status = QueueStatus.Idle;
+        queue.items = [];
+        s.power.total = 300;
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls[1]).toEqual([QueueType.Structures, s.factory.name, ObjectType.Building, 1]);
+    });
+
+    test("unfunded demand, missing joint funds or illegal placement never lock the structure queue", () => {
+        const denied = gridBeforeSecondFactory(2899);
+        denied.run();
+        expect(denied.actions.queueForProduction).not.toHaveBeenCalled();
+
+        const withoutExtraFunding = gridBeforeSecondFactory(3499);
+        withoutExtraFunding.run();
+        expect(withoutExtraFunding.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Structures, withoutExtraFunding.factory.name, ObjectType.Building, 1);
+
+        const blocked = gridBeforeSecondFactory(3500);
+        blocked.placement.permitted = false;
+        blocked.run();
+        expect(blocked.placement.checks).toBeGreaterThan(0);
+        expect(blocked.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Structures, blocked.factory.name, ObjectType.Building, 1);
+    });
+
+    test("an already active powered defense can justify generation even without an optional structure", () => {
+        const s = gridBeforeSecondFactory(2600);
+        s.context.campaign = { intent: "press", reserveCredits: 900, incomePerTick: 0 };
+        const defense = s.request(QueueType.Armory, "TESLA", 55, 1500, QueueStatus.Active);
+        const head = s.queues.get(QueueType.Armory)!.items[0];
+        Object.assign(defense, { type: ObjectType.Building, power: -75 });
+        head.rules = defense;
+        Object.assign(head, { creditsEach: 1500, creditsSpent: 400 });
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Structures, s.plant.name, ObjectType.Building, 1]]);
+    });
+});
+
 describe("campaign production commitments", () => {
     test("the selected miner and scheduler share the guarded forecast and authoritative unpaid costs", () => {
         const run = (developmentForecastTicks?: number, competingCost = 0, intent: "develop" | "defend" = "develop") => {

@@ -13,6 +13,7 @@ import { getGrandCannonPlacement, getStrategicBuildingPriority } from "../../bui
 import { getCompactFirstFactoryPlacement } from "../../building/firstFactoryPlacement";
 import { getEconomyBuildingPriority } from "../../building/economyPlan";
 import { getBrutalRefineryPlacement } from "../../building/baseStretchPlacement";
+import { isDemandManagedPowerPlant } from "../../building/powerPlant";
 import { selectAntiHeistBunkerSlamTile, selectOptimalDefenseMatrixTile } from "../../common/utilityEngine";
 import { readStrategicSituation } from "../../../strategy/nationalComposition";
 
@@ -47,6 +48,7 @@ export class BaseBuildingMission extends Mission {
             : new Set<string>();
         const campaign = context.difficulty === "brutal" ? context.campaign : undefined;
         const situation = campaign && readStrategicSituation(game, playerData);
+        const budgetPower = campaign?.intent === "develop" || campaign?.intent === "press";
 
         const optionWithPriority = options.map((option) => {
             const committed = committedNames.has(option.name);
@@ -62,7 +64,7 @@ export class BaseBuildingMission extends Mission {
             }
             return {
                 option,
-                priority: this.getPriorityForBuildingOption(option, game, playerData, threatCache, context.difficulty, committed),
+                priority: this.getPriorityForBuildingOption(option, game, playerData, threatCache, context.difficulty, committed, budgetPower),
                 development,
             };
         });
@@ -121,10 +123,13 @@ export class BaseBuildingMission extends Mission {
         threatCache: GlobalThreat | null,
         difficulty?: "normal" | "brutal",
         committed = false,
+        budgetPower = false,
     ) {
         if (difficulty === "brutal") {
             const economyPriority = getEconomyBuildingPriority(game, playerStatus, option, committed);
             if (economyPriority !== undefined) return economyPriority;
+            // A spare generator competes with the actual structure once production funds that structure.
+            if (budgetPower && !committed && (playerStatus.power?.total ?? 0) > 0 && isDemandManagedPowerPlant(option)) return 0;
             const priority = getStrategicBuildingPriority(game, playerStatus, option, threatCache, committed);
             if (priority !== undefined) return priority;
         }

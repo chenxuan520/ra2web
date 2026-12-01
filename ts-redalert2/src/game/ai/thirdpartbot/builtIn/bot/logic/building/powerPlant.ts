@@ -3,6 +3,10 @@ import { AiBuildingRules, getDefaultPlacementLocation } from "./buildingRules";
 import { GlobalThreat } from "../threat/threat";
 import { getBrutalStretchPlacement } from "./baseStretchPlacement";
 
+export function isDemandManagedPowerPlant(rules: TechnoRules): boolean {
+    return rules.name === "GAPOWR" || rules.name === "NAPOWR";
+}
+
 export class PowerPlant implements AiBuildingRules {
     getPlacementLocation(
         game: GameApi,

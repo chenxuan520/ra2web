@@ -54,6 +54,7 @@ function fixture(existingRefineries = 2, existingFactories = 1) {
     };
     return { player, hidden, ore, pathCalls: () => pathCalls,
         threaten() { enemies.push(building({ name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true }, 23, 10)); },
+        buildRadar() { own.push(building({ name: "GAAIRC", type: ObjectType.Building }, 50, 50)); },
         propose(options: object[], campaign?: BrutalCampaignPlan,
             status = QueueStatus.Idle, committed?: object, queue = QueueType.Structures, difficulty = "brutal") {
             tick += 2;
@@ -124,4 +125,29 @@ test("the shared campaign has no effect on normal structure proposals", () => {
     const baseline = f.propose([factory], undefined, QueueStatus.Idle, undefined, QueueType.Structures, "normal");
     expect(baseline).toMatchObject({ rulesName: factory.name });
     expect(f.propose([factory], defend(8000), QueueStatus.Idle, undefined, QueueType.Structures, "normal")).toEqual(baseline);
+});
+
+test("the opening grid waits for load during development and keeps established power exceptions", () => {
+    const f = fixture();
+    f.player.power.total = 200;
+    f.player.power.drain = 135;
+    expect(f.propose([power], development("miner"))).toEqual({ type: "noop" });
+    expect(f.propose([power])).toMatchObject({ rulesName: power.name });
+    expect(f.propose([power], development("miner"), QueueStatus.Idle, undefined, QueueType.Structures, "normal"))
+        .toMatchObject({ rulesName: power.name });
+    expect(f.propose([power], { intent: "opening", reserveCredits: 0, incomePerTick: 0 })).toMatchObject({ rulesName: power.name });
+    expect(f.propose([power], development("miner"), QueueStatus.Active, power)).toMatchObject({ rulesName: power.name });
+    expect(f.propose([power], defend())).toMatchObject({ rulesName: power.name });
+
+    const first = fixture(0, 0);
+    first.player.power.total = 0;
+    first.player.power.drain = 0;
+    expect(first.propose([power], development("miner"))).toMatchObject({ rulesName: power.name });
+
+    f.player.country.name = "French";
+    f.buildRadar();
+    expect(f.propose([power], development("miner"))).toMatchObject({ rulesName: power.name, priority: 58 });
+    f.player.power.drain = 210;
+    f.player.power.isLowPower = true;
+    expect(f.propose([power], development("miner"))).toMatchObject({ rulesName: power.name, priority: 100 });
 });

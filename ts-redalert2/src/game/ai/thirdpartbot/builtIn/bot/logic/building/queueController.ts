@@ -22,7 +22,8 @@ import { isHoldingHeistBunker } from "../mission/missions/armoredHeistMission";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
 import type { BrutalCampaignPlan, CampaignDevelopment } from "../../strategy/campaignPlan";
 import { canStreamStructureQueue, getAlliedGiSupportRequest, getAlliedRocketeerSupportRequest, getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest, isConfirmedPassiveOpponent, shouldCapMidGameDogs } from "./brutalEconomyBoost";
-import { admitCampaignProduction, CAMPAIGN_QUEUES, isImminentCampaignContact, remainingQueueCost, shouldSwitchCampaignVehicle, type CampaignQueueSpend, type OwnQueueSnapshot } from "./campaignProductionBudget";
+import { admitCampaignProduction, CAMPAIGN_QUEUES, canFundCampaignDevelopment, isImminentCampaignContact, remainingQueueCost, shouldSwitchCampaignVehicle, type CampaignQueueSpend, type OwnQueueSnapshot } from "./campaignProductionBudget";
+import { isDemandManagedPowerPlant } from "./powerPlant";
 
 export const QUEUES = CAMPAIGN_QUEUES;
 
@@ -456,8 +457,48 @@ export class QueueController {
                 }
             }
         }
+        if (campaign.intent === "develop" || campaign.intent === "press") {
+            this.planPowerForApprovedBuildings(game, playerData, player.production, campaign.incomePerTick, reserve, orders, spends, admitted);
+        }
         for (const queue of admitted) orders.get(queue)!.admitted = true;
         return orders;
+    }
+
+    private planPowerForApprovedBuildings(
+        game: GameApi, player: PlayerData, production: ProductionApi, incomePerTick: number, reserve: number,
+        orders: Map<QueueType, CampaignQueueOrder>, spends: readonly CampaignQueueSpend[], admitted: Set<QueueType>,
+    ): void {
+        const structures = orders.get(QueueType.Structures)!;
+        const power = player.power;
+        if (!power || power.isLowPower || power.total <= 0 || structures.snapshot.status !== QueueStatus.Idle ||
+            (structures.decision && structures.decision.unit.power > 0)) return;
+
+        let additionalDrain = 0;
+        let priority = 1;
+        for (const queue of [QueueType.Structures, QueueType.Armory]) {
+            const { snapshot, decision } = orders.get(queue)!;
+            const rule = snapshot.status === QueueStatus.Idle ? decision?.unit : snapshot.items[0]?.rules;
+            const drain = -(rule?.power ?? 0);
+            if (drain <= 0 || (snapshot.status !== QueueStatus.Ready &&
+                snapshot.status !== QueueStatus.Active && !admitted.has(queue))) continue;
+            // Placed buildings already contribute to the public drain at spawn.
+            additionalDrain += drain;
+            priority = Math.max(priority, decision?.priority ?? 0);
+        }
+        const shortage = power.drain + additionalDrain - power.total;
+        if (!(shortage > 0)) return;
+
+        const reservedPayments = spends.reduce((total, spend) => total + remainingQueueCost(spend.snapshot) +
+            (spend.snapshot.status === QueueStatus.Idle && admitted.has(spend.queue) ? spend.price : 0), 0);
+        for (const plant of production.getAvailableObjects(QueueType.Structures)) {
+            if (!isDemandManagedPowerPlant(plant) || !(plant.power >= shortage) ||
+                !canFundCampaignDevelopment(player.credits - reservedPayments, incomePerTick, plant.cost, reserve) ||
+                !BUILDING_NAME_TO_RULES.get(plant.name)?.getPlacementLocation(game, player, plant, "brutal")) continue;
+            // Reserve the approved load's budget but use the shared Structures slot for the plant first.
+            structures.decision = { unit: plant, priority };
+            admitted.add(QueueType.Structures);
+            return;
+        }
     }
 
     private getSovietReserveRecruit(context: SupabotContext, playerData: PlayerData, request?: UnitRequest): TechnoRulesWithPriority | undefined {
