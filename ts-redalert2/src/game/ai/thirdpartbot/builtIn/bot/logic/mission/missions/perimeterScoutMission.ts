@@ -1,32 +1,51 @@
 import { isObservedLivingUnit } from "../../common/observedUnit";
-import { ObjectType, OrderType, SpeedType, UnitData, Vector2 } from "../../../../game-api";
+import { ObjectType, OrderType, SpeedType, Tile, UnitData, Vector2 } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
 import { DebugLogger } from "../../common/utils";
 import { Mission, MissionAction, noop, releaseUnits, requestUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { issueBrutalScoutOrder } from "../../common/brutalScoutMicro";
+import { estimatedDefenseRange, isArmedEnemyStructure } from "../../common/enemyIntel";
+import { getCombatWeapon } from "./squads/tacticalTargeting";
 
 const RING_RADII = [16, 26];
 const RING_DIRS: readonly [number, number][] = [
     [1, 0], [0, 1], [-1, 0], [0, -1],
     [1, 1], [-1, 1], [-1, -1], [1, -1],
 ];
+const WAYPOINT_TIMEOUT = 210;
+const RESOURCE_FRONTIER_RADIUS = 11;
+const HOME_ORE_SEARCH_END = 3000;
+const MAX_HOME_SCOUT_POINTS = 6;
+const HOME_SCOUT_STALL_TICKS = 72;
+const HOME_SCOUT_RETRY_TICKS = 90;
+const MAX_HOME_SCOUT_PATHS = 8;
+
+type HomeScoutPoint = {
+    point: Vector2;
+    unknownTiles: Tile[];
+    startedAt: number;
+    progressedAt: number;
+    closestDistance: number;
+};
 
 /**
  * Immediate home-perimeter scout & anti-scout sentinel:
- * 1. As soon as Barracks completes, trains 1 dog at high priority to sweep shrouded tiles within 16-26 tiles
- *    of startLocation — revealing home Gem patches, nearby second Ore patches, and neutral Oil Derricks
- *    before the first Refinery even finishes building!
+ * 1. Trains a dog as the barracks opens to reveal nearby ore, gems, and oil derricks.
  * 2. Once the home perimeter is revealed, guards the base entrance / rally point to kill enemy scout dogs,
  *    engineers, and spies.
  */
 export class PerimeterScoutMission extends Mission {
     private waypoints: Vector2[] | null = null;
-    private currentIndex = 0;
+    private currentWaypoint?: Vector2;
     private waypointStartedAt = 0;
     private lastCommandAt = -Infinity;
     private recruitsReceived = 0;
     private hadDog = false;
+    private homeScoutPoint?: HomeScoutPoint;
+    private triedHomeScoutPoints = new Set<string>();
+    private homeGemsFound = false;
+    private nextHomeScoutSearchAt = 0;
 
     constructor(logger: DebugLogger) {
         super("perimeterScout", logger);
@@ -49,15 +68,114 @@ export class PerimeterScoutMission extends Mission {
                 const norm = Math.hypot(dx, dy);
                 const rx = Math.round(start.x + (dx / norm) * r);
                 const ry = Math.round(start.y + (dy / norm) * r);
-                const tile = game.mapApi?.getTile?.(rx, ry);
-                if (!tile) continue;
-                if (game.mapApi?.isPassableTile && !game.mapApi.isPassableTile(tile, SpeedType.Foot, false, true)) {
-                    continue;
-                }
-                pts.push(new Vector2(rx, ry));
+                if (game.mapApi.getTile(rx, ry)) pts.push(new Vector2(rx, ry));
             }
         }
         return pts;
+    }
+
+    private resourceFrontierBonus(context: MissionContext, point: Vector2): number {
+        const { game, player } = context;
+        const radius = RESOURCE_FRONTIER_RADIUS;
+        const tiles = game.mapApi.getTilesInRect({ x: point.x - radius, y: point.y - radius,
+            width: 2 * radius + 1, height: 2 * radius + 1 });
+        let bonus = 0;
+        for (const tile of tiles) {
+            const distanceSq = (tile.rx - point.x) ** 2 + (tile.ry - point.y) ** 2;
+            if (distanceSq >= radius ** 2 || !game.mapApi.isVisibleTile(tile, player.name)) continue;
+            const resources = game.mapApi.getTileResourceData(tile);
+            const weight = resources?.gems ? 6 : resources?.ore ? 4 : 0;
+            bonus = Math.max(bonus, weight * (1 - distanceSq / radius ** 2));
+        }
+        return bonus;
+    }
+
+    private pickHomeScoutPoint(context: MissionContext, dog: UnitData, home: Vector2, origin: Vector2): HomeScoutPoint | undefined {
+        const { game, player } = context;
+        const map = game.mapApi;
+        const sight = dog.sight ?? dog.rules.sight;
+        if (!(sight > 1) || !map.findPath || !map.isPassableTile) return undefined;
+
+        const homeRadius = RING_RADII[1] + Math.ceil(sight);
+        const visibleTiles = (map.getTilesInRect({ x: home.x - homeRadius, y: home.y - homeRadius,
+            width: 2 * homeRadius + 1, height: 2 * homeRadius + 1 }) as Tile[]).filter(tile =>
+            (tile.rx - home.x) ** 2 + (tile.ry - home.y) ** 2 <= homeRadius ** 2 && map.isVisibleTile(tile, player.name));
+        const ore: Tile[] = [];
+        for (const tile of visibleTiles) {
+            const resource = map.getTileResourceData(tile);
+            if (resource?.gems > 0) {
+                this.homeGemsFound = true;
+                return undefined;
+            }
+            if (resource?.ore > 0) ore.push(tile);
+        }
+        if (!ore.length) return undefined;
+
+        const hazards = game.getVisibleUnits(player.name, "enemy").map(id => game.getUnitData(id))
+            .filter(isObservedLivingUnit).flatMap(enemy => {
+                const range = isArmedEnemyStructure(enemy) ? estimatedDefenseRange(enemy, game) : getCombatWeapon(enemy, dog, false, game)?.range;
+                return range ? [{ tile: enemy.tile, radiusSq: (range + 3) ** 2 }] : [];
+            });
+        const isSafe = (tile: Tile) => !hazards.some(({ tile: hazard, radiusSq }) =>
+            (tile.rx - hazard.rx) ** 2 + (tile.ry - hazard.ry) ** 2 <= radiusSq);
+        const speed = dog.rules.speedType ?? SpeedType.Foot;
+        const offsets = [sight / 2, sight - 0.5].flatMap(radius => RING_DIRS.map(([dx, dy]) => {
+            const distance = radius / Math.hypot(dx, dy);
+            return [Math.round(dx * distance), Math.round(dy * distance)];
+        }));
+        const sites = visibleTiles.flatMap(tile => {
+            const point = new Vector2(tile.rx, tile.ry);
+            const distance = point.distanceTo(origin);
+            if (distance < 2 || distance > 2 * sight || this.triedHomeScoutPoints.has(`${tile.rx},${tile.ry}`) ||
+                !ore.some(resource => (tile.rx - resource.rx) ** 2 + (tile.ry - resource.ry) ** 2 <= sight ** 2) ||
+                !isSafe(tile) || !map.isPassableTile(tile, speed, false, true)) return [];
+            const unknownTiles: Tile[] = [];
+            for (const [dx, dy] of offsets) {
+                if (dx ** 2 + dy ** 2 > sight ** 2) continue;
+                const unknown = map.getTile(tile.rx + dx, tile.ry + dy);
+                if (unknown && !map.isVisibleTile(unknown, player.name) && !unknownTiles.includes(unknown)) unknownTiles.push(unknown);
+            }
+            // Higher observed ground can reveal over a ledge. Unseen heights are never scored.
+            const gain = unknownTiles.length + Math.max(0, tile.z - dog.tile.z) * 3 - distance / 4;
+            return unknownTiles.length ? [{ tile, point, distance, unknownTiles, gain }] : [];
+        }).sort((a, b) => b.gain - a.gain || a.distance - b.distance || a.point.x - b.point.x || a.point.y - b.point.y);
+
+        const canUse = (node: { tile: Tile }) => map.isVisibleTile(node.tile, player.name) && isSafe(node.tile);
+        for (const site of sites.slice(0, MAX_HOME_SCOUT_PATHS)) {
+            const path = map.findPath(speed, { tile: dog.tile, onBridge: !!dog.onBridge }, { tile: site.tile, onBridge: false },
+                { bestEffort: false, maxExpandedNodes: 256, excludeNodes: (node: { tile: Tile }) => !canUse(node) });
+            if (path.length > 3 * sight || !path.every(canUse) ||
+                !path.some(node => node.tile.rx === site.point.x && node.tile.ry === site.point.y)) continue;
+            const tick = game.getCurrentTick();
+            this.triedHomeScoutPoints.add(`${site.point.x},${site.point.y}`);
+            return { point: site.point, unknownTiles: site.unknownTiles, startedAt: tick, progressedAt: tick, closestDistance: site.distance };
+        }
+        return undefined;
+    }
+
+    private scoutHomeOre(context: MissionContext, dog: UnitData, home: Vector2, tick: number): boolean {
+        const origin = new Vector2(dog.tile.rx, dog.tile.ry);
+        const current = this.homeScoutPoint;
+        if (current) {
+            const distance = origin.distanceTo(current.point);
+            if (distance < current.closestDistance) {
+                current.closestDistance = distance;
+                current.progressedAt = tick;
+            }
+            const revealed = current.unknownTiles.some(tile => context.game.mapApi.isVisibleTile(tile, context.player.name));
+            if (revealed || distance <= 1 || tick - current.progressedAt >= HOME_SCOUT_STALL_TICKS || tick - current.startedAt > WAYPOINT_TIMEOUT) {
+                this.homeScoutPoint = undefined;
+            }
+        }
+        if (!this.homeScoutPoint && !this.currentWaypoint && !this.homeGemsFound && tick < HOME_ORE_SEARCH_END &&
+            tick >= this.nextHomeScoutSearchAt &&
+            this.triedHomeScoutPoints.size < MAX_HOME_SCOUT_POINTS) {
+            this.homeScoutPoint = this.pickHomeScoutPoint(context, dog, home, origin);
+            if (!this.homeScoutPoint) this.nextHomeScoutSearchAt = tick + HOME_SCOUT_RETRY_TICKS;
+        }
+        if (!this.homeScoutPoint) return false;
+        issueBrutalScoutOrder(context, dog, this.homeScoutPoint.point);
+        return true;
     }
 
     _onAiUpdate(context: MissionContext): MissionAction {
@@ -78,30 +196,20 @@ export class PerimeterScoutMission extends Mission {
             this.hadDog = false;
         }
 
-        if (!this.waypoints) {
-            this.waypoints = this.buildWaypoints(context);
-            this.waypointStartedAt = tick;
+        this.waypoints ??= this.buildWaypoints(context);
+        const isUnrevealed = (point: Vector2) => {
+            const tile = game.mapApi.getTile(point.x, point.y);
+            return !!tile && !game.mapApi.isVisibleTile(tile, player.name);
+        };
+        const waypoint = this.currentWaypoint;
+        if (waypoint && (!isUnrevealed(waypoint) || (dogs.length > 0 && tick - this.waypointStartedAt > WAYPOINT_TIMEOUT))) {
+            this.waypoints = this.waypoints.filter(point => point !== waypoint);
+            this.currentWaypoint = undefined;
         }
-
-        // Advance past already-visible or timed-out perimeter waypoints
-        while (this.currentIndex < this.waypoints.length) {
-            const wp = this.waypoints[this.currentIndex];
-            const tile = game.mapApi?.getTile?.(wp.x, wp.y);
-            const visible = !tile || (game.mapApi?.isVisibleTile ? game.mapApi.isVisibleTile(tile, player.name) : true);
-            const timedOut = dogs.length > 0 && tick - this.waypointStartedAt > 210;
-            if (visible || timedOut) {
-                this.currentIndex++;
-                this.waypointStartedAt = tick;
-            } else {
-                break;
-            }
-        }
-
-        const perimeterRemaining = this.currentIndex < this.waypoints.length;
 
         if (dogs.length === 0) {
             if (this.recruitsReceived >= 1) return noop();
-            if (!perimeterRemaining || tick > 2400) return noop();
+            if (tick > 2400 || !this.waypoints.some(isUnrevealed)) return noop();
             const existingDogs = game.getVisibleUnits(player.name, "self", (r) => r.name === "DOG" || r.name === "ADOG").length;
             if (existingDogs >= 2) return noop();
             const available = player.production.getAvailableObjects();
@@ -114,9 +222,21 @@ export class PerimeterScoutMission extends Mission {
         if (tick < this.lastCommandAt + 18) return noop();
         this.lastCommandAt = tick;
 
-        if (perimeterRemaining) {
-            const target = this.waypoints[this.currentIndex];
-            issueBrutalScoutOrder(context, dog, target);
+        if (this.scoutHomeOre(context, dog, playerData.startLocation, tick)) return noop();
+
+        if (!this.currentWaypoint) {
+            this.waypoints = this.waypoints.filter(isUnrevealed);
+            const origin = new Vector2(dog.tile.rx, dog.tile.ry);
+            const ranked = this.waypoints.map(point => {
+                const distance = origin.distanceTo(point);
+                return { point, distance, cost: distance - this.resourceFrontierBonus(context, point) };
+            });
+            ranked.sort((a, b) => a.cost - b.cost || a.distance - b.distance || a.point.x - b.point.x || a.point.y - b.point.y);
+            this.currentWaypoint = ranked[0]?.point;
+            this.waypointStartedAt = tick;
+        }
+        if (this.currentWaypoint) {
+            issueBrutalScoutOrder(context, dog, this.currentWaypoint);
             return noop();
         }
 
