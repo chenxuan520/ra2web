@@ -95,3 +95,44 @@ test("F2 switch changes the central tank from direct attack to attack-move firin
         expect(central).toEqual(enabled ? [[[3], OrderType.AttackMove, 25, 12]] : [[[1, 2, 3, 4, 5], OrderType.Attack, 90]]);
     });
 });
+
+
+test("reserved press armor approaches its verified firing tile, shoots its building and yields to local armor", () => {
+    let tick = 0;
+    const units = [tank(1, 15, 12)];
+    Object.assign(units[0].primaryWeapon.rules, { cellRangefinding: true });
+    const factory = { id: 90, name: "GAWEAP", owner: "enemy", type: ObjectType.Building, tile: { rx: 30, ry: 12, z: 0 },
+        foundation: { width: 4, height: 3 }, rules: { armor: 1, type: ObjectType.Building, weaponsFactory: true, strength: 1000 } };
+    const rival = { ...tank(91, 29, 12), owner: "enemy" };
+    Object.assign(rival.rules, { type: ObjectType.Vehicle, primary: "120mm" });
+    const enemies: any[] = [factory];
+    const game: any = { getCurrentTick: () => tick, getPlayerData: () => ({ startLocation: new Vector2() }),
+        getUnitData: (id: number) => [...units, ...enemies].find(unit => unit.id === id),
+        getVisibleUnits: () => [],
+        mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }), isPassableTile: () => true, isVisibleTile: () => true } };
+    const mission: any = { getUnitIds: () => [1], getUnitsMatchingByRule: () => [1],
+        getCenterOfMass: () => new Vector2(units[0].tile.rx, 12), getMaxDistanceToCenterOfMass: () => 0,
+        getUniqueName: () => "press-fixture" };
+    const squad = new CombatSquad(new Vector2(), new Vector2(24, 12), 15);
+    const run = () => {
+        const actionBatcher = new ActionBatcher();
+        const orders: any[][] = [];
+        squad.onAiUpdate({ game, actionBatcher, difficulty: "brutal", player: { name: "bot" },
+            matchAwareness: { getHostilesNearPoint: () => enemies.map(enemy => ({ unitId: enemy.id })) } } as any,
+            mission, () => {}, undefined, undefined,
+            { target: factory as any, firingPoint: new Vector2(24, 12), coreIds: new Set([1]) });
+        actionBatcher.resolve({ orderUnits: (...args: any[]) => { orders.push(args); } } as any, game.mapApi);
+        return orders;
+    };
+    expect(run()).toEqual([[[1], OrderType.Move, 24, 12]]);
+    units[0].tile.rx = 24;
+    tick = 6;
+    expect(run()).toEqual([[[1], OrderType.Attack, 90]]);
+    enemies.push(rival);
+    units[0].isFiring = true;
+    tick = 12;
+    expect(run()).toEqual([]);
+    units[0].isFiring = false;
+    tick = 18;
+    expect(run()).toEqual([[[1], OrderType.Attack, 91]]);
+});

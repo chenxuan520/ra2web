@@ -735,3 +735,105 @@ test("a temporarily distant contact keeps one regroup interval and then returns 
     f.run();
     expect(f.army.getInterceptionTargetId()).toBe(30);
 });
+
+
+function productionPressure() {
+    const f = localContact();
+    const [rhino] = f.enemies.splice(0);
+    const building = (id: number, name: string, rx: number, role: string) => ({
+        id, name, owner: "enemy", type: ObjectType.Building, tile: { rx, ry: 0, z: 0 },
+        foundation: { width: 4, height: 3 }, rules: { type: ObjectType.Building, name, [role]: true },
+    });
+    const factory = building(40, "NAWEAP", 70, "weaponsFactory");
+    const refinery = building(41, "NAREFN", 77, "refinery");
+    f.enemies.push(factory, refinery);
+    for (const tank of f.tanks) tank.tile.rx = 55;
+    const reached: number[] = [];
+    f.game.mapApi.findPath = (_speed: unknown, _start: unknown, goal: { tile: { rx: number } }, options: any) => {
+        reached.push(goal.tile.rx);
+        expect(options.bestEffort).toBe(false);
+        expect(options.excludeNodes({ ...goal, onBridge: true })).toBe(true);
+        return [goal];
+    };
+    f.useCampaign({ intent: "press", incomePerTick: 0, reserveCredits: 0 });
+    return { ...f, factory, refinery, rhino, reached };
+}
+
+test("a formed press converges on one proved facility and falls back after it disappears", () => {
+    const f = productionPressure();
+    f.run();
+    expect(f.army.isAttacking()).toBe(true);
+    expect(f.army.getAttackArea().x).toBe(64);
+    expect(f.tanks.every(tank => f.army.isPressureCore(tank.id))).toBe(true);
+    expect(f.reached).toEqual([64]);
+
+    for (const tank of f.tanks) tank.tile.rx = 60;
+    f.at(7600);
+    f.run();
+    f.at(7930);
+    f.run();
+    expect(f.army.getAttackArea().x).toBe(64);
+    expect(f.reached).toEqual([64]);
+
+    f.enemies.splice(0, 1);
+    f.at(7936);
+    f.run();
+    expect(f.tanks.some(tank => f.army.isPressureCore(tank.id))).toBe(false);
+    expect(f.army.getAttackArea().x).toBe(f.refinery.tile.rx);
+});
+
+test("an unproved route can yield to another facility and a direct base attack ends the commitment", () => {
+    const f = productionPressure();
+    const originalPath = f.game.mapApi.findPath;
+    f.game.mapApi.findPath = (...args: any[]) => {
+        const path = originalPath(...args);
+        return args[2].tile.rx < 70 ? [] : path;
+    };
+    f.run();
+    expect(f.reached).toEqual([64, 71]);
+    expect(f.army.getAttackArea().x).toBe(71);
+    expect(f.army.isPressureCore(f.tanks[0].id)).toBe(true);
+
+    f.rhino.tile.rx = 8;
+    f.enemies.push(f.rhino);
+    f.at(7006);
+    f.run();
+    expect(f.army.isPressureCore(f.tanks[0].id)).toBe(false);
+    expect(f.army.getInterceptionTargetId()).toBe(f.rhino.id);
+    expect(f.army.getAttackArea().x).toBe(8);
+});
+
+test("a press that makes no observed progress releases the reserved core and skips the stalled facility", () => {
+    const f = productionPressure();
+    f.run();
+    f.at(7900);
+    f.run();
+    expect(f.army.isPressureCore(f.tanks[0].id)).toBe(false);
+    expect(f.army.getAttackArea().x).toBe(f.refinery.tile.rx);
+});
+
+
+test("a committed press releases its core as soon as the remaining armor cannot support it", () => {
+    const f = productionPressure();
+    f.run();
+    expect(f.army.isPressureCore(f.tanks[0].id)).toBe(true);
+    f.tanks[0].hitPoints /= 2;
+    f.at(7006);
+    f.run();
+    expect(f.tanks.some(tank => f.army.isPressureCore(tank.id))).toBe(false);
+});
+
+
+test("a press does not replace an unrelated visible attack already in progress", () => {
+    const f = productionPressure();
+    const miner = { ...f.rhino, tile: { rx: 65, ry: 0, z: 0 }, name: "HARV",
+        rules: { ...f.rhino.rules, name: "HARV", harvester: true } };
+    f.enemies.splice(0, f.enemies.length, miner);
+    f.run();
+    expect(f.army.getAttackArea().x).toBe(65);
+    f.enemies.push(f.factory, f.refinery);
+    f.at(7030);
+    f.run();
+    expect(f.army.isPressureCore(f.tanks[0].id)).toBe(false);
+    expect(f.army.getAttackArea().x).toBe(65);
+});

@@ -20,10 +20,13 @@ import {
 import { isArmedEnemyStructure } from "../../common/enemyIntel";
 import { findHarvesterRaidThreat } from "./minerEscortMission";
 import { estimateLocalEngagement, getProtectedRally } from "./localEngagement";
+import { findPressureApproach, hasPressureArmorContact, isPressureCoreReady, isPressureStructure, type PressureApproach } from "./pressureObjective";
 
 const TARGET_UPDATE_INTERVAL = 30;
 const location = (unit: { tile: { rx: number; ry: number } }) => new Vector2(unit.tile.rx, unit.tile.ry);
 const isCashOutpost = (rules: TechnoRules) => rules.capturable && rules.produceCashAmount > 0;
+
+type PressureOperation = PressureApproach & { launched: number; progressAt: number; remaining: number };
 
 /** Reinforce a persistent army instead of reserving every tank in a new incomplete wave. */
 export class FieldArmyMission extends Mission {
@@ -34,6 +37,9 @@ export class FieldArmyMission extends Mission {
     private targetId?: number;
     private interceptionTargetId?: number;
     private heldGroundContact?: { id: number; until: number };
+    private pressure?: PressureOperation;
+    private previousPressure?: { id: number; retryAt: number; stalled: boolean };
+    private nextPressureRouteCheck = 0;
     private searchArea?: Vector2;
     private searchProgressAt = 0;
     private searchDistance = Infinity;
@@ -50,6 +56,7 @@ export class FieldArmyMission extends Mission {
     getAttackArea() { return this.attackArea; }
     getInterceptionTargetId() { return this.interceptionTargetId; }
     isAttacking() { return this.attacking; }
+    isPressureCore(id: number) { return this.pressure?.coreIds.has(id) ?? false; }
     getPriority(context: MissionContext) { return sp(context.game, context.player.name, 'assault.fieldArmyPriority'); }
     getGlobalDebugText() { return this.attacking ? "combined assault" : "building a mobile reserve"; }
 
@@ -179,6 +186,13 @@ export class FieldArmyMission extends Mission {
         const canLaunchOuterInterception = !holdingSovietReserve && isArmorFormed && canIntercept &&
             !(holdTrickle && !mobileRoles && shouldHoldGrizzlyAssaultAgainstRhinos(armor, approachThreats, air.length, hasSiege));
 
+        const campaign = context.difficulty === "brutal" ? context.campaign : undefined;
+        const canPress = campaign?.intent === "press" && !shouldDefendHomeThreat && !canIntercept &&
+            !holdingSovietReserve && !infantryPush && !airAssault && !lateCleanup &&
+            forceRatio >= sp(game, player.name, 'assault.emptyFieldForceRatio');
+        const wasAttacking = this.attacking;
+        const pressureInterrupted = this.updatePressure(context, armor, enemies, canPress);
+        if (pressureInterrupted) this.nextTargetCheck = tick;
         const canUpdateTarget = tick >= this.nextTargetCheck;
         const nearestApproach = canUpdateTarget && canIntercept
             ? [...approachThreats].sort((a, b) => location(a).distanceTo(center) - location(b).distanceTo(center) || a.id - b.id)[0]
@@ -189,7 +203,10 @@ export class FieldArmyMission extends Mission {
             const retargetFarRadius = sp(game, player.name, 'assault.retargetFarRadius');
             const isMainObjective = (unit: { rules: TechnoRules; tile: { rx: number; ry: number } }) =>
                 !isCashOutpost(unit.rules) || center.distanceTo(location(unit)) <= retargetFarRadius;
-            const objectives = avoidRemoteOil ? enemies.filter(isMainObjective) : enemies;
+            const avoidStall = canPress && this.previousPressure?.stalled && tick < this.previousPressure.retryAt
+                ? this.previousPressure.id : undefined;
+            const objectives = avoidRemoteOil || avoidStall !== undefined ? enemies.filter(enemy =>
+                (!avoidRemoteOil || isMainObjective(enemy)) && enemy.id !== avoidStall) : enemies;
             const previous = objectives.find(enemy => enemy.id === this.targetId);
             const prevDist = previous ? center.distanceTo(location(previous)) : Infinity;
             const prevIsArmedDefense = previous && isArmedEnemyStructure(previous);
@@ -207,9 +224,9 @@ export class FieldArmyMission extends Mission {
                 ? { targetId: previous.id, location: location(previous), rules: previous.rules,
                     isStructure: (previous.type as any) === ObjectType.Building || Boolean(previous.rules.constructionYard || previous.rules.refinery || previous.rules.weaponsFactory) }
                 : chooseBrutalStrategicObjective(game, player.name, center, objectives, hasSiege, forceRatio,
-                    avoidRemoteOil ? isMainObjective : undefined);
+                    avoidRemoteOil || avoidStall !== undefined
+                        ? building => (!avoidRemoteOil || isMainObjective(building)) && building.id !== avoidStall : undefined);
         };
-        const campaign = context.difficulty === "brutal" ? context.campaign : undefined;
         const protectedIntent = campaign?.intent === "defend" || campaign?.intent === "recover";
         const massInfantry = infantry.length >= sp(game, player.name, 'assault.infantryAssaultCount');
         const assessGroundLaunch = !!campaign && !this.attacking && !shouldDefendHomeThreat && !air.length &&
@@ -263,6 +280,7 @@ export class FieldArmyMission extends Mission {
                 this.attacking = false;
             }
         }
+        if (!this.attacking) this.pressure = undefined;
         if (canUpdateTarget) {
             this.nextTargetCheck = tick + TARGET_UPDATE_INTERVAL;
             this.interceptionTargetId = undefined;
@@ -299,8 +317,16 @@ export class FieldArmyMission extends Mission {
                 this.interceptionTargetId = nearestApproach.id;
             } else {
                 const chosen = consideredObjective === null ? chooseObjective() : consideredObjective;
+                const activeTarget = wasAttacking ? enemies.find(enemy => enemy.id === this.targetId) : undefined;
+                if (!this.pressure && canPress && !pressureInterrupted) {
+                    this.startPressure(context, armor, enemies, center, activeTarget, chosen?.targetId);
+                }
 
-                if (chosen) {
+                if (this.pressure) {
+                    this.targetId = this.pressure.target.id;
+                    this.attackArea = this.pressure.firingPoint;
+                    this.lastEnemyLocation = location(this.pressure.target);
+                } else if (chosen) {
                     this.targetId = chosen.targetId;
                     this.attackArea = chosen.location;
                     if (!chosen.isStructure) {
@@ -349,7 +375,7 @@ export class FieldArmyMission extends Mission {
                 location(base).distanceTo(location(enemy)) <= sp(game, player.name, 'defense.directBaseAssaultRadius')))
             ? enemies.find(enemy => enemy.id === this.interceptionTargetId && enemy.name === "HTNK") : undefined;
         this.squad.onAiUpdate(context, this, this.logger,
-            giInterceptionTarget ? { target: giInterceptionTarget, enemies } : undefined);
+            giInterceptionTarget ? { target: giInterceptionTarget, enemies } : undefined, undefined, this.pressure);
 
         const available = new Set(player.production.getAvailableObjects().map(option => option.name));
         const requests: Record<string, number> = {};
@@ -397,6 +423,72 @@ export class FieldArmyMission extends Mission {
             .filter(id => !assigned.has(id));
         if (free.length) return requestSpecificUnits(free, sp(game, player.name, 'assault.freeUnitPriority'));
         return requestUnits(requests);
+    }
+
+    private startPressure(context: MissionContext, armor: UnitData[], enemies: UnitData[], center: Vector2,
+        activeTarget: UnitData | undefined, preferredId: number | undefined) {
+        if (!armor.length || (activeTarget && !isPressureStructure(activeTarget))) return;
+        const { game, player } = context;
+        const tick = game.getCurrentTick();
+        if (tick < this.nextPressureRouteCheck) return;
+        const failedId = this.previousPressure && tick < this.previousPressure.retryAt ? this.previousPressure.id : undefined;
+        const candidates = (activeTarget ? [activeTarget] : enemies.filter(isPressureStructure))
+            .filter(target => target.id !== failedId)
+            .sort((a, b) => Number(b.id === preferredId) - Number(a.id === preferredId) ||
+                location(a).distanceToSquared(center) - location(b).distanceToSquared(center) || a.id - b.id)
+            .slice(0, 2);
+        if (candidates.length) this.nextPressureRouteCheck = tick + sp(game, player.name, 'assault.noTargetRetargetTicks');
+        for (const target of candidates) {
+            const approach = findPressureApproach(game, player.name, armor, enemies, target);
+            if (!approach) continue;
+            const remaining = this.getPressureDistance(armor, approach);
+            this.pressure = { ...approach, launched: tick, progressAt: tick, remaining };
+            this.logger(`Field army advancing on ${target.name} ${target.id} via ${approach.firingPoint.x},${approach.firingPoint.y}`);
+            return;
+        }
+    }
+
+    private updatePressure(context: MissionContext, armor: UnitData[], enemies: UnitData[], allowed: boolean): boolean {
+        const operation = this.pressure;
+        if (!operation) return false;
+        const { game, player } = context;
+        const tick = game.getCurrentTick();
+        const target = enemies.find(enemy => enemy.id === operation.target.id);
+        const core = armor.filter(unit => operation.coreIds.has(unit.id));
+        if (!allowed || !target || !isPressureStructure(target) || !this.attacking ||
+            core.length < operation.coreIds.size || core.some(unit =>
+                !isPressureCoreReady(game, player.name, unit, target) || hasPressureArmorContact(game, unit, enemies))) {
+            this.pressure = undefined;
+            return true;
+        }
+
+        if (target.healthLevel !== undefined && operation.target.healthLevel !== undefined &&
+            target.healthLevel > operation.target.healthLevel) operation.progressAt = tick;
+        if (tick >= this.nextTargetCheck) {
+            const remaining = this.getPressureDistance(core, operation);
+            if (remaining < operation.remaining - 1) {
+                operation.progressAt = tick;
+                operation.remaining = remaining;
+            }
+            const stagnationLimit = sp(game, player.name, 'assault.searchProgressTimeoutTicks');
+            const stalled = tick - operation.progressAt >= stagnationLimit;
+            if (stalled || tick - operation.launched >= sp(game, player.name, 'assault.approachProgressTimeoutTicks')) {
+                this.previousPressure = { id: target.id, retryAt: tick + stagnationLimit, stalled };
+                if (stalled) {
+                    this.targetId = undefined;
+                    this.lastEnemyLocation = undefined;
+                }
+                this.pressure = undefined;
+                return true;
+            }
+        }
+        operation.target = target;
+        return false;
+    }
+
+    private getPressureDistance(core: UnitData[], operation: PressureApproach): number {
+        return Math.max(...core.filter(unit => operation.coreIds.has(unit.id))
+            .map(unit => location(unit).distanceTo(operation.firingPoint)));
     }
 
     private searchUnexplored(game: GameApi, player: string, center: Vector2, fallback: Vector2): Vector2 {

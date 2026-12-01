@@ -278,7 +278,7 @@ export class MultiProngMissionFactory {
         context: SupabotContext,
         controller: MissionController,
         logger: DebugLogger,
-        fieldArmy?: Mission<any> & { isAttacking(): boolean; getAttackArea(): Vector2 },
+        fieldArmy?: Mission<any> & { isAttacking(): boolean; getAttackArea(): Vector2; isPressureCore?(id: number): boolean },
     ): void {
         if (context.difficulty !== "brutal" || !fieldArmy) return;
         const { game, player } = context;
@@ -303,7 +303,8 @@ export class MultiProngMissionFactory {
 
         const armyUnits = fieldArmy.getUnits(game).filter((u) => u.hitPoints > 0 && !u.isWarpedOut);
         const fastHealthyTanks = armyUnits
-            .filter((u) => FAST_MANEUVER_TANKS.has(u.name) && u.hitPoints >= u.maxHitPoints * 0.75 && u.canMove)
+            .filter((u) => FAST_MANEUVER_TANKS.has(u.name) && u.hitPoints >= u.maxHitPoints * 0.75 && u.canMove &&
+                !fieldArmy.isPressureCore?.(u.id))
             .sort((a, b) => b.hitPoints / b.maxHitPoints - a.hitPoints / a.maxHitPoints || a.id - b.id);
 
         const knownBuildings = getKnownEnemyBuildings(game, player.name);

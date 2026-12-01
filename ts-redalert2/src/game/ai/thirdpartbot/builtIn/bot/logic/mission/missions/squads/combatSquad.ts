@@ -29,6 +29,7 @@ import { DesolatorTactics } from "./desolatorTactics";
 import { canSidestepCrusher, getInfantryCrushEscapePoint, getInfantryCrushPoint, isObservedGroundCrusher, type VisibleCrusherTile } from "./infantryCrushing";
 import { antiAirThreats, getAirEvasionPoint, getAirTransitWaypoint, isAirAttackApproachSafe } from "./airSafety";
 import { selectTerrainAdvantageStagingPoint } from "../../../common/utilityEngine";
+import { canShootPressureStructure, hasPressureArmorContact, type PressureApproach } from "../pressureObjective";
 
 const TARGET_UPDATE_INTERVAL_TICKS = 10;
 const BRUTAL_UPDATE_INTERVAL_TICKS = 6;
@@ -113,7 +114,8 @@ export class CombatSquad implements Squad {
     }
 
     public onAiUpdate(context: MissionContext, mission: Mission<any>, logger: DebugLogger,
-        giInterception?: { target: UnitData; enemies: UnitData[] }, captureThreats?: UnitData[]): MissionAction {
+        giInterception?: { target: UnitData; enemies: UnitData[] }, captureThreats?: UnitData[],
+        pressure?: PressureApproach): MissionAction {
         const { game, actionBatcher, matchAwareness } = context;
         const brutal = context.difficulty === "brutal";
         const tick = game.getCurrentTick();
@@ -310,6 +312,16 @@ export class CombatSquad implements Squad {
                         continue;
                     }
                     if (captureThreats && this.handleReserveCaptureThreat(context, unit, captureThreats, tick)) continue;
+                    if (pressure?.coreIds.has(unit.id) && !holdingReserve &&
+                        (unit.attackState as any) !== AttackState.JustFired && !hasPressureArmorContact(game, unit, hostiles)) {
+                        if (canShootPressureStructure(game, context.player.name, unit, pressure.target)) {
+                            this.submitActionIfNew(actionBatcher, manageAttackMicro(unit, pressure.target), unit, tick);
+                        } else {
+                            this.submitMovement(context, unit, pressure.firingPoint, tick, false);
+                        }
+                        this.debugLastTarget = `Press ${pressure.target.id}`;
+                        continue;
+                    }
                     const availableTargets = holdingReserve ? hostiles.filter(target => {
                         const weapon = getCombatWeapon(unit, target, true, game);
                         const distance = ownPoint.distanceTo(new Vector2(target.tile.rx, target.tile.ry));

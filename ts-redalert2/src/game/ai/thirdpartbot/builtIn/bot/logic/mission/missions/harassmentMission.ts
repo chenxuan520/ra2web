@@ -12,7 +12,7 @@ import { CombatSquad } from "./squads/combatSquad";
 import { isFiringBurst } from "./squads/tacticalTargeting";
 import { findBaseThreat, isLivingUnit, isRaidTank, RAID_SIZE, RAID_TARGET_SEPARATION, raidTargetIsSafe, raidUnderPressure, selectRaidTarget, visibleEnemies } from "./strategicTargets";
 
-type MainForce = Mission<any> & { getAttackArea(): Vector2 };
+type MainForce = Mission<any> & { getAttackArea(): Vector2; isPressureCore?(id: number): boolean };
 const CHECK_INTERVAL = 30;
 
 /** An existing surplus detachment. Never requests a unit type for production. */
@@ -117,10 +117,11 @@ export class HarassmentMissionFactory {
                 mainTankFloor = Math.max(mainTankFloor, knownEnemy.vehicles);
             }
             for (const donor of main) {
-                const count = Math.min(RAID_SIZE - raiders.length, donor.combatants.length - sp(context.game, context.player.name, 'harass.donorCombatantFloor'),
+                const availableTanks = donor.tanks.filter(unit => !donor.force.isPressureCore?.(unit.id));
+                const count = Math.min(availableTanks.length, RAID_SIZE - raiders.length, donor.combatants.length - sp(context.game, context.player.name, 'harass.donorCombatantFloor'),
                     donor.tanks.length - sp(context.game, context.player.name, 'harass.donorTankFloor'), mainCombatants - sp(context.game, context.player.name, 'harass.mainCombatantFloor'), mainTanks - mainTankFloor);
                 if (count <= 0) continue;
-                const tanks = donor.tanks.slice(-count);
+                const tanks = availableTanks.slice(-count);
                 donations.set(donor.force, tanks);
                 raiders = [...raiders, ...tanks];
                 mainCombatants -= count;

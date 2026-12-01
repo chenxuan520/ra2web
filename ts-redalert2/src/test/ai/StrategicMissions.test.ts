@@ -102,6 +102,20 @@ describe('surplus armor harassment', () => {
         expect(f.controller.getRequestedUnitTypes().size).toBe(0);
     });
 
+    test('only a committed press core is unavailable to a donor raid', () => {
+        const locked = fixture(6, 0, 'brutal', 'Russians');
+        addInfantryToMain(locked, 'E2');
+        Object.assign(locked.main, { isPressureCore: (id: number) => id <= 4 });
+        locked.launch();
+        expect(locked.raids()).toHaveLength(0);
+
+        const free = fixture(6, 3, 'brutal', 'Russians');
+        Object.assign(free.main, { isPressureCore: (id: number) => id <= 4 });
+        free.launch();
+        expect(free.raids()).toHaveLength(1);
+        expect(free.main.getUnitIds()).toHaveLength(6);
+    });
+
     test('keeps Allied field tanks together when donors would leave them outnumbered', () => {
         const f = fixture(6, 0);
         addInfantryToMain(f);
