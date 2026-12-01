@@ -68,6 +68,7 @@ interface CampaignQueueOrder {
     decision?: TechnoRulesWithPriority;
     admitted: boolean;
     replaceForDefense: boolean;
+    holdForDefense?: boolean;
 }
 
 const CORE_VEHICLES = new Set(["MTNK", "HTNK", "MGTK", "APOC", "SREF", "TNKD", "TTNK"]);
@@ -436,6 +437,30 @@ export class QueueController {
             orders.get(QueueType.Vehicles)!.decision = fallbackTank;
             admitted = admitCampaignProduction(spends, playerData.credits, campaign.incomePerTick, reserve);
         }
+        const vehicle = orders.get(QueueType.Vehicles);
+        if (contact && vehicle?.decision && emergencyRole?.has(vehicle.decision.unit.name) && !vehicle.replaceForDefense &&
+            (vehicle.snapshot.status === QueueStatus.Active || admitted.has(QueueType.Vehicles))) {
+            const unpaidVehicle = vehicle.snapshot.status === QueueStatus.Idle ? vehicle.decision.unit.cost : remainingQueueCost(vehicle.snapshot);
+            const earlierPayment = spends.filter(spend => spend.queue < QueueType.Vehicles &&
+                (spend.snapshot.status === QueueStatus.Active || admitted.has(spend.queue)))
+                .map(spend => ({ spend, unpaid: spend.snapshot.status === QueueStatus.Idle ? spend.price : remainingQueueCost(spend.snapshot) }));
+            const available = playerData.credits + campaign.incomePerTick * Math.max(0, contact.eta);
+            let required = unpaidVehicle + earlierPayment.reduce((cost, item) => cost + item.unpaid, 0);
+            if (unpaidVehicle > 0 && required > available) {
+                const optionalHeads = earlierPayment.filter(({ spend, unpaid }) => {
+                    const rules = spend.snapshot.items[0]?.rules;
+                    return unpaid > 0 && spend.tier === "development" && rules &&
+                        (rules.weaponsFactory || ADVANCED_STRUCTURES.has(rules.name) ||
+                            rules.refinery && refineries >= 2 && situation.harvesters > 2 && campaign.intent !== "recover");
+                }).sort((a, b) => a.spend.priority - b.spend.priority || a.spend.queue - b.spend.queue);
+                for (const { spend, unpaid } of optionalHeads) {
+                    orders.get(spend.queue)!.holdForDefense = true;
+                    admitted.delete(spend.queue);
+                    required -= unpaid;
+                    if (required <= available) break;
+                }
+            }
+        }
         for (const queue of admitted) orders.get(queue)!.admitted = true;
         return orders;
     }
@@ -508,6 +533,10 @@ export class QueueController {
             (queueData.status === QueueStatus.Active || queueData.status === QueueStatus.OnHold)) {
             logger(`Dequeueing queue ${queueTypeToName(queueData.type)} unit ${currentItem.rules.name} because ${decision.unit.name} is the earlier funded defense response.`);
             actionsApi.unqueueFromProduction(queueType, currentItem.rules.name, currentItem.rules.type, 1);
+            return;
+        }
+        if (campaignOrder?.holdForDefense) {
+            if (queueData.status === QueueStatus.Active) actionsApi.pauseProduction(queueType);
             return;
         }
         if (queueData.status == QueueStatus.Idle) {

@@ -1,5 +1,9 @@
 import { describe, expect, mock, test } from "bun:test";
 import { BuildStatus } from "@/game/gameobject/Building";
+import { ProductionApi } from "@/game/api/ProductionApi";
+import { ProductionQueue } from "@/game/player/production/ProductionQueue";
+import { ProductionTrait } from "@/game/trait/ProductionTrait";
+import { NotifyTick } from "@/game/trait/interface/NotifyTick";
 import { QueueController, QUEUES } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/queueController";
 import { QueueStatus, QueueType, ObjectType, MovementZone, Vector2 } from "../../game/ai/thirdpartbot/builtIn/game-api";
 import { DEFAULT_COMPOSITIONS } from "../../game/ai/thirdpartbot/builtIn/bot/strategy/defaultStrategy";
@@ -243,6 +247,56 @@ describe("campaign production commitments", () => {
         s.run();
         expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Vehicles, "FV", ObjectType.Vehicle, 1]]);
         expect(s.actions.pauseProduction).not.toHaveBeenCalled();
+    });
+
+    test("lets an active defender spend trickle income ahead of an optional lab and resumes the lab once secure", () => {
+        const s = thirdAlliedMinerScenario(0);
+        const lab = Object.assign(s.request(QueueType.Structures, "GATECH", 40, 2000), { buildTimeMultiplier: 1 });
+        const flak = Object.assign(s.request(QueueType.Vehicles, "FV", 40, 600), { buildTimeMultiplier: 1 });
+        const structures = new ProductionQueue(QueueType.Structures, 1, 1);
+        const vehicles = new ProductionQueue(QueueType.Vehicles, 1, 1);
+        structures.push(lab, 1, lab.cost);
+        vehicles.push(flak, 1, flak.cost);
+        const realQueues = [structures, vehicles];
+        const realProduction = {
+            buildSpeedModifier: 1, getQueue: (type: QueueType) => realQueues.find(queue => queue.type === type),
+            getAllQueues: () => realQueues, getFactoryTypeForQueueType: () => 1, getFactoryCount: () => 1,
+        };
+        const mergedRules = { general: { buildSpeed: 0.7, multipleFactory: 0.8 }, buildingRules: new Map(),
+            infantryRules: new Map(), vehicleRules: new Map(), aircraftRules: new Map() };
+        const trait = new ProductionTrait(mergedRules, { value: false });
+        const player = { credits: 0, production: realProduction };
+        const tickPayments = () => {
+            for (let i = 0; i < 6; i++) {
+                player.credits++;
+                trait[NotifyTick.onTick]({ getCombatants: () => [player], events: { dispatch() {} } });
+            }
+        };
+        tickPayments();
+        expect(structures.getFirst()!.creditsSpent).toBe(6);
+        expect(vehicles.getFirst()!.creditsSpent).toBe(0);
+
+        const productionApi = new ProductionApi(realProduction);
+        Object.assign(s.context.player.production, { getQueueData: (type: QueueType) =>
+            realProduction.getQueue(type) ? productionApi.getQueueData(type) : s.queues.get(type)! });
+        s.context.campaign = { intent: "defend", reserveCredits: 800, incomePerTick: 1,
+            homeThreat: { asset: homeFactoryExit, position: new Vector2(10, 1), eta: 40, ground: 0, air: 1 } };
+        s.run();
+        expect(s.actions.pauseProduction.mock.calls).toEqual([[QueueType.Structures]]);
+        structures.status = QueueStatus.OnHold;
+        tickPayments();
+        expect(structures.getFirst()!.creditsSpent).toBe(6);
+        expect(vehicles.getFirst()!.creditsSpent).toBe(6);
+        s.at(5600);
+        s.run();
+        expect(s.actions.resumeProduction).not.toHaveBeenCalled();
+
+        const getPlayerData = s.context.game.getPlayerData;
+        s.context.game.getPlayerData = () => ({ ...getPlayerData(), credits: 3500 });
+        s.context.campaign = { intent: "develop", development: "tech", reserveCredits: 400, incomePerTick: 1 };
+        s.at(5700);
+        s.run();
+        expect(s.actions.resumeProduction).toHaveBeenCalledWith(QueueType.Structures);
     });
 
     test("uses paid remaining cost once across factory and infantry admission, with a full-face fallback", () => {
