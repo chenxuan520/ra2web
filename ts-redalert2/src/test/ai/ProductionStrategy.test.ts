@@ -1,12 +1,15 @@
 import { describe, expect, mock, test } from "bun:test";
+import { BuildStatus } from "@/game/gameobject/Building";
 import { QueueController, QUEUES } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/queueController";
-import { QueueStatus, QueueType, ObjectType, MovementZone } from "../../game/ai/thirdpartbot/builtIn/game-api";
+import { QueueStatus, QueueType, ObjectType, MovementZone, Vector2 } from "../../game/ai/thirdpartbot/builtIn/game-api";
 import { DEFAULT_COMPOSITIONS } from "../../game/ai/thirdpartbot/builtIn/bot/strategy/defaultStrategy";
 import { selectAdaptiveComposition } from "../../game/ai/thirdpartbot/builtIn/bot/strategy/adaptiveComposition";
 import { GlobalThreat } from "../../game/ai/thirdpartbot/builtIn/bot/logic/threat/threat";
 import type { UnitRequest } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
 import { BasicBuilding } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/basicBuilding";
+import { getEconomyBuildingPriority } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/economyPlan";
 import { ResourceCollectionBuilding } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/resourceCollectionBuilding";
+import { updateEnemyIntel } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/enemyIntel";
 
 function productionScenario(credits = 100, difficulty?: "normal" | "brutal") {
     const available = new Map<number, any[]>();
@@ -39,12 +42,199 @@ function productionScenario(credits = 100, difficulty?: "normal" | "brutal") {
         queues.set(type, { type, status, items: status === QueueStatus.Idle ? [] : [{ rules: { ...rules }, quantity: 1 }], size: status === QueueStatus.Idle ? 0 : 1 });
         return rules;
     }
-    return { available, queues, owned, hostiles, requests, actions, request,
+    return { available, queues, owned, hostiles, requests, actions, request, context,
         at(value: number) { tick = value; }, country(value: string) { country = value; },
         run: () => controller.onAiUpdate(context as any, null, requests, () => {}) };
 }
 
+function thirdAlliedMinerScenario(credits: number, difficulty: "normal" | "brutal" = "brutal", startDistance = 80, status = QueueStatus.Idle) {
+    const s = productionScenario(credits, difficulty);
+    s.country("Americans");
+    s.at(5500);
+    s.owned.push({ name: "GAREFN", refinery: true }, { name: "GAREFN", refinery: true },
+        { name: "CMIN", harvester: true }, { name: "CMIN", harvester: true });
+    for (let i = 0; i < 4; i++) s.owned.push({ name: "MTNK" });
+    const startLocation = new Vector2();
+    const getPlayerData = s.context.game.getPlayerData;
+    Object.assign(s.context.game, {
+        getPlayerData: () => ({ ...getPlayerData(), startLocation }),
+        mapApi: { getStartingLocations: () => [startLocation, new Vector2(startDistance, 0)] },
+        getVisibleUnits: (_: string, relation: string, predicate: (rules: any) => boolean) =>
+            (relation === "enemy" ? s.hostiles : s.owned).flatMap((rules, id) => predicate(rules) ? [relation === "enemy" ? -id - 1 : id] : []),
+        getUnitData: (id: number) => {
+            const rules = id < 0 ? s.hostiles[-id - 1] : s.owned[id];
+            return rules && { ...rules, rules, id, owner: id < 0 ? "enemy" : "bot", tile: { rx: 50, ry: 0 } };
+        },
+    });
+    s.request(QueueType.Vehicles, "MTNK", 15, 800);
+    Object.assign(s.request(QueueType.Vehicles, "CMIN", 0, 1500, status), { harvester: true });
+    return s;
+}
+
+function sovietExpansionScenario(miners = 3, status = QueueStatus.Idle) {
+    const s = productionScenario(3679, "brutal");
+    s.at(9000);
+    const refinery = { name: "NAREFN", refinery: true, type: ObjectType.Building, cost: 2000 };
+    s.owned.push(refinery, refinery, { name: "NAWEAP", weaponsFactory: true }, { name: "NAWEAP", weaponsFactory: true });
+    for (let i = 0; i < miners; i++) s.owned.push({ name: "HARV", harvester: true });
+    for (let i = 0; i < 6; i++) s.owned.push({ name: "HTNK" });
+    const getPlayerData = s.context.game.getPlayerData;
+    const game = Object.assign(s.context.game, {
+        getPlayerData: () => ({ ...getPlayerData(), startLocation: new Vector2() }),
+        mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry }), isVisibleTile: () => false },
+        getVisibleUnits: (_: string, relation: string, predicate = (_rules: any) => true) =>
+            (relation === "enemy" ? s.hostiles : s.owned).flatMap((rules, id) => predicate(rules) ? [relation === "enemy" ? -id - 1 : id] : []),
+        getUnitData: (id: number) => {
+            const rules = id < 0 ? s.hostiles[-id - 1] : s.owned[id];
+            return rules && { ...rules, rules, id, owner: id < 0 ? "enemy" : "bot", tile: { rx: 60, ry: id } };
+        },
+    });
+    s.request(QueueType.Vehicles, "HTNK", 15, 900);
+    Object.assign(s.request(QueueType.Vehicles, "HARV", 0, 1400, status), { harvester: true });
+    return { ...s, game, refineryPriority: (committed = false) => getEconomyBuildingPriority(game as any, game.getPlayerData() as any, refinery as any, committed) };
+}
+
+function secondAlliedFactoryScenario(credits: number, difficulty: "normal" | "brutal" = "brutal", status = QueueStatus.Idle) {
+    const s = thirdAlliedMinerScenario(credits, difficulty);
+    s.at(7200);
+    for (const refinery of s.owned.filter(rules => rules.refinery)) refinery.buildStatus = BuildStatus.Ready;
+    s.owned.push({ name: "CMIN", harvester: true }, { name: "MTNK" }, { name: "E1" }, { name: "GAWEAP" });
+    s.request(QueueType.Structures, "GAWEAP", 35, 2000, status);
+    Object.assign(s.request(QueueType.Infantry, "E1", 0, 200), { type: ObjectType.Infantry });
+    return s;
+}
+
 describe("AI production economy", () => {
+    test("a captured oil derrick alone does not trigger the Soviet passive expansion", () => {
+        const s = sovietExpansionScenario();
+        s.hostiles.push({ name: "CAOILD", type: ObjectType.Building, capturable: true, produceCashAmount: 20 });
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "HTNK", ObjectType.Vehicle, 1);
+        expect(s.refineryPriority()).toBe(0);
+    });
+
+    test.each([
+        { name: "GACNST", constructionYard: true },
+        { name: "NAPOWR", power: 150 },
+        { name: "GAPILE" },
+    ])("an observed $name still admits passive expansion in the absence of threats", (building) => {
+        const s = sovietExpansionScenario();
+        s.hostiles.push({ ...building, type: ObjectType.Building });
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "HARV", ObjectType.Vehicle, 1);
+        expect(s.refineryPriority()).toBeGreaterThan(0);
+    });
+
+    test("visible and remembered armed defenses block the passive expansion", () => {
+        const s = sovietExpansionScenario();
+        s.hostiles.push({ name: "GACNST", type: ObjectType.Building, constructionYard: true });
+        s.hostiles.push({ name: "GAPILL", type: ObjectType.Building, primary: "Vulcan" });
+        updateEnemyIntel(s.game as any, "bot");
+        expect(s.refineryPriority()).toBe(0);
+        s.hostiles.pop();
+        s.at(9006);
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "HTNK", ObjectType.Vehicle, 1);
+        expect(s.refineryPriority()).toBe(0);
+    });
+
+    test("ambiguous enemy infrastructure leaves recovery and committed vehicles alone", () => {
+        const recovery = sovietExpansionScenario(0);
+        const committed = sovietExpansionScenario(3, QueueStatus.Active);
+        for (const s of [recovery, committed]) {
+            s.hostiles.push({ name: "CAOILD", type: ObjectType.Building, capturable: true, produceCashAmount: 20 });
+            s.run();
+        }
+        expect(recovery.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "HARV", ObjectType.Vehicle, 1);
+        expect(committed.actions.unqueueFromProduction).not.toHaveBeenCalled();
+        expect(committed.actions.pauseProduction).not.toHaveBeenCalled();
+        expect(committed.refineryPriority(true)).toBeGreaterThan(0);
+    });
+
+    test("a second Allied factory can start with low credits and one GI", () => {
+        const s = secondAlliedFactoryScenario(113);
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Structures, "GAWEAP", ObjectType.Building, 1);
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1);
+        expect(s.actions.queueForProduction).not.toHaveBeenCalledWith(QueueType.Infantry, "E1", ObjectType.Infantry, 1);
+    });
+
+    test("a funded GI request still competes for the ordinary opening budget", () => {
+        const s = secondAlliedFactoryScenario(500);
+        s.run();
+        expect(s.actions.queueForProduction).not.toHaveBeenCalledWith(QueueType.Structures, "GAWEAP", ObjectType.Building, 1);
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1);
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Infantry, "E1", ObjectType.Infantry, 1);
+    });
+
+    test("a committed second factory continues running", () => {
+        const s = secondAlliedFactoryScenario(113, "brutal", QueueStatus.Active);
+        s.run();
+        expect(s.actions.pauseProduction).not.toHaveBeenCalledWith(QueueType.Structures);
+        expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
+    });
+
+    test("factory admission follows the usual structure budget across opening conditions", () => {
+        const funded = secondAlliedFactoryScenario(2000);
+        const late = secondAlliedFactoryScenario(113);
+        late.at(10000);
+        const first = secondAlliedFactoryScenario(113);
+        first.owned.pop();
+        const supported = secondAlliedFactoryScenario(113);
+        supported.owned.push({ name: "E1" }, { name: "E1" });
+        const missingRefinery = secondAlliedFactoryScenario(113);
+        missingRefinery.owned[0].buildStatus = BuildStatus.BuildUp;
+        const noBarracks = secondAlliedFactoryScenario(113);
+        noBarracks.available.delete(QueueType.Infantry);
+        const passive = secondAlliedFactoryScenario(900);
+        passive.hostiles.push({ name: "NACNST", type: ObjectType.Building, constructionYard: true });
+        const soviet = secondAlliedFactoryScenario(113);
+        soviet.country("Russians");
+        const normal = secondAlliedFactoryScenario(113, "normal");
+        for (const s of [funded, late, first, supported, missingRefinery, noBarracks, passive, soviet, normal]) {
+            s.run();
+            expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Structures, "GAWEAP", ObjectType.Building, 1);
+        }
+    });
+
+    test("a nearby Allied opening funds its fifth Grizzly before an unfunded third miner", () => {
+        const short = thirdAlliedMinerScenario(2299);
+        short.run();
+        expect(short.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1);
+        const funded = thirdAlliedMinerScenario(2300);
+        funded.run();
+        expect(funded.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1);
+    });
+
+    test("the third-miner admission check leaves committed and recovery miners alone", () => {
+        const committed = thirdAlliedMinerScenario(91, "brutal", 80, QueueStatus.Active);
+        committed.run();
+        expect(committed.actions.queueForProduction).not.toHaveBeenCalled();
+        expect(committed.actions.unqueueFromProduction).not.toHaveBeenCalled();
+        expect(committed.actions.pauseProduction).not.toHaveBeenCalled();
+        const recovery = thirdAlliedMinerScenario(91);
+        recovery.owned.splice(2, 2);
+        recovery.run();
+        expect(recovery.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1);
+        const unavailableMiner = thirdAlliedMinerScenario(91);
+        unavailableMiner.owned[2].isWarpedOut = true;
+        unavailableMiner.run();
+        expect(unavailableMiner.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1);
+    });
+
+    test("farther air openings, confirmed passive opponents, Soviets and Normal retain third-miner admission", () => {
+        const far = thirdAlliedMinerScenario(91, "brutal", 100);
+        const passive = thirdAlliedMinerScenario(91);
+        passive.hostiles.push({ name: "NACNST", type: ObjectType.Building, constructionYard: true });
+        const soviet = thirdAlliedMinerScenario(91);
+        soviet.country("Russians");
+        const normal = thirdAlliedMinerScenario(91, "normal");
+        for (const scenario of [far, passive, soviet, normal]) {
+            scenario.run();
+            expect(scenario.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1);
+        }
+    });
+
     test.each(["normal", "brutal"] as const)("%s responds to visible air with funded flak only in brutal", difficulty => {
         const s = productionScenario(2000, difficulty);
         s.owned.push({ refinery: true }, { refinery: true }, { harvester: true }, { harvester: true });

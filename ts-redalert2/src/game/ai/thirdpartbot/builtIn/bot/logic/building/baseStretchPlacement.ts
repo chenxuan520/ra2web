@@ -1,7 +1,8 @@
 import { GameApi, GameMath, ObjectType, PlayerData, SpeedType, TechnoRules, Tile, UnitData, Vector2 } from "../../../game-api";
+import { sp } from "../../strategy/params";
+import { getKnownEnemyBuildings } from "../common/enemyIntel";
 import { getAdjacencyTiles, getDefaultPlacementLocation } from "./buildingRules";
 import { hasClearWarFactoryExit } from "./firstFactoryPlacement";
-import { getKnownEnemyBuildings } from "../common/enemyIntel";
 
 export interface VisibleResourcePatch {
     id: string;
@@ -23,6 +24,8 @@ type PatchCacheEntry = {
 };
 
 const patchCache = new WeakMap<GameApi, PatchCacheEntry>();
+type IndexedResource = VisibleResourcePatch["tiles"][number] & { patch: VisibleResourcePatch };
+const resourceRowsByPatches = new WeakMap<VisibleResourcePatch[], Map<number, IndexedResource[]>>();
 
 const PATCH_LINK_DIST_SQ = 36; // 6 tiles, matching eco patch clustering
 const REFINERY_SERVE_DIST_SQ = 64; // <= 8 tiles guarantees <= 9 telemetry threshold
@@ -226,6 +229,32 @@ export function getVisibleResourcePatches(game: GameApi, playerData: PlayerData)
     return patches;
 }
 
+/** Look up nearby resources from the visible patch snapshot used by the existing economy logic. */
+export function getVisibleResourceTilesNear(game: GameApi, player: PlayerData, origin: Tile, radius: number): IndexedResource[] {
+    const patches = getVisibleResourcePatches(game, player);
+    if (!patches.length) return [];
+    let rows = resourceRowsByPatches.get(patches);
+    if (!rows) {
+        rows = new Map();
+        for (const patch of patches) {
+            for (const resource of patch.tiles) {
+                const row = rows.get(resource.tile.ry);
+                const indexed = { tile: resource.tile, ore: resource.ore, gems: resource.gems, patch };
+                if (row) row.push(indexed);
+                else rows.set(resource.tile.ry, [indexed]);
+            }
+        }
+        resourceRowsByPatches.set(patches, rows);
+    }
+    const nearby: IndexedResource[] = [];
+    for (let y = origin.ry - radius; y <= origin.ry + radius; y++) {
+        for (const resource of rows.get(y) ?? []) {
+            if (Math.abs(resource.tile.rx - origin.rx) <= radius) nearby.push(resource);
+        }
+    }
+    return nearby;
+}
+
 /**
  * Prevent placing any new structure directly in front of an existing War Factory's +rx exit lane.
  */
@@ -278,6 +307,72 @@ function minDistanceToPatch(rx: number, ry: number, patch: VisibleResourcePatch)
     return bestSq === Infinity ? Infinity : GameMath.sqrt(bestSq);
 }
 
+const MAX_SECOND_REFINERY_ROUTE_SITES = 12;
+
+/** Compare compact and spacious second-refinery sites by the ore reachable from the exterior dock. */
+function getUsefulSecondRefinerySite(
+    game: GameApi, player: PlayerData, rules: TechnoRules, width: number, height: number, patches: VisibleResourcePatch[],
+): Tile | undefined {
+    if (!game.mapApi.findPath) return undefined;
+    const maxDistanceSq = sp(game, player.name, "economy.refineryServiceRadius") ** 2;
+    const resources = patches.flatMap(patch => patch.tiles);
+    const spacious = new Set(getAdjacencyTiles(game, player, rules, false, 2).map(tile => tile.id));
+    const spaced = new Set(getAdjacencyTiles(game, player, rules, false, 1).map(tile => tile.id));
+    const candidates = getAdjacencyTiles(game, player, rules, false, 0);
+    const prices = game.mapApi.getResourceCreditValues?.() ?? { ore: 25, gems: 50 };
+    const clearGround = (x: number, y: number, z: number) => {
+        const tile = game.mapApi.getTile(x, y);
+        if (tile && game.mapApi.isVisibleTile(tile, player.name) && Math.abs(tile.z - z) <= 1 &&
+            !game.mapApi.hasBridgeOnTile?.(tile) && game.mapApi.isPassableTile(tile, SpeedType.Track, false, false)) return tile;
+    };
+
+    const sites = candidates.flatMap(tile => {
+        if (!game.mapApi.isVisibleTile(tile, player.name)) return [];
+        // ReturnOreTask docks on the last foundation column. The art queues one tile farther east.
+        const exitX = tile.rx + width, exitY = tile.ry + Math.floor(height / 2);
+        const dock = clearGround(exitX - 1, exitY, tile.z);
+        const exit = dock && clearGround(exitX, exitY, dock.z);
+        if (!exit || !(clearGround(exitX + 1, exitY, exit.z) || clearGround(exitX, exitY - 1, exit.z) ||
+            clearGround(exitX, exitY + 1, exit.z))) return [];
+        const inside = (point: Tile) => point.rx >= tile.rx && point.rx < tile.rx + width && point.ry >= tile.ry && point.ry < tile.ry + height;
+        const spacingCost = spacious.has(tile.id) ? 0 : spaced.has(tile.id) ? 1 : 2;
+        const targets = new Map<boolean, { tile: Tile; cost: number }>();
+        for (const resource of resources) {
+            const distanceSq = distSq(exitX, exitY, resource.tile.rx, resource.tile.ry);
+            if (distanceSq > maxDistanceSq || inside(resource.tile)) continue;
+            const isGem = resource.gems > 0;
+            const value = isGem ? prices.gems : prices.ore;
+            if (value <= 0) continue;
+            const cost = GameMath.sqrt(distanceSq) * Math.max(1, prices.ore) / value + spacingCost;
+            if (cost < (targets.get(isGem)?.cost ?? Infinity)) targets.set(isGem, { tile: resource.tile, cost });
+        }
+        const ranked = [...targets.values()].sort((a, b) => a.cost - b.cost || a.tile.rx - b.tile.rx || a.tile.ry - b.tile.ry);
+        return ranked.length ? [{ tile, exit, inside, targets: ranked, lowerBound: ranked[0].cost }] : [];
+    }).sort((a, b) => a.lowerBound - b.lowerBound || a.tile.rx - b.tile.rx || a.tile.ry - b.tile.ry);
+
+    let best: { tile: Tile; cost: number } | undefined;
+    let checkedSites = 0;
+    for (const { tile, exit, inside, targets, lowerBound } of sites) {
+        if (checkedSites >= MAX_SECOND_REFINERY_ROUTE_SITES || lowerBound >= (best?.cost ?? Infinity)) break;
+        if (blocksExistingProductionExit(game, player, tile, width, height) || !game.canPlaceBuilding(player.name, rules.name, tile)) continue;
+        checkedSites++;
+        const canUse = (node: { tile: Tile }) => !inside(node.tile) && game.mapApi.isVisibleTile(node.tile, player.name);
+        for (const target of targets) {
+            if (target.cost >= (best?.cost ?? Infinity)) break;
+            const atTarget = (point: Tile) => point.rx === target.tile.rx && point.ry === target.tile.ry;
+            if (!atTarget(exit)) {
+                const path = game.mapApi.findPath(SpeedType.Track, { tile: exit, onBridge: false }, { tile: target.tile, onBridge: false }, {
+                    bestEffort: false, maxExpandedNodes: 128, excludeNodes: (node: { tile: Tile }) => !canUse(node),
+                });
+                if (path.length > 12 || !path.some(node => atTarget(node.tile)) || !path.every(canUse)) continue;
+            }
+            best = { tile, cost: target.cost };
+            break;
+        }
+    }
+    return best?.tile;
+}
+
 /**
  * Choose the highest-priority resource patch to stretch our base toward:
  * 1. Safe unserved gem patch within 46 tiles of start (`dangerScore < 35`)
@@ -326,6 +421,11 @@ export function getBrutalRefineryPlacement(
         .getVisibleUnits(playerData.name, "self", (r) => r.refinery)
         .map((id) => game.getGameObjectData(id)?.tile)
         .filter((t): t is Tile => !!t);
+
+    if (existingRefineries.length === 1) {
+        const usefulSite = getUsefulSecondRefinerySite(game, playerData, technoRules, fw, fh, patches);
+        if (usefulSite) return usefulSite;
+    }
 
     for (const minSpace of [2, 1, 0]) {
         const tiles = getAdjacencyTiles(game, playerData, technoRules, false, minSpace);

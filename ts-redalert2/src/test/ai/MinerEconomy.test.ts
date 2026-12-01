@@ -1,4 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
+import { BuildStatus } from "@/game/gameobject/Building";
+import { LandType } from "@/game/type/LandType";
 import { ObjectType, OrderType, SpeedType, Vector2, ZoneType } from "../../game/ai/thirdpartbot/builtIn/game-api";
 import { MinerDefence } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/minerDefence";
 
@@ -10,19 +12,22 @@ function fixture() {
         hitPoints: 1000, maxHitPoints: 1000, canMove: true, isWarpedOut: false, isIdle: true,
         zone: ZoneType.Ground, onBridge: false,
     };
-    const refineries: any[] = [{ id: 10, owner: "bot", tile: { rx: 0, ry: -12, z: 0 }, rules: { refinery: true } }];
+    const miners = [miner];
+    const refineries: any[] = [{ id: 10, owner: "bot", tile: { rx: 0, ry: -12, z: 0 }, rules: { refinery: true }, buildStatus: BuildStatus.Ready }];
     const enemies: any[] = [];
     const resources: any[] = [{ tile: { rx: 4, ry: 0, z: 0 }, ore: 0, gems: 10 }];
     const hidden = new Set<string>();
     const blocked = new Set<string>();
     const key = (tile: any) => `${tile.rx},${tile.ry}`;
     const actions = { orderUnits: mock((..._args: any[]) => {}) };
+    const getUnitData = (id: number) => [...miners, ...refineries, ...enemies].find(unit => unit.id === id);
     const game: any = {
         getCurrentTick: () => tick,
         getPlayerData: () => ({ name: "bot", startLocation: new Vector2() }),
         getVisibleUnits: (_name: string, relation: string, predicate = (_rules: any) => true) =>
-            (relation === "enemy" ? enemies : [miner, ...refineries]).filter(unit => predicate(unit.rules)).map(unit => unit.id),
-        getUnitData: (id: number) => [miner, ...refineries, ...enemies].find(unit => unit.id === id),
+            (relation === "enemy" ? enemies : [...miners, ...refineries]).filter(unit => predicate(unit.rules)).map(unit => unit.id),
+        getUnitData,
+        getGameObjectData: getUnitData,
         mapApi: {
             getAllTilesResourceData: () => resources,
             isVisibleTile: (tile: any) => !hidden.has(key(tile)),
@@ -33,7 +38,7 @@ function fixture() {
     };
     const context: any = { game, player: { name: "bot", actions }, difficulty: "brutal" };
     const controller = new MinerDefence();
-    return { miner, refineries, enemies, resources, hidden, blocked, game, context, actions,
+    return { miner, miners, refineries, enemies, resources, hidden, blocked, game, context, actions,
         run: () => controller.onAiUpdate(context), at(value: number) { tick = value; } };
 }
 
@@ -41,8 +46,23 @@ function hostile(id: number, rx: number, ry = 0) {
     return {
         id, owner: "enemy", name: "HTNK", type: ObjectType.Vehicle, tile: { rx, ry, z: 0 },
         rules: { name: "HTNK", isSelectableCombatant: true, primary: "120mm" },
-        primaryWeapon: { rules: { damage: 90 }, maxRange: 6 },
+        primaryWeapon: { rules: { damage: 90 }, projectileRules: { isAntiGround: true }, maxRange: 6 },
     };
+}
+
+function warCommuteFixture() {
+    const f = fixture();
+    const ground = (rx: number, ry = 0) => ({ rx, ry, z: 0 });
+    Object.assign(f.miner, {
+        isIdle: false, harvestedOre: 0, harvestedGems: 0, velocity: new Vector2(),
+        rules: { ...f.miner.rules, storage: 20 },
+    });
+    f.miners.push({ ...f.miner, id: 8, tile: ground(0, 1) }, { ...f.miner, id: 9, tile: ground(0, 2) });
+    Object.assign(f.refineries[0], { tile: ground(-8, -1), hitPoints: 1000, foundation: { width: 4, height: 3 } });
+    f.resources[0] = { tile: ground(5), ore: 20, gems: 0 };
+    f.resources.push({ tile: ground(25, 15), ore: 0, gems: 30 });
+    f.at(6000);
+    return { ...f, ground };
 }
 
 describe("independent miner economy", () => {
@@ -119,12 +139,123 @@ describe("independent miner economy", () => {
         expect(f.actions.orderUnits).toHaveBeenCalledWith([7], OrderType.Dock, 10);
     });
 
+    test("late ore migration proceeds for a healthy miner while an injured miner retreats", () => {
+        const f = fixture();
+        f.miner.hitPoints = 400;
+        f.enemies.push(hostile(20, 3));
+        f.resources[0] = { tile: { rx: 25, ry: 15, z: 0 }, ore: 20, gems: 0 };
+        f.miners.push({ ...f.miner, id: 8, name: "CMIN", hitPoints: 1000, tile: { rx: 15, ry: 0, z: 0 } });
+        f.at(6000);
+        f.run();
+        expect(f.actions.orderUnits.mock.calls).toEqual([
+            [[7], OrderType.Dock, 10],
+            [[8], OrderType.Gather, 25, 15],
+        ]);
+    });
+
+    test("a mature Soviet economy reserves a short regular ore commute for one empty War Miner", () => {
+        const f = warCommuteFixture();
+        const scan = mock(f.game.mapApi.getAllTilesResourceData);
+        f.game.mapApi.getAllTilesResourceData = scan;
+        f.run();
+        expect(f.actions.orderUnits.mock.calls).toEqual([[[7], OrderType.Gather, 5, 0]]);
+        expect(scan).toHaveBeenCalledTimes(2);
+        f.at(6030);
+        f.run();
+        expect(f.actions.orderUnits).toHaveBeenCalledTimes(1);
+
+        f.hidden.add("5,0");
+        f.resources.push({ tile: f.ground(6), ore: 20, gems: 0 });
+        f.at(6060);
+        f.run();
+        expect(f.actions.orderUnits).toHaveBeenLastCalledWith([8], OrderType.Gather, 6, 0);
+        expect(f.actions.orderUnits).toHaveBeenCalledTimes(2);
+    });
+
+    test("local ore keeps the worker already there and yields to a short sustainable gem route", () => {
+        const occupied = warCommuteFixture();
+        occupied.miners[1].tile = occupied.ground(5);
+        occupied.miners[1].harvestedOre = 1;
+        occupied.run();
+        expect(occupied.actions.orderUnits).not.toHaveBeenCalled();
+
+        const gems = warCommuteFixture();
+        gems.miner.isIdle = true;
+        gems.resources.push({ tile: gems.ground(3), ore: 0, gems: 20 });
+        gems.run();
+        expect(gems.actions.orderUnits.mock.calls).toEqual([[[7], OrderType.Gather, 3, 0]]);
+
+        const working = warCommuteFixture();
+        working.miner.tile = working.ground(3);
+        working.resources.push({ tile: working.ground(3), ore: 0, gems: 1 });
+        working.run();
+        expect(working.actions.orderUnits.mock.calls).toEqual([[[8], OrderType.Gather, 5, 0]]);
+    });
+
+    test("a short ore commute needs a ready refinery, a return path and visible ground", () => {
+        const unfinished = warCommuteFixture();
+        unfinished.refineries[0].buildStatus = BuildStatus.BuildUp;
+        unfinished.run();
+        expect(unfinished.actions.orderUnits).not.toHaveBeenCalled();
+
+        const blocked = warCommuteFixture();
+        blocked.blocked.add("-4,0");
+        blocked.run();
+        expect(blocked.actions.orderUnits).not.toHaveBeenCalled();
+
+        const hidden = warCommuteFixture();
+        hidden.hidden.add("2,0");
+        hidden.game.mapApi.findPath = (_speed: number, start: any, end: any) =>
+            [end, { tile: hidden.ground(2), onBridge: false }, start];
+        hidden.run();
+        expect(hidden.actions.orderUnits).not.toHaveBeenCalled();
+    });
+
+    test("a local War Miner commute skips ground tiles occupied by a bridge", () => {
+        const f = warCommuteFixture();
+        f.game.mapApi.findPath = (_speed: number, start: unknown, end: unknown) =>
+            [end, { tile: { ...f.ground(2), onBridgeLandType: LandType.Road }, onBridge: false }, start];
+        f.run();
+        expect(f.actions.orderUnits).not.toHaveBeenCalled();
+    });
+
+    test("the ore commute preserves early economy, full holds, bridge movement and Chrono Miners", () => {
+        const early = warCommuteFixture();
+        early.at(5970);
+        early.run();
+        expect(early.actions.orderUnits).not.toHaveBeenCalled();
+
+        const cargo = warCommuteFixture();
+        for (const miner of cargo.miners) miner.harvestedOre = 1;
+        const findPath = mock(cargo.game.mapApi.findPath);
+        cargo.game.mapApi.findPath = findPath;
+        cargo.run();
+        expect(cargo.actions.orderUnits).not.toHaveBeenCalled();
+        expect(findPath).not.toHaveBeenCalled();
+
+        const bridge = warCommuteFixture();
+        bridge.miner.onBridge = true;
+        bridge.run();
+        expect(bridge.actions.orderUnits).not.toHaveBeenCalled();
+
+        const docking = warCommuteFixture();
+        docking.miner.tile = docking.ground(-4);
+        for (const miner of docking.miners.slice(1)) miner.velocity = new Vector2(1, 0);
+        docking.run();
+        expect(docking.actions.orderUnits).not.toHaveBeenCalled();
+
+        const allied = warCommuteFixture();
+        allied.miner.name = "CMIN";
+        allied.run();
+        expect(allied.actions.orderUnits).not.toHaveBeenCalled();
+    });
+
     test("the retreat refinery is the closest safe one to the miner, not the spawn point", () => {
         const f = fixture();
         f.miner.tile.rx = 15;
         f.miner.hitPoints = 400;
         f.refineries[0].tile.rx = -10;
-        f.refineries.push({ id: 11, owner: "bot", tile: { rx: 20, ry: 10, z: 0 }, rules: { refinery: true } });
+        f.refineries.push({ id: 11, owner: "bot", tile: { rx: 20, ry: 10, z: 0 }, rules: { refinery: true }, buildStatus: BuildStatus.Ready });
         f.enemies.push(hostile(20, 16));
         f.run();
         expect(f.actions.orderUnits).toHaveBeenCalledWith([7], OrderType.Dock, 11);
