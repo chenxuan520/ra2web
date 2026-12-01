@@ -9,6 +9,7 @@ import { estimatedDefenseRange, getKnownEnemyBuildings, isArmedEnemyStructure } 
 import { evaluateCorridorPotential, sampleBattlefieldAt } from "../../common/battlefieldField";
 import { getKnownEnemyDirections } from "../../common/knownEnemyDirections";
 import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
+import { getCombatWeapon } from "./squads/tacticalTargeting";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
@@ -226,6 +227,8 @@ export class TerrorDroneMission extends Mission {
                         if (e.zone === ZoneType.Air || (e.type as any) === ObjectType.Building) return false;
                         // Respect real engine `limboLaunch` elevation rule (`|shooterZ - targetZ| <= 2` in RangeHelper.ts)!
                         if (Math.abs(droneZ - (e.tile.z ?? 0)) > 2) return false;
+                        // An incompatible attack can become a move to the target's tile.
+                        if (!getCombatWeapon(drone, e, true, game)) return false;
                         if ((e.type as any) === ObjectType.Infantry) {
                             return ["ENGINEER", "SENGINEER", "SPY", "DOG", "ADOG"].includes(e.name) && origin.distanceTo(posOf(e)) <= 14;
                         }
