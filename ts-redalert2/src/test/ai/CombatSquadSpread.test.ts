@@ -3,6 +3,7 @@ import { AttackState, MovementZone, ObjectType, OrderType, SpeedType, Vector2, Z
 import { BRUTAL_PARAMS } from "../../game/ai/thirdpartbot/builtIn/bot/strategy/brutalParams";
 import { ActionBatcher } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher";
 import { CombatSquad } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/combatSquad";
+import { LandType } from "../../game/type/LandType";
 
 function withSpread(enabled: number, run: () => void) {
     const params = BRUTAL_PARAMS.assault as typeof BRUTAL_PARAMS.assault & Record<string, number>;
@@ -164,3 +165,48 @@ test("Grizzlies keep a direct attack on the visible Terror Drone in the opening 
     actionBatcher.resolve({ orderUnits: (...args: any[]) => { commands.push(args); } } as any, game.mapApi);
     expect(commands).toEqual([[unitIds, OrderType.Attack, drone.id]]);
 }));
+
+test.each(["ready", "cooling", "blocked"] as const)(
+    "near an infectious Drone the field army uses a proven shared volley only when %s",
+    (condition) => {
+        const units = [tank(1, 10, 12), tank(2, 10, 13)].map(unit => ({
+            ...unit, tileElevation: 0,
+            primaryWeapon: {
+                ...unit.primaryWeapon,
+                cooldownTicks: condition === "cooling" && unit.id === 2 ? 30 : 0,
+                rules: { ...unit.primaryWeapon.rules, cellRangefinding: true },
+                projectileRules: { isAntiGround: true, subjectToWalls: true },
+                warheadRules: { verses: new Map([[1, 1], [9, 0.6]]) },
+            },
+        }));
+        const drone = { ...tank(90, 14, 12), owner: "enemy", name: "DRON", hitPoints: 100, maxHitPoints: 100,
+            tileElevation: 0, rules: { ...units[0].rules, name: "DRON", armor: 9, strength: 100 },
+            primaryWeapon: { ...units[0].primaryWeapon, maxRange: 1.83,
+                rules: { ...units[0].primaryWeapon.rules, damage: 50 },
+                warheadRules: { verses: new Map([[1, 1]]), parasite: true } },
+        };
+        const rival = { ...tank(91, 12, 12), owner: "enemy" };
+        const enemies = [drone, rival];
+        const game: any = {
+            getCurrentTick: () => 4800, getPlayerData: () => ({ startLocation: new Vector2() }),
+            getUnitData: (id: number) => [...units, ...enemies].find(unit => unit.id === id),
+            getVisibleUnits: () => [],
+            mapApi: {
+                getTile: (rx: number, ry: number) => ({ rx, ry, z: 0,
+                    landType: condition === "blocked" && rx === 13 ? LandType.Wall : LandType.Clear }),
+                isVisibleTile: () => true, isPassableTile: () => true,
+            },
+        };
+        const mission: any = { getUnitIds: () => [1, 2], getUnitsMatchingByRule: () => [1, 2],
+            getCenterOfMass: () => new Vector2(10, 12), getMaxDistanceToCenterOfMass: () => 1,
+            getUniqueName: () => "fieldArmy" };
+        const actionBatcher = new ActionBatcher(), orders: any[][] = [];
+        const squad = new CombatSquad(new Vector2(), new Vector2(22, 12), 15);
+        squad.onAiUpdate({ game, actionBatcher, difficulty: "brutal", player: { name: "bot" },
+            campaign: { intent: "defend" }, matchAwareness: { getHostilesNearPoint: () => enemies.map(enemy => ({ unitId: enemy.id })) },
+        } as any, mission, () => {});
+        actionBatcher.resolve({ orderUnits: (...args: any[]) => { orders.push(args); } } as any, game.mapApi);
+        expect(orders).toEqual(condition === "ready"
+            ? [[[1, 2], OrderType.Attack, drone.id]] : [[[1, 2], OrderType.Attack, rival.id]]);
+    },
+);

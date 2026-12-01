@@ -30,6 +30,7 @@ import { canSidestepCrusher, getInfantryCrushEscapePoint, getInfantryCrushPoint,
 import { antiAirThreats, getAirEvasionPoint, getAirTransitWaypoint, isAirAttackApproachSafe } from "./airSafety";
 import { selectTerrainAdvantageStagingPoint } from "../../../common/utilityEngine";
 import { canShootPressureStructure, hasPressureArmorContact, type PressureApproach } from "../pressureObjective";
+import { planAntiParasiteVolley } from "./antiParasiteVolley";
 
 const TARGET_UPDATE_INTERVAL_TICKS = 10;
 const BRUTAL_UPDATE_INTERVAL_TICKS = 6;
@@ -244,6 +245,12 @@ export class CombatSquad implements Squad {
                 const spreadCenter = spreadBeforeContact ? new Vector2(
                     spreaders.reduce((sum, unit) => sum + unit.tile.rx, 0) / spreaders.length,
                     spreaders.reduce((sum, unit) => sum + unit.tile.ry, 0) / spreaders.length) : undefined;
+                const parasiteVolley = brutal && context.campaign && mission.getUniqueName() === "fieldArmy"
+                    ? planAntiParasiteVolley(game, context.player.name, observations.filter(({ unit }) =>
+                        CORE_TANK_NAMES.has(unit.name) && !isFiringBurst(unit) && unit.canMove &&
+                        unit.hitPoints >= unit.maxHitPoints * 0.3 && tick >= (this.maneuverUntil.get(unit.id) ?? 0) &&
+                        this.desolatorTactics.isSafeMove(unit, new Vector2(unit.tile.rx, unit.tile.ry))))
+                    : undefined;
                 for (const { unit, hostiles, localHostiles } of observations) {
                     if (brutal && canSidestepCrusher(unit)) {
                         const crushers = localHostiles.filter(isObservedGroundCrusher);
@@ -292,6 +299,11 @@ export class CombatSquad implements Squad {
                             this.maneuverUntil.set(unit.id, tick + 12);
                             continue;
                         }
+                    }
+                    if (parasiteVolley?.shooters.has(unit.id)) {
+                        this.submitActionIfNew(actionBatcher,
+                            BatchableAction.toTargetId(unit.id, OrderType.Attack, parasiteVolley.target.id), unit, tick);
+                        continue;
                     }
                     const retreat = brutal ? getTacticalRetreatPoint(unit, hostiles, game.mapApi,
                         point => this.desolatorTactics.isSafeMove(unit, point), game) : null;
