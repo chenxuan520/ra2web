@@ -62,7 +62,7 @@ interface CampaignQueueOrder {
     decision?: TechnoRulesWithPriority;
     admitted: boolean;
     replaceForDefense: boolean;
-    holdForDefense?: boolean;
+    holdForFunding?: boolean;
 }
 
 const CORE_VEHICLES = new Set(["MTNK", "HTNK", "MGTK", "APOC", "SREF", "TNKD", "TTNK"]);
@@ -73,6 +73,13 @@ const REPAIR_CHECK_INTERVAL = 30;
 const PLACEMENT_FAILURE_RETRY_THRESHOLD = 3;
 const PLACEMENT_FAILURE_CANCEL_THRESHOLD = 10;
 
+function canFireAtAircraft(game: GameApi, unit: TechnoRules): boolean {
+    return [unit.primary, unit.secondary].some(name => {
+        const weapon = name && game.rulesApi?.getWeapon?.(name);
+        return weapon && weapon.damage > 0 && !weapon.neverUse && game.rulesApi.getProjectile?.(weapon.projectile)?.isAntiAir;
+    });
+}
+
 function getQueuePlacementFallback(game: GameApi, player: PlayerData, building: TechnoRules) {
     const conYards = game.getVisibleUnits(player.name, "self", rules => rules.constructionYard);
     const yardTile = conYards.length > 0 ? game.getUnitData(conYards[0])?.tile : undefined;
@@ -82,6 +89,7 @@ function getQueuePlacementFallback(game: GameApi, player: PlayerData, building: 
 
 export class QueueController {
     private queueStates: QueueState[] = [];
+    private recoverySupportHeld = false;
     private lastRepairCheckAt = 0;
     private lastEmergencySaleAt = -9999;
     private airResponseUntil = -Infinity;
@@ -352,7 +360,8 @@ export class QueueController {
         const refineries = (situation.own.GAREFN ?? 0) + (situation.own.NAREFN ?? 0);
         const factories = (situation.own.GAWEAP ?? 0) + (situation.own.NAWEAP ?? 0);
         const soviet = isSovietCountry(situation.country);
-        const tank = vehicleOptions.find(rule => rule.name === (soviet ? "HTNK" : "MTNK"));
+        const tankName = soviet ? "HTNK" : "MTNK";
+        const tank = vehicleOptions.find(rule => rule.name === tankName);
         const tankPriority = tank ? requests.get(tank.name)?.priority ?? 0 : 0;
         const fallbackTank = tank && tankPriority > 0 ? { unit: tank, priority: tankPriority } : undefined;
 
@@ -376,6 +385,15 @@ export class QueueController {
         const groundSurvival = contact && contact.ground >= 2 && emergencyRole === CORE_VEHICLES &&
             localDefense.filter(unit => CORE_VEHICLES.has(unit.name)).length < 2;
         const snapshots = new Map(this.queueStates.map(({ queue }) => [queue, player.production.getQueueData(queue)]));
+        const structures = snapshots.get(QueueType.Structures)!;
+        const infantrySnapshot = snapshots.get(QueueType.Infantry)!;
+        this.recoverySupportHeld &&= infantrySnapshot.status === QueueStatus.OnHold && infantrySnapshot.items[0]?.rules.name === "JUMPJET";
+        const replacement = structures.items[0]?.rules ?? (structures.status === QueueStatus.Idle
+            ? this.queueStates.find(state => state.queue === QueueType.Structures)?.topItem?.unit : undefined);
+        const rebuildingFactory = campaign.intent === "recover" && !factories && replacement?.weaponsFactory;
+        // Native availability hides tanks until their producer is back. Use the
+        // public rule for the reserve only; the build request still needs a factory.
+        const firstArmorReserve = rebuildingFactory ? game.rulesApi?.vehicleRules?.get(tankName)?.cost ?? 0 : 0;
 
         const orders = new Map<QueueType, CampaignQueueOrder>();
         const spends: CampaignQueueSpend[] = [];
@@ -385,6 +403,9 @@ export class QueueController {
             const snapshot = snapshots.get(queue)!;
             const head = snapshot.items[0]?.rules as TechnoRules | undefined;
             let decision = topItem ?? (queue === QueueType.Infantry ? reserveRecruit : undefined);
+            if (queue === QueueType.Infantry && head && this.recoverySupportHeld) {
+                decision = { unit: head, priority: Math.max(1, requests.get(head.name)?.priority ?? 0) };
+            }
             let replaceForDefense = false;
             const committedMiner = head?.harvester && refineries > 0 &&
                 (situation.harvesters <= sp(game, player.name, 'economy.thirdMinerPreviousCount') || campaign.development === "miner");
@@ -418,7 +439,10 @@ export class QueueController {
                 decision = queue === QueueType.Vehicles ? fallbackTank : undefined;
             }
             const unit = head ?? decision?.unit;
-            const imminentDefense = !!emergency && queue === QueueType.Vehicles && (!head || replaceForDefense || !!emergencyRole?.has(head.name)) ||
+            const recoveryAirDefense = rebuildingFactory && queue === QueueType.Infantry && contact && contact.air > localCounters &&
+                unit?.name === "JUMPJET" && canFireAtAircraft(game, unit);
+            if (recoveryAirDefense && head) decision = { unit: head, priority: emergencyPriority };
+            const imminentDefense = recoveryAirDefense || !!emergency && queue === QueueType.Vehicles && (!head || replaceForDefense || !!emergencyRole?.has(head.name)) ||
                 queue === QueueType.Armory && !!contact && (decision?.priority ?? 0) >= emergencyPriority;
             const essential = unit && (CORE_VEHICLES.has(unit.name) || unit.harvester && situation.harvesters < 2 ||
                 unit.refinery && !refineries || unit.weaponsFactory && !factories || unit.power > 0 && playerData.power?.isLowPower);
@@ -430,7 +454,7 @@ export class QueueController {
             spends.push(spend);
             orders.set(queue, { snapshot, decision, admitted: false, replaceForDefense });
         }
-        const reserve = Math.max(campaign.reserveCredits, tank?.cost ?? 0);
+        const reserve = Math.max(campaign.reserveCredits, tank?.cost ?? 0, firstArmorReserve);
         let admitted = admitCampaignProduction(spends, playerData.credits, campaign.incomePerTick, reserve);
         if (chosenMiner && fallbackTank && !admitted.has(QueueType.Vehicles)) {
             // Keep the next tank available when the selected investment cannot pay its floor.
@@ -439,6 +463,16 @@ export class QueueController {
             chosenMiner.tier = "essential";
             orders.get(QueueType.Vehicles)!.decision = fallbackTank;
             admitted = admitCampaignProduction(spends, playerData.credits, campaign.incomePerTick, reserve);
+        }
+        const infantry = orders.get(QueueType.Infantry);
+        if (firstArmorReserve > 0 && infantry?.snapshot.status === QueueStatus.Active &&
+            infantry.snapshot.items[0]?.rules.name === "JUMPJET" &&
+            spends.find(spend => spend.queue === QueueType.Infantry)?.tier === "support" && remainingQueueCost(infantry.snapshot) > 0) {
+            const outstanding = spends.reduce((total, spend) => total + remainingQueueCost(spend.snapshot), 0);
+            if (playerData.credits < outstanding + reserve) {
+                infantry.holdForFunding = true;
+                this.recoverySupportHeld = true;
+            }
         }
         const vehicle = orders.get(QueueType.Vehicles);
         if (contact && vehicle?.decision && emergencyRole?.has(vehicle.decision.unit.name) && !vehicle.replaceForDefense &&
@@ -457,7 +491,7 @@ export class QueueController {
                             rules.refinery && refineries >= 2 && situation.harvesters > 2 && campaign.intent !== "recover");
                 }).sort((a, b) => a.spend.priority - b.spend.priority || a.spend.queue - b.spend.queue);
                 for (const { spend, unpaid } of optionalHeads) {
-                    orders.get(spend.queue)!.holdForDefense = true;
+                    orders.get(spend.queue)!.holdForFunding = true;
                     admitted.delete(spend.queue);
                     required -= unpaid;
                     if (required <= available) break;
@@ -590,7 +624,7 @@ export class QueueController {
             actionsApi.unqueueFromProduction(queueType, currentItem.rules.name, currentItem.rules.type, 1);
             return;
         }
-        if (campaignOrder?.holdForDefense) {
+        if (campaignOrder?.holdForFunding) {
             if (queueData.status === QueueStatus.Active) actionsApi.pauseProduction(queueType);
             return;
         }

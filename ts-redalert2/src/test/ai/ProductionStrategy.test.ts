@@ -1,7 +1,9 @@
 import { describe, expect, mock, test } from "bun:test";
 import { BuildStatus } from "@/game/gameobject/Building";
 import { ProductionApi } from "@/game/api/ProductionApi";
+import { Production } from "@/game/player/production/Production";
 import { ProductionQueue } from "@/game/player/production/ProductionQueue";
+import { BuildCat, FactoryType } from "@/game/rules/TechnoRules";
 import { ProductionTrait } from "@/game/trait/ProductionTrait";
 import { NotifyTick } from "@/game/trait/interface/NotifyTick";
 import { QueueController, QUEUES } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/queueController";
@@ -76,6 +78,48 @@ function thirdAlliedMinerScenario(credits: number, difficulty: "normal" | "bruta
     s.request(QueueType.Vehicles, "MTNK", 15, 800);
     Object.assign(s.request(QueueType.Vehicles, "CMIN", 0, 1500, status), { harvester: true });
     return s;
+}
+
+function replacementFactoryScenario(credits: number, airWeapon = true) {
+    const s = thirdAlliedMinerScenario(credits);
+    const owner = ["Americans"];
+    const basic = { owner, techLevel: 1, buildTimeMultiplier: 1, isAvailableTo: () => true };
+    const tank = { ...basic, name: "MTNK", type: ObjectType.Vehicle, cost: 700, naval: false, prerequisite: ["GAWEAP"] };
+    const factory = { ...basic, name: "GAWEAP", type: ObjectType.Building, cost: 2000,
+        prerequisite: ["GAREFN"], weaponsFactory: true, buildCat: BuildCat.Tech };
+    const air = { ...basic, name: "JUMPJET", type: ObjectType.Infantry, cost: 600, prerequisite: ["AMRADR"], primary: "20mm" };
+    const building = (name: string, type: FactoryType) => ({ name, factoryTrait: { type }, rules: { owner, naval: false } });
+    const world = { credits, buildings: [building("GACNST", FactoryType.BuildingType), building("GAPILE", FactoryType.InfantryType),
+        building("GAREFN", FactoryType.None), building("AMRADR", FactoryType.None)] };
+    const rules = { general: { maximumQueuedObjects: 5, buildSpeed: 0.7, multipleFactory: 0.8 }, mpDialogSettings: { techLevel: 10 },
+        buildingRules: new Map(), infantryRules: new Map(), vehicleRules: new Map([[tank.name, tank]]), aircraftRules: new Map() };
+    const production = Production.factory(world, rules, {}, [tank, factory, air]);
+    const trait = new ProductionTrait(rules, { value: false });
+    const api = new ProductionApi(production);
+    Object.assign(world, { production });
+    const structures = production.getQueue(QueueType.Structures);
+    structures.push(factory, 1, factory.cost);
+    Object.assign(structures.getFirst()!, { creditsSpent: 1600, progress: 0.8 });
+    production.incrementFactoryCount(FactoryType.BuildingType);
+    production.incrementFactoryCount(FactoryType.InfantryType);
+    Object.assign(s.context.player.production, {
+        getAvailableObjects: (queue: QueueType) => api.getAvailableObjects(queue), getQueueData: (queue: QueueType) => api.getQueueData(queue),
+    });
+    const getPlayerData = s.context.game.getPlayerData;
+    Object.assign(s.context.game, { getPlayerData: () => ({ ...getPlayerData(), credits: world.credits }), rulesApi: {
+        vehicleRules: rules.vehicleRules,
+        getWeapon: (name: string) => name === air.primary ? { damage: 25, projectile: "AA" } : undefined,
+        getProjectile: () => ({ isAntiAir: airWeapon }),
+    } });
+    s.at(10000);
+    s.context.campaign = { intent: "recover", reserveCredits: 0, incomePerTick: 0 };
+    s.requests.set(air.name, { priority: 45, specificLocation: null });
+    return { ...s, world, api, production, structures, air, readyReplacement: () => {
+        structures.pop(factory, 1);
+        world.buildings.push(building(factory.name, FactoryType.UnitType));
+        s.owned.push(factory);
+        production.incrementFactoryCount(FactoryType.UnitType);
+    }, tickPayment: () => trait[NotifyTick.onTick]({ getCombatants: () => [world], events: { dispatch() {} } }) };
 }
 
 function sovietExpansionScenario(miners = 3, status = QueueStatus.Idle, visibleOre?: boolean) {
@@ -295,6 +339,89 @@ describe("campaign production commitments", () => {
         s.run();
         expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1);
         expect(s.actions.queueForProduction).not.toHaveBeenCalledWith(QueueType.Structures, "GAWEAP", ObjectType.Building, 1);
+    });
+
+    test("an unplaced replacement factory hides the tank option but still reserves the first tank", () => {
+        const s = replacementFactoryScenario(1699);
+        expect(s.api.getAvailableObjects(QueueType.Vehicles)).toEqual([]);
+        expect(s.api.getAvailableObjects(QueueType.Infantry)).toEqual([s.air]);
+        s.run();
+        expect(s.actions.queueForProduction).not.toHaveBeenCalled();
+        expect(s.actions.pauseProduction).not.toHaveBeenCalled();
+
+        s.world.credits++;
+        s.at(10024);
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Infantry, "JUMPJET", ObjectType.Infantry, 1]]);
+    });
+
+    test("keeps the paid support hold through replacement and lets the first tank spend", () => {
+        const s = replacementFactoryScenario(750);
+        const infantry = s.production.getQueue(QueueType.Infantry);
+        infantry.push(s.air, 1, s.air.cost);
+        Object.assign(infantry.getFirst()!, { creditsSpent: 500, progress: 500 / 600 });
+        s.run();
+        expect(s.actions.pauseProduction.mock.calls).toEqual([[QueueType.Infantry]]);
+        infantry.status = QueueStatus.OnHold;
+        s.tickPayment();
+        expect(s.structures.getFirst()!.creditsSpent).toBeGreaterThan(1600);
+        expect(infantry.getFirst()!.creditsSpent).toBe(500);
+
+        s.requests.delete(s.air.name);
+        s.at(10024);
+        s.run();
+        expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
+        expect(s.actions.resumeProduction).not.toHaveBeenCalled();
+
+        s.readyReplacement();
+        s.at(10048);
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1]]);
+        expect(s.actions.resumeProduction).not.toHaveBeenCalled();
+
+        const vehicles = s.production.getQueue(QueueType.Vehicles);
+        const [tank] = s.api.getAvailableObjects(QueueType.Vehicles);
+        vehicles.push(tank, 1, tank.cost);
+        s.tickPayment();
+        expect(vehicles.getFirst()!.creditsSpent).toBeGreaterThan(0);
+        expect(infantry.getFirst()!.creditsSpent).toBe(500);
+
+        s.world.credits = 1500;
+        s.at(10072);
+        s.run();
+        expect(s.actions.resumeProduction.mock.calls).toEqual([[QueueType.Infantry]]);
+    });
+
+    test("credible air contact keeps compatible infantry defense available during factory recovery", () => {
+        const threat = { asset: new Vector2(), position: new Vector2(6, 0), ground: 0, air: 1 };
+        const s = replacementFactoryScenario(500);
+        s.context.campaign = { ...s.context.campaign!, homeThreat: { ...threat, eta: 90 } };
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Infantry, "JUMPJET", ObjectType.Infantry, 1]]);
+
+        const incompatible = replacementFactoryScenario(500, false);
+        incompatible.context.campaign = s.context.campaign;
+        incompatible.run();
+        expect(incompatible.actions.queueForProduction).not.toHaveBeenCalled();
+
+        const distant = replacementFactoryScenario(500);
+        distant.context.campaign = { ...s.context.campaign, homeThreat: { ...threat, eta: 300 } };
+        distant.run();
+        expect(distant.actions.queueForProduction).not.toHaveBeenCalled();
+
+        const paid = replacementFactoryScenario(500);
+        const infantry = paid.production.getQueue(QueueType.Infantry);
+        infantry.push(paid.air, 1, paid.air.cost);
+        infantry.getFirst()!.creditsSpent = 500;
+        paid.run();
+        expect(paid.actions.pauseProduction.mock.calls).toEqual([[QueueType.Infantry]]);
+        infantry.status = QueueStatus.OnHold;
+        paid.requests.delete(paid.air.name);
+        paid.at(10024);
+        paid.context.campaign = s.context.campaign;
+        paid.run();
+        expect(paid.actions.resumeProduction.mock.calls).toEqual([[QueueType.Infantry]]);
+        expect(paid.actions.unqueueFromProduction).not.toHaveBeenCalled();
     });
 
     test("a selected miner must leave a funded tank reserve", () => {
