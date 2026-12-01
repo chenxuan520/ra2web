@@ -32,6 +32,7 @@ const INCOME_WINDOW = 900;
 const INVESTMENT_WINDOW = 360;
 const CORE_ARMOR = new Set(["MTNK", "HTNK", "MGTK", "APOC", "SREF", "TNKD", "TTNK"]);
 const PRODUCTION_COUNTERS = new Set(["FV", "HTK"]);
+const BATTLE_LABS = new Set(["GATECH", "NATECH"]);
 
 const pointOf = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry);
 const isReady = (unit: UnitData) => Number(unit.buildStatus) === BuildStatus.Ready && unit.isPoweredOn !== false;
@@ -51,7 +52,8 @@ function mineIncomeValues(game: GameApi): readonly [number, number] {
     return [value("0", 25), value("1", 50)];
 }
 
-function findHomeThreat(game: GameApi, assets: UnitData[], enemies: UnitData[]): CampaignHomeThreat | undefined {
+function findHomeThreat(game: GameApi, assets: { unit: UnitData; anchor: UnitData }[], enemies: UnitData[],
+    priorPositions: ReadonlyMap<number, Vector2>, elapsed: number): CampaignHomeThreat | undefined {
     const attackers = enemies.flatMap(unit => {
         if (["DOG", "ADOG"].includes(unit.name) || unit.rules.type === ObjectType.Building) return [];
         const weapons = estimatedCombatWeapons(unit, game).filter(weapon => weapon?.projectileRules?.isAntiGround &&
@@ -61,23 +63,29 @@ function findHomeThreat(game: GameApi, assets: UnitData[], enemies: UnitData[]):
         return [{ unit, reach, point: pointOf(unit), airborne: unit.zone === ZoneType.Air }];
     });
     let best: { rank: number; assetId: number; threat: CampaignHomeThreat } | undefined;
-    for (const asset of assets) {
+    for (const { unit: asset, anchor } of assets) {
         const point = pointOf(asset);
         const contacts = attackers.flatMap(({ unit, reach, point: position, airborne }) => {
             const distance = position.distanceTo(point);
             const mobile = Math.max(1, unit.rules.speed ?? 1);
-            const eta = Math.ceil(Math.max(0, distance - reach - 1) * Coords.LEPTONS_PER_TILE / (mobile * 1.5));
-            if (distance > reach + 14 || eta > 360) return [];
             if (["DRON", "TERROR"].includes(unit.name) && (!asset.rules.harvester || distance > reach + 4)) return [];
-            return [{ id: unit.id, position, airborne, distance, reach, eta }];
+            const approach = Math.max(0, distance - reach - 1);
+            const nominalEta = Math.ceil(approach * Coords.LEPTONS_PER_TILE / (mobile * 1.5));
+            const near = distance <= reach + 14 && nominalEta <= 360;
+            const prior = priorPositions.get(unit.id);
+            const closure = prior ? prior.distanceTo(point) - distance : 0;
+            const estimatedArrival = closure > 0.75 ? Math.ceil(approach * elapsed / closure) : Infinity;
+            const approaching = !airborne && unit.rules.type === ObjectType.Vehicle && distance <= 32 && estimatedArrival <= 360;
+            if (!near && !approaching) return [];
+            return [{ id: unit.id, position, airborne, distance, reach, eta: Math.min(nominalEta, estimatedArrival), near }];
         }).sort((a, b) => a.eta - b.eta || a.id - b.id);
         const first = contacts[0];
-        if (!first || (contacts.length === 1 && first.distance > first.reach + (first.airborne ? 8 : 5))) continue;
+        if (!first || (contacts.length === 1 && (!first.near || first.distance > first.reach + (first.airborne ? 8 : 5)))) continue;
         const ground = contacts.filter(contact => !contact.airborne).length;
         const air = contacts.length - ground;
         const rank = (asset.rules.constructionYard ? 80 : 0) + Math.min(5, contacts.length) * 40 - first.eta;
         if (!best || rank > best.rank || (rank === best.rank && asset.id < best.assetId)) {
-            best = { rank, assetId: asset.id, threat: { asset: point, position: first.position, eta: first.eta, ground, air } };
+            best = { rank, assetId: asset.id, threat: { asset: pointOf(anchor), position: first.position, eta: first.eta, ground, air } };
         }
     }
     return best?.threat;
@@ -93,8 +101,10 @@ export class BrutalCampaignPlanner {
     private committedUntil = -Infinity;
     private previousDevelopment?: CampaignDevelopment;
     private previousAssets = "";
+    private readonly deferred = new Map<CampaignDevelopment, number>();
     private incomeValues?: readonly [number, number];
     private previousCargo = new Map<number, number>();
+    private enemyPositions = new Map<number, Vector2>();
     private deposits: { tick: number; value: number }[] = [];
     private previous?: BrutalCampaignPlan;
 
@@ -102,6 +112,7 @@ export class BrutalCampaignPlanner {
         const tick = game.getCurrentTick();
         if (this.previous && tick < this.lastAssessment + ASSESS_INTERVAL) return this.previous;
         if (!this.previous) this.observedSince = tick;
+        const elapsed = tick - this.lastAssessment;
         this.lastAssessment = tick;
         const data = game.getPlayerData(player.name);
         const own = game.getVisibleUnits(player.name, "self")
@@ -115,11 +126,19 @@ export class BrutalCampaignPlanner {
         this.operated ||= factories.length > 0 && refineries.length > 0 && miners.length > 0;
         this.peakArmor = Math.max(this.peakArmor, core.length);
 
-        const assets = units.filter(unit => isReady(unit) && (unit.rules.constructionYard || unit.rules.refinery || unit.rules.weaponsFactory));
-        assets.push(...miners.filter(unit => refineries.some(ref => pointOf(ref).distanceTo(pointOf(unit)) <= 14)));
+        const assets = units.filter(unit => isReady(unit) && (unit.rules.constructionYard || unit.rules.refinery || unit.rules.weaponsFactory))
+            .map(unit => ({ unit, anchor: unit }));
+        for (const miner of miners) {
+            const point = pointOf(miner);
+            const nearest = refineries.map(ref => ({ ref, distance: pointOf(ref).distanceToSquared(point) }))
+                .filter(({ distance }) => distance <= 14 ** 2)
+                .sort((a, b) => a.distance - b.distance || a.ref.id - b.ref.id)[0];
+            if (nearest) assets.push({ unit: miner, anchor: nearest.ref });
+        }
         const enemies = game.getVisibleUnits(player.name, "enemy", rules => rules.isSelectableCombatant && !rules.harvester)
             .map(id => game.getUnitData(id)).filter(isObservedLivingUnit).filter(unit => !!unit.tile);
-        const homeThreat = findHomeThreat(game, assets, enemies);
+        const homeThreat = findHomeThreat(game, assets, enemies, this.enemyPositions, elapsed);
+        this.enemyPositions = new Map(enemies.map(enemy => [enemy.id, pointOf(enemy)]));
         const localCore = homeThreat ? core.filter(unit => pointOf(unit).distanceTo(homeThreat.asset) <= 15).length : core.length;
         const localAirCover = homeThreat ? units.filter(unit => PRODUCTION_COUNTERS.has(unit.name) &&
             pointOf(unit).distanceTo(homeThreat.asset) <= 13).length : 0;
@@ -135,10 +154,12 @@ export class BrutalCampaignPlanner {
         const tankCost = rules.find(unit => unit.name === tankName)?.cost ?? 0;
         const reserveCredits = intent === "defend" || intent === "recover" ? tankCost :
             intent === "develop" && core.length >= 3 ? Math.floor(tankCost / 2) : 0;
-        const assetsKey = `${refineries.length}:${factories.length}:${miners.length}`;
+        const hasLab = units.some(unit => BATTLE_LABS.has(unit.name));
+        const assetsKey = `${refineries.length}:${factories.length}:${miners.length}:${hasLab}`;
+        if (assetsKey !== this.previousAssets) this.deferred.clear();
         const development = intent === "develop" ? this.chooseDevelopment(game, data, player.production, {
             refineries: refineries.length, factories: factories.length, miners: miners.length, armor: core.length,
-            incomePerTick, reserveCredits, assetsKey, rules, enemies,
+            incomePerTick, reserveCredits, assetsKey, rules, enemies, hasLab,
         }) : undefined;
         if (development !== this.previousDevelopment || assetsKey !== this.previousAssets) {
             this.committedUntil = tick + INVESTMENT_WINDOW;
@@ -178,9 +199,9 @@ export class BrutalCampaignPlanner {
 
     private chooseDevelopment(game: GameApi, data: PlayerData, production: SupabotContext["player"]["production"], limits: {
         refineries: number; factories: number; miners: number; armor: number; incomePerTick: number;
-        reserveCredits: number; assetsKey: string; rules: UnitData["rules"][]; enemies: UnitData[];
+        reserveCredits: number; assetsKey: string; rules: UnitData["rules"][]; enemies: UnitData[]; hasLab: boolean;
     }): CampaignDevelopment | undefined {
-        const { refineries, factories, miners, armor, incomePerTick, reserveCredits, assetsKey, rules, enemies } = limits;
+        const { refineries, factories, miners, armor, incomePerTick, reserveCredits, assetsKey, rules, enemies, hasLab } = limits;
         if (!factories || !refineries || !miners || armor < 2) return undefined;
         const tick = game.getCurrentTick();
         const affordable = (rule: UnitData["rules"], incomeFraction = 0) =>
@@ -188,26 +209,33 @@ export class BrutalCampaignPlanner {
         const refinery = rules.find(rule => rule.refinery);
         const miner = rules.find(rule => rule.harvester);
         const factory = rules.find(rule => rule.weaponsFactory);
-        const tech = rules.find(rule => ["GATECH", "NATECH"].includes(rule.name));
+        const tech = rules.find(rule => BATTLE_LABS.has(rule.name));
         const structure = production.getQueueData(QueueType.Structures);
         const vehicle = production.getQueueData(QueueType.Vehicles);
-        if (structure.items.some(item => item.rules.refinery) && refineries < 2) return "refinery";
+        if (structure.items.some(item => item.rules.refinery)) return "refinery";
+        if (structure.items.some(item => item.rules.weaponsFactory)) return "factory";
+        if (structure.items.some(item => BATTLE_LABS.has(item.rules.name))) return "tech";
         if (vehicle.items.some(item => item.rules.harvester) && miners >= 2) return "miner";
-        if (this.previousDevelopment && assetsKey === this.previousAssets && tick < this.committedUntil) return this.previousDevelopment;
+        if (this.previousDevelopment && assetsKey === this.previousAssets) {
+            if (tick < this.committedUntil) return this.previousDevelopment;
+            this.deferred.set(this.previousDevelopment, tick + INVESTMENT_WINDOW);
+        }
+
+        const available = (operation: CampaignDevelopment) => tick >= (this.deferred.get(operation) ?? -Infinity);
 
         const patches = getVisibleResourcePatches(game, data).filter(patch => patch.isSafe);
         const servedValue = patches.filter(patch => patch.isServed).reduce((total, patch) => total + patch.oreValue + patch.gemValue, 0);
         const reachableExpansion = patches.some(patch => !patch.isServed && patch.distToRefinery <= 18 &&
             patch.oreValue + patch.gemValue >= (refinery?.cost ?? Infinity));
-        if (refinery && refineries < 3 && structure.status === QueueStatus.Idle && affordable(refinery, 0.5) &&
+        if (refinery && available("refinery") && refineries < 3 && structure.status === QueueStatus.Idle && affordable(refinery, 0.5) &&
             (refineries === 1 && servedValue >= refinery.cost || reachableExpansion && servedValue < refinery.cost * 2)) return "refinery";
-        if (miner && miners < 4 && refineries >= 2 && armor >= (miners === 2 ? 3 : 5) &&
+        if (miner && available("miner") && miners < 4 && refineries >= 2 && armor >= (miners === 2 ? 3 : 5) &&
             servedValue >= miner.cost * miners && affordable(miner, 0.5)) return "miner";
 
         const armoredThreat = enemies.some(enemy => enemy.name === "HTNK" || enemy.name === "APOC");
-        if (tech && miners >= 3 && armor >= 6 && armoredThreat && affordable(tech)) return "tech";
+        if (tech && available("tech") && !hasLab && miners >= 3 && armor >= 6 && armoredThreat && affordable(tech)) return "tech";
         const supplyingArmor = vehicle.status === QueueStatus.Active && vehicle.items.some(item => CORE_ARMOR.has(item.rules.name));
-        if (factory && factories < 3 && miners >= 3 && armor >= 4 && supplyingArmor &&
+        if (factory && available("factory") && factories < 3 && miners >= 3 && armor >= 4 && supplyingArmor &&
             incomePerTick * INVESTMENT_WINDOW >= factory.cost / 2 && affordable(factory)) return "factory";
     }
 }

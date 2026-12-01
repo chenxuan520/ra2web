@@ -23,7 +23,7 @@ function fixture() {
         rules: { name: "CMIN", harvester: true, cost: 1400 } };
     const tank = (id: number, x: number, y: number, name = "MTNK") => ({
         id, name, type: ObjectType.Vehicle, tile: { rx: x, ry: y }, zone: ZoneType.Ground, hitPoints: 300,
-        primaryWeapon: hit, rules: { name, isSelectableCombatant: true, speed: 7, primary: "105mm", cost: 700 },
+        primaryWeapon: hit, rules: { name, type: ObjectType.Vehicle, isSelectableCombatant: true, speed: 7, primary: "105mm", cost: 700 },
     });
     const own: any[] = [yard, ref, factory, miner, tank(5, 27, 24)];
     const enemies: ReturnType<typeof tank>[] = [];
@@ -88,6 +88,30 @@ describe("a shared Brutal campaign plan", () => {
         f.queueItems.set(QueueType.Vehicles, [{ rules: f.miner.rules }]);
         f.player.credits = 50;
         expect(f.at(96).development).toBe("miner");
+    });
+
+    test("releases development that never gets a legal order instead of locking other projects", () => {
+        const f = fixture();
+        f.own.push(f.tank(6, 25, 24), f.tank(7, 26, 24));
+        expect(f.at(0).development).toBe("refinery");
+        expect(f.at(240).development).toBe("refinery");
+        expect(f.at(360).development).toBeUndefined();
+        expect(f.at(480).development).toBeUndefined();
+        expect(f.at(720).development).toBe("refinery");
+    });
+
+    test("recognizes an approaching visible armored group before it reaches an exposed factory", () => {
+        const f = fixture();
+        f.factory.tile = { rx: 40, ry: 24 };
+        f.enemies.push(f.tank(10, 69, 24, "HTNK"), f.tank(11, 72, 24, "HTNK"));
+        expect(f.at(0).homeThreat).toBeUndefined();
+        expect(f.at(24).homeThreat).toBeUndefined();
+        f.enemies.forEach(enemy => { enemy.tile.rx -= 3; });
+        const advance = f.at(48);
+        expect(advance.intent).toBe("defend");
+        expect(advance.homeThreat?.ground).toBe(2);
+        expect(advance.homeThreat?.asset).toEqual(new Vector2(40, 24));
+        expect(advance.homeThreat?.eta).toBe(160);
     });
 
     test("forecasts only observed near-dock unloading and recurring oil", () => {
