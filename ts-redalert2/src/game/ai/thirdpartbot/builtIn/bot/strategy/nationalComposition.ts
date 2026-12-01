@@ -82,7 +82,7 @@ export function selectNationalComposition(
     const canSupport = (name: string) => available.has(name) &&
         (own[name] ?? 0) + (reservedSupport[name] ?? 0) < NATIONAL_SUPPORT_LIMITS[name];
     let specialist: string | undefined;
-    if (country === "British" && canSupport("SNIPE") && enemy.infantry >= 3) {
+    if (country === "British" && canSupport("SNIPE") && enemy.infantry >= 2) {
         specialist = "SNIPE";
     } else if (country === "Germans" && canSupport("TNKD") && enemy.vehicles >= 3 && enemy.vehicles >= enemy.infantry) {
         specialist = "TNKD";
@@ -96,8 +96,8 @@ export function selectNationalComposition(
     }
 
     // Expensive late units supplement a functioning army; Allied Mirage (`MGTK`) is strong,
-    // while Soviet `APOC` ($1750, speed 4) is only admitted when overflowing with >= $3500 surplus cash!
-    if (mature && enemy.vehicles >= 3 && !composition.SREF && !composition.V3 && (allied || situation.credits >= 3500)) {
+    // while Soviet `APOC` ($1750, speed 4) drains overflow cash when >= $2900 surplus exists!
+    if (mature && enemy.vehicles >= 3 && !composition.SREF && !composition.V3 && (allied || situation.credits >= 2900)) {
         const heavy = allied ? "MGTK" : "APOC";
         if (canSupport(heavy)) {
             composition[heavy] = 1;

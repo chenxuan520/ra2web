@@ -1,5 +1,5 @@
 import { sp } from "../../strategy/params";
-import { GameApi, ObjectType, PlayerData, TechnoRules, UnitData } from "../../../game-api";
+import { GameApi, ObjectType, PlayerData, QueueStatus, QueueType, TechnoRules, UnitData } from "../../../game-api";
 import { countCoreTanks, readStrategicSituation } from "../../strategy/nationalComposition";
 import { isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { getKnownEnemyBuildings, updateEnemyIntel } from "../common/enemyIntel";
@@ -191,13 +191,38 @@ export function canStreamStructureQueue(
     myCredits: number,
     liquidityFloor: number,
 ): boolean {
-    const miners = game.getVisibleUnits(playerData.name, "self", (r) => r.harvester).length;
-    if (miners < 2) return false;
-    if (unitRules.refinery || (unitRules.power ?? 0) > 0) {
-        return myCredits >= 450;
+    const s = readStrategicSituation(game, playerData);
+    const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
+    const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
+    const powerMargin = (playerData.power?.total ?? 0) - (playerData.power?.drain ?? 0);
+
+    // 1. Urgent survival, opening, 2nd War Factory (`factories < 2`), AND income-generating Refineries:
+    if (
+        refineries < 2 ||
+        factories < 1 ||
+        unitRules.refinery ||
+        (unitRules.weaponsFactory && factories === 1) ||
+        playerData.power?.isLowPower ||
+        ((unitRules.power ?? 0) > 0 && powerMargin < 100) ||
+        unitRules.name === "GAPILL" ||
+        unitRules.name === "NALASR" ||
+        ((unitRules.name === "GADEPT" || unitRules.name === "NADEPT") && hasActiveParasiteEmergency(game, playerData.name))
+    ) {
+        if (s.harvesters < 1) return false;
+        if (unitRules.weaponsFactory && factories === 1) return myCredits >= 800;
+        if (unitRules.refinery && refineries >= 2) return myCredits >= 750;
+        return myCredits >= 400;
     }
-    if (miners >= 4) return myCredits >= Math.max(liquidityFloor, 400);
-    return myCredits >= 900;
+
+    if (s.harvesters < 2) return false;
+
+    // 2. Steady-State Liquidity Guard (`非产钱大件需账面保有 ~$1,600+ 才启动，防止把流动资金抽干到 $0`):
+    const core = countCoreTanks(s);
+    if (game.getCurrentTick() >= 5400 && core >= 4) {
+        return myCredits >= Math.max(liquidityFloor, 1550);
+    }
+
+    return myCredits >= 1000;
 }
 
 /**
@@ -214,31 +239,30 @@ export function getLateWarFloatingFactoryPriority(
     credits: number,
 ): number | undefined {
     const tick = game.getCurrentTick();
-    if (factories === 1 && refineries >= 2 && harvesters >= 2 && credits >= 2400 && tick >= 6600) {
+    // Anti-Overflow Drain (`>$2,600 自动提速扩重工泄洪，防止钱太多花不出去！`) + Liquidity-Guarded Scaling:
+    if (factories === 1 && refineries >= 2 && harvesters >= 2 && credits >= 2300 && tick >= 6300) {
         return 64;
     }
-    if (factories === 2 && refineries >= 2 && tick >= 9000) {
-        if ((harvesters >= 5 && credits >= 1700) || (harvesters >= 4 && credits >= 2600)) {
-            return 52;
+    if (factories === 2 && refineries >= 2 && tick >= 8700) {
+        if ((harvesters >= 5 && credits >= 1900) || (harvesters >= 3 && credits >= 2600)) {
+            return 54;
         }
     }
     if (factories === 3 && refineries >= 2 && tick >= 9600) {
-        if ((harvesters >= 6 && credits >= 1450) || (harvesters >= 5 && credits >= 2400)) {
-            return 50;
+        if ((harvesters >= 6 && credits >= 2000) || (harvesters >= 4 && credits >= 2800)) {
+            return 52;
         }
     }
-    if (factories === 4 && refineries >= 2 && tick >= 12600) {
-        if ((harvesters >= 9 && credits >= 2300) || credits >= 3800) {
-            return 48;
+    if (factories === 4 && refineries >= 2 && tick >= 11400) {
+        if ((harvesters >= 8 && credits >= 2300) || credits >= 3300) {
+            return 50;
         }
     }
     return undefined;
 }
 
 /**
- * Allied Combined-Arms Deployed-GI (`E1`) Escort from the otherwise idle Barracks queue:
- * Activates after War Factory + 2 Refineries + >= 3 core tanks exist (`tick >= 4800`, `credits >= 500`),
- * giving Grizzlies Para-MG anti-tank DPS and 4-5 shot AP shell absorption without using War Factory time!
+ * Proportional Allied Combined-Arms Deployed-GI (`E1`) Escort (`按主力坦克比例 0.65:1 动态配比 + $1,600 防卡钱门控 + >$2,800 泄洪扩容`):
  */
 export function getAlliedGiSupportRequest(
     game: GameApi,
@@ -254,13 +278,17 @@ export function getAlliedGiSupportRequest(
     const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
     const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
     const core = countCoreTanks(s);
-    if (factories < 1 || refineries < 2 || s.harvesters < 2 || core < 3 || s.credits < 500) {
+    const ownedGi = s.own.E1 ?? 0;
+    // First 3 screening GIs unlock at $500; 4th..10th GIs respect ~$1,600 steady-state liquidity band!
+    const minCash = ownedGi < 3 || s.enemy.infantry >= 5 ? 500 : 1600;
+    if (factories < 1 || refineries < 2 || s.harvesters < 2 || core < 3 || s.credits < minCash) {
         return undefined;
     }
 
-    const cap = s.credits >= 1400 && core >= 5 ? 7 : 5;
-    if ((s.own.E1 ?? 0) < cap) {
-        return { name: "E1", priority: 62 };
+    const maxCap = s.credits >= 2800 ? 10 : 7;
+    const cap = Math.max(5, Math.min(maxCap, Math.round(core * 0.7)));
+    if (ownedGi < cap) {
+        return { name: "E1", priority: s.credits >= 2800 ? 66 : 62 };
     }
     return undefined;
 }
@@ -333,6 +361,22 @@ export function getBrutalMidLateRadarPriority(
             (committed || credits >= 600)
         ) {
             return committed ? 46 : 42;
+        }
+    }
+    // Iraqi National Specialty Unlock (`Arabs` -> `NARADR` Soviet Radar unlocks `DESO` Desolator!):
+    // Previously `NARADR` sat at priority 18/24 and rarely completed; unlock cleanly once 3 miners & 4 Rhinos stabilize!
+    if (ruleName === "NARADR" && country === "Arabs") {
+        if (count > 0) return 0;
+        if (
+            !player.power?.isLowPower &&
+            tick >= 5100 &&
+            refineries >= 2 &&
+            factories >= 1 &&
+            harvesters >= 2 &&
+            armor >= 4 &&
+            (committed || credits >= 950)
+        ) {
+            return committed ? 50 : 45;
         }
     }
     // Smooth Allied Radar + Battle Lab (`GATECH` -> Prism/Mirage!) unlock once Dual War Factory + 3+ Chrono Miners exist
@@ -475,7 +519,7 @@ export function getBrutalThirdRefineryBoost(
                 const { totalSafeValue, targetMiners } = computeVisibleSafeResourcePool(game, player);
                 // Opponent `+1 Miner Catch-Up`: if opponent already fielded more visible miners, lower cash buffer by $200!
                 const behindOpponentEco = visEnemyMiners >= harvesters + 1;
-                const baseCashThreshold = harvesters <= 4 ? 850 : 1050;
+                const baseCashThreshold = harvesters <= 4 ? 950 : 1150;
                 const cashThreshold = behindOpponentEco ? baseCashThreshold - 200 : baseCashThreshold;
                 // Gate 2 (Marginal NPV Gate): remaining map ore supports more harvesters without starving War Factories!
                 if (harvesters < targetMiners && totalSafeValue >= 2800 && credits >= cashThreshold) {
@@ -502,9 +546,24 @@ export function getBrutalThirdRefineryBoost(
     return undefined;
 }
 
+/**
+ * Proportional Tank-to-Dog Cap (`动态坦狗比例 ~3:1 + 反步兵增配`):
+ * Replaces the old fixed `>= 2` cap (which left 12+ tanks with only 1 field dog after ConYard sentinel!).
+ * Scales total dogs from `2` (early) up to `6` (`1` ConYard sentinel + `1` dog per ~3 tanks, +1 vs infantry-heavy foes),
+ * while gating extra dogs (`>= 3`) behind `$1,400` liquidity unless enemy infantry >= 4!
+ */
 export function shouldCapMidGameDogs(game: GameApi, playerName: string, dogName: string): boolean {
     if (game.getCurrentTick() < 3600) return false;
-    return game.getVisibleUnits(playerName, "self", (r) => r.name === dogName).length >= 2;
+    const playerData = game.getPlayerData(playerName);
+    const s = readStrategicSituation(game, playerData);
+    const ownedDogs = s.own[dogName] ?? 0;
+    const core = countCoreTanks(s);
+    const infBonus = s.enemy.infantry >= 4 ? 1 : 0;
+    const dynamicCap = Math.max(2, Math.min(6, 2 + Math.floor(core / 3) + infBonus));
+    if (ownedDogs >= dynamicCap) return true;
+    // Preserve steady-state cash reserve (~$1,500+) before spending on 3rd..6th escort dogs unless enemy spams infantry!
+    if (ownedDogs >= 2 && s.enemy.infantry < 4 && playerData.credits < 1450) return true;
+    return false;
 }
 
 /**
@@ -562,7 +621,8 @@ export function getAlliedRocketeerSupportRequest(
     const s = readStrategicSituation(game, playerData);
     if (isConfirmedPassiveOpponent(game, playerData)) return undefined;
     const basicTanks = (s.own.MTNK ?? 0) + (s.own.SREF ?? 0) + (s.own.MGTK ?? 0);
-    if (s.harvesters < 3 || basicTanks < 4 || s.credits < 650) return undefined;
+    // Respect ~$1,650 steady-state liquidity band so $600 Rocketeers never cause $0 War Factory stalls!
+    if (s.harvesters < 3 || basicTanks < 4 || s.credits < 1650) return undefined;
 
     const enemyFlak = game.getVisibleUnits(
         playerData.name,
@@ -571,9 +631,10 @@ export function getAlliedRocketeerSupportRequest(
     ).length;
     if (enemyFlak >= 4) return undefined;
 
-    const cap = s.credits >= 1800 ? 4 : 2;
+    const maxRocketeers = s.credits >= 2800 ? 6 : 4;
+    const cap = Math.max(2, Math.min(maxRocketeers, Math.floor(basicTanks * 0.45)));
     if ((s.own.JUMPJET ?? 0) < cap) {
-        return { name: "JUMPJET", priority: 68 };
+        return { name: "JUMPJET", priority: s.credits >= 2800 ? 72 : 68 };
     }
     return undefined;
 }
@@ -597,18 +658,85 @@ export function getTechHeavyVehicleRequest(
         rememberedBuildings.filter((b) => b.isArmedDefense).length >= 2;
 
     const lateWar = game.getCurrentTick() >= 12000 && s.harvesters >= 4;
-    // Allied T3 (`SREF` Prism Tank, `MGTK` Mirage Tank) are high-efficiency PvP powerhouses:
-    if (availSet.has("SREF") && (s.own.SREF ?? 0) < (lateWar ? 7 : hasHeavyEnemyTowers ? 6 : 5)) {
+    const richDrain = s.credits >= 2800;
+    // Allied T3 (`SREF` Prism Tank, `MGTK` Mirage Tank) proportional combined-arms + overflow cash drain:
+    if (availSet.has("SREF") && (s.own.SREF ?? 0) < (richDrain ? 8 : lateWar ? 7 : hasHeavyEnemyTowers ? 6 : 5)) {
         return { name: "SREF", priority: hasHeavyEnemyTowers ? 82 : 78 };
     }
-    if (availSet.has("MGTK") && (s.own.MGTK ?? 0) < (lateWar ? 4 : 3) && basicTanks >= 5) {
+    if (availSet.has("MGTK") && (s.own.MGTK ?? 0) < (richDrain ? 5 : lateWar ? 4 : 3) && basicTanks >= 5) {
         return { name: "MGTK", priority: 74 };
     }
-    // Soviet PvP discipline: NEVER waste War Factory time/credits on slow, easily-kited `APOC` ($1750, speed 4)
-    // or interceptable `V3` rockets ($800, 150 HP) unless already fielding 14+ Rhinos with >= $3500 surplus cash!
-    // Pure fast `HTNK` Rhino Flood (`犀牛海`, speed 6) + `HTK` Flak Track (`speed 8`) dominates land warfare!
-    if (s.credits >= 3500 && basicTanks >= 14 && availSet.has("APOC") && (s.own.APOC ?? 0) < 2) {
-        return { name: "APOC", priority: 64 };
+    // Soviet proportional Flak Track (`HTK`) combined-arms screen (`~1:6` with Rhinos when >= $2,300) + `APOC` overflow drain:
+    if (isSovietCountry(playerData.country?.name)) {
+        if (
+            availSet.has("HTK") &&
+            basicTanks >= 8 &&
+            s.credits >= 2300 &&
+            (s.own.HTK ?? 0) < Math.min(3, Math.floor(basicTanks / 5))
+        ) {
+            return { name: "HTK", priority: 74 };
+        }
+        if (s.credits >= 2900 && basicTanks >= 10 && availSet.has("APOC") && (s.own.APOC ?? 0) < 3) {
+            return { name: "APOC", priority: 68 };
+        }
     }
     return undefined;
+}
+
+/**
+ * Bidirectional ~$2,000 Operating Cash Reserve Thermostat (`防卡钱 + 防爆仓双向水位控制`):
+ * - During opening (`tick < 5400`) or whenever outnumbered / under attack (`core < max(8, enemyVehicles + 3)`),
+ *   applies ZERO holdback so frontline tank production never misses a single frame!
+ * - Once a safe dominant army (`core >= 8` and `+3` tank lead, `>= 3` harvesters, `>= 2` refineries) is established:
+ *   holds starting *new* idle surplus combat units when `credits < $1,750`, allowing harvesters to keep
+ *   steady operating liquidity right around `$1,800–$2,600` (`两千多`) for instant repairs & emergency reactions,
+ *   while above `$2,600` all queues and extra War Factories open at full speed to prevent cash pile-up!
+ */
+export function applyOperatingCashBandToRequests(
+    game: GameApi,
+    playerData: PlayerData,
+    productionApi: { getQueueData(q: QueueType): { status: QueueStatus; items: any[] } },
+    requests: Map<string, { priority: number; specificLocation: any }>,
+): void {
+    const tick = game.getCurrentTick();
+    if (tick < 5400 || playerData.credits >= 1850) return;
+
+    const s = readStrategicSituation(game, playerData);
+    const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
+    const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
+    if (refineries < 2 || factories < 2 || s.harvesters < 3) return;
+
+    const start = playerData.startLocation;
+    const underSiege =
+        !!start &&
+        game
+            .getVisibleUnits(playerData.name, "enemy", (r) => r.isSelectableCombatant && !r.harvester)
+            .some((id) => {
+                const e = game.getUnitData?.(id);
+                return !!e?.tile && (e.tile.rx - start.x) ** 2 + (e.tile.ry - start.y) ** 2 <= 28 * 28;
+            });
+    if (underSiege) return;
+
+    const core = countCoreTanks(s);
+    // Once >= 7 core tanks exist with a +2 tank buffer over visible enemy armor, maintain ~$1,850 working capital!
+    if (core < 7 || core < s.enemy.vehicles + 2) return;
+
+    const vehQ = productionApi.getQueueData(QueueType.Vehicles);
+    if (vehQ.status === QueueStatus.Idle) {
+        for (const name of ["HTNK", "MTNK", "SREF", "MGTK", "APOC", "TTNK", "TNKD", "HTK"]) {
+            const req = requests.get(name);
+            if (req && req.priority < 85) {
+                requests.delete(name);
+            }
+        }
+    }
+    const infQ = productionApi.getQueueData(QueueType.Infantry);
+    if (infQ.status === QueueStatus.Idle) {
+        for (const name of ["E1", "E2", "JUMPJET", "DOG", "ADOG"]) {
+            const req = requests.get(name);
+            if (req && req.priority < 80) {
+                requests.delete(name);
+            }
+        }
+    }
 }

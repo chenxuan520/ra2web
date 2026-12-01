@@ -16,7 +16,7 @@ import { SupabotContext } from "../common/context";
 import { UnitRequest } from "../mission/missionController";
 import { countCoreTanks, NATIONAL_SUPPORT_LIMITS, readStrategicSituation } from "../../strategy/nationalComposition";
 import { getBasicInfantryBudget, isSovietCountry } from "../../strategy/basicInfantryBudget";
-import { canStreamStructureQueue, getAlliedGiSupportRequest, getAlliedRocketeerSupportRequest, getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest, shouldCapMidGameDogs } from "./brutalEconomyBoost";
+import { applyOperatingCashBandToRequests, canStreamStructureQueue, getAlliedGiSupportRequest, getAlliedRocketeerSupportRequest, getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest, shouldCapMidGameDogs } from "./brutalEconomyBoost";
 import { isHoldingHeistBunker } from "../mission/missions/armoredHeistMission";
 
 export const QUEUES = [
@@ -234,6 +234,7 @@ export class QueueController {
                     requests.set(techHeavy.name, { priority: techHeavy.priority, specificLocation: null });
                 }
             }
+            applyOperatingCashBandToRequests(game, playerData, productionApi, requests);
         }
         this.queueStates = QUEUES.map((queueType) => {
             const options = productionApi.getAvailableObjects(queueType);

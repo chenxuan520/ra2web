@@ -27,7 +27,7 @@ import {
 } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/utilityEngine";
 import { runAssetMicroDirector } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/assetMicroDirector";
 import { hasActiveParasiteEmergency, isVehicleParasiteInfested, updateParasiteWatch } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/parasiteCure";
-import { computeVisibleSafeResourcePool, getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getLateWarFloatingFactoryPriority } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/brutalEconomyBoost";
+import { applyOperatingCashBandToRequests, computeVisibleSafeResourcePool, getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getLateWarFloatingFactoryPriority, shouldCapMidGameDogs } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/brutalEconomyBoost";
 import { evacuateLiveDamagedMiners } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/minerEscortMission";
 import { EngineerMissionFactory } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/engineerMission";
 import { MissionController } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
@@ -1582,7 +1582,7 @@ describe("Super-Brutal AI upgrades", () => {
         expect(pool.targetMiners).toBeGreaterThanOrEqual(8);
         expect(pool.targetMiners).toBeLessThanOrEqual(10);
 
-        expect(getBrutalThirdRefineryBoost(macroGame, 2, 2, 4, 6, 900, false, sovPlayer)).toBe(46);
+        expect(getBrutalThirdRefineryBoost(macroGame, 2, 2, 4, 6, 1750, false, sovPlayer)).toBe(46);
         enemyFactoriesCount = 2;
         enemyMinersCount = 2;
         const fiveEnemyTanksGame: any = {
@@ -1599,10 +1599,49 @@ describe("Super-Brutal AI upgrades", () => {
         expect(getBrutalThirdRefineryBoost(fiveEnemyTanksGame, 2, 2, 4, 6, 900, false, sovPlayer)).toBeUndefined();
 
         macroTick = 10200;
-        expect(getLateWarFloatingFactoryPriority(macroGame, 2, 2, 6, 1800)).toBe(52);
-        expect(getLateWarFloatingFactoryPriority(macroGame, 3, 2, 7, 1500)).toBe(50);
+        expect(getLateWarFloatingFactoryPriority(macroGame, 2, 2, 6, 1950)).toBe(54);
+        expect(getLateWarFloatingFactoryPriority(macroGame, 3, 2, 7, 2050)).toBe(52);
         macroTick = 13200;
-        expect(getLateWarFloatingFactoryPriority(macroGame, 4, 2, 9, 2400)).toBe(48);
+        expect(getLateWarFloatingFactoryPriority(macroGame, 4, 2, 9, 2400)).toBe(50);
+
+        // Iraqi `NARADR` specialty unlock (`Arabs` -> priority 45 unlocks `DESO` Desolator cleanly!)
+        const iraqPlayer: any = { ...sovPlayer, country: { name: "Arabs", side: 1 }, credits: 1500 };
+        expect(getBrutalMidLateRadarPriority(macroGame, iraqPlayer, "NARADR", 0, 2, 1, 3, 4, 1500, false)).toBe(45);
+
+        // Bidirectional ~$2,000 Cash Reserve Thermostat: holds surplus unit start when core >= 8 & < $1,750, releases >= $1,750!
+        const nineRhinos = Array.from({ length: 9 }, (_, idx) => ({ id: 800 + idx, name: "HTNK", rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true } }));
+        const cashBandOwned = [
+            { id: 850, name: "NAREFN", rules: { name: "NAREFN", refinery: true } },
+            { id: 851, name: "NAREFN", rules: { name: "NAREFN", refinery: true } },
+            { id: 852, name: "NAWEAP", rules: { name: "NAWEAP", weaponsFactory: true } },
+            { id: 858, name: "NAWEAP", rules: { name: "NAWEAP", weaponsFactory: true } },
+            { id: 853, name: "HARV", rules: { name: "HARV", harvester: true } },
+            { id: 854, name: "HARV", rules: { name: "HARV", harvester: true } },
+            { id: 855, name: "HARV", rules: { name: "HARV", harvester: true } },
+            { id: 856, name: "DOG", rules: { name: "DOG" } },
+            { id: 857, name: "DOG", rules: { name: "DOG" } },
+            ...nineRhinos,
+        ];
+        const bandGame: any = {
+            getCurrentTick: () => 8000,
+            getPlayerData: () => ({ ...sovPlayer, credits: 1200 }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? [] : cashBandOwned.filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: () => undefined,
+        };
+        // Proportional Tank:Dog cap allows up to 5 dogs (`2 + floor(9/3)`) when funded (>= $1,450), holds at 2 when < $1,450!
+        expect(shouldCapMidGameDogs(bandGame, "sov", "DOG")).toBe(true);
+        const fundedBandGame: any = { ...bandGame, getPlayerData: () => ({ ...sovPlayer, credits: 2100 }) };
+        expect(shouldCapMidGameDogs(fundedBandGame, "sov", "DOG")).toBe(false);
+
+        const reqs = new Map<string, any>([["HTNK", { priority: 60, specificLocation: null }]]);
+        applyOperatingCashBandToRequests(
+            bandGame,
+            bandGame.getPlayerData(),
+            { getQueueData: () => ({ status: QueueStatus.Idle, items: [] }) },
+            reqs,
+        );
+        expect(reqs.has("HTNK")).toBe(false);
 
         let pTick = 3000;
         const cmin: any = {

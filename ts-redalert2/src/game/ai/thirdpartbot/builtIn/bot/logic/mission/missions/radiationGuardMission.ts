@@ -126,10 +126,10 @@ export class RadiationGuardMission extends Mission {
             const miners = game.getVisibleUnits(player.name, "self", rules => rules.harvester).length;
             const armor = game.getVisibleUnits(player.name, "self", rules => rules.name === "HTNK" || rules.name === "APOC").length;
             const credits = game.getPlayerData(player.name).credits;
-            // A specialist cannot replace the opening army or go scouting alone.
-            if (option && this.guard && miners >= 3 && armor >= 2 && (this.admitted || credits >= option.cost + 1000)) {
+            // Unlock positional area-denial Desolator cleanly once 2+ miners, 2+ Rhinos, and ~$1,350 cash exist!
+            if (option && this.guard && miners >= 2 && armor >= 2 && (this.admitted || credits >= option.cost + 750)) {
                 this.admitted = true;
-                return requestUnits({ DESO: 30 });
+                return requestUnits({ DESO: 66 });
             }
             return noop();
         }

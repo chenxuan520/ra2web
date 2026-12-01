@@ -93,11 +93,17 @@ export class DogEscortMission extends Mission {
         const miners = game.getVisibleUnits(player.name, "self", rule => rule.harvester).length;
         const totalDogs = game.getVisibleUnits(player.name, "self", rule => rule.name === "DOG" || rule.name === "ADOG").length;
         const huntBudget = sp(context.game, context.player.name, 'assault.dogHunt') === 1;
-        const desired = !tanks.length ? 0 : huntBudget
+        const baseDesired = !tanks.length ? 0 : huntBudget
             ? Math.min(sp(context.game, context.player.name, 'assault.dogMax'), Math.max(1, Math.ceil(tanks.length * sp(context.game, context.player.name, 'assault.dogsPerTank'))))
             : Math.min(6, Math.max(1, Math.floor(tanks.length / 2)));
+        const desired = huntBudget && tanks.length >= 9
+            ? Math.max(baseDesired, Math.min(5, Math.floor(tanks.length / 3)))
+            : baseDesired;
+        const maxTotalDogs = huntBudget
+            ? Math.max(sp(context.game, context.player.name, 'assault.dogMax') + 2, Math.min(6, 2 + Math.floor(tanks.length / 3)))
+            : 8;
         const committed = player.production.getQueueData?.(QueueType.Infantry).items[0]?.rules.name === available?.name;
-        return available && miners >= 1 && tanks.length >= 1 && dogs.length < desired && totalDogs < (huntBudget ? sp(context.game, context.player.name, 'assault.dogMax') + 2 : 8) &&
+        return available && miners >= 1 && tanks.length >= 1 && dogs.length < desired && totalDogs < maxTotalDogs &&
             (committed || playerData.credits >= available.cost) ? requestUnits({ [available.name]: huntBudget ? 70 : 25 }) : noop();
     }
 

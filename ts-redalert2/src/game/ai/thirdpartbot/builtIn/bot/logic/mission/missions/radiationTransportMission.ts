@@ -154,10 +154,10 @@ export class RadiationTransportFactory {
         this.nextCheck = tick + 300;
         if (controller.getMissions().some(mission => mission instanceof RadiationTransportMission) || findBaseThreat(context)) return;
         const own = game.getVisibleUnits(player.name, "self").map(id => game.getUnitData(id)).filter((unit): unit is UnitData => !!unit);
-        if (own.filter(unit => unit.rules.harvester).length < 4 || own.filter(unit => ["HTNK", "APOC"].includes(unit.name)).length < 8) return;
+        if (own.filter(unit => unit.rules.harvester).length < 3 || own.filter(unit => ["HTNK", "APOC"].includes(unit.name)).length < 6) return;
         const available = player.production.getAvailableObjects();
         const deso = available.find(rules => rules.name === "DESO"), truck = available.find(rules => rules.name === "HTK");
-        if (!deso || !truck || game.getPlayerData(player.name).credits < 2 * (deso.cost + truck.cost)) return;
+        if (!deso || !truck || game.getPlayerData(player.name).credits < deso.cost + truck.cost + 650) return;
         const home = game.getPlayerData(player.name).startLocation;
         const targets = visibleEnemies(context).filter(unit => (unit.type as any) !== ObjectType.Building &&
             unit.zone !== ZoneType.Air && !unit.rules.immuneToRadiation && point(unit).distanceTo(home) > 40);
