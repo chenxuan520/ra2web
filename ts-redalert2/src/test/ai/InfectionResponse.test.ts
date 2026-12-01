@@ -5,6 +5,9 @@ import { AttackState, MovementZone, ObjectType, OrderType, SpeedType, Vector2, Z
 import { ActionBatcher, BatchableAction } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher";
 import { CombatSquad } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/combatSquad";
 import { InfectionResponse } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/infectionResponse";
+import { VehicleRepairMission } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/vehicleRepairMission";
+import { FieldArmyMission } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/fieldArmyMission";
+import { MissionController } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
 
 function fixture() {
     const tile = (rx: number, ry: number) => ({ rx, ry, z: 0 });
@@ -40,6 +43,7 @@ function fixture() {
         getVisibleUnits: (_: string, side: string, filter = (_rules: unknown) => true) =>
             (side === "self" ? own : enemies).filter(object => filter(object.rules)).map(object => object.id),
         getUnitData: (id: number) => [...own, ...enemies].find(object => object.id === id),
+        getGameObjectData: (id: number) => [...own, ...enemies].find(object => object.id === id),
         getBaseTickRate: () => 15,
         getGeneralRules: () => ({ repair: { repairStep: 8, repairPercent: 0.2, uRepairRate: 0.016 } }),
         getArtIni: () => ({ getSection: () => ({ getNumberArray: () => [0, 0, 0] }) }),
@@ -146,4 +150,85 @@ test("the real field squad cancels a stale ForceAttack when its own host is cure
     f.host.hasActiveParasite = false;
     f.shooter.isFiring = true;
     expect(run()).toContainEqual([[2], OrderType.Stop]);
+});
+
+
+test("the ready repair mission publishes one actual external heal and the field squad never fires on that target", () => {
+    const f = fixture();
+    const medic = { ...f.tank(5, 13, -50), name: "FV" };
+    medic.rules.name = "FV";
+    const spare = f.tank(4, 16);
+    f.own.push(medic, spare);
+    f.backup.hasActiveParasite = true;
+    f.backup.tile.rx = 15;
+    f.backup.hitPoints = 280;
+    const repair = new VehicleRepairMission(() => {});
+    repair.addUnit(medic.id);
+    const mission: any = { getUnitIds: () => [1, 2, 3, 4], getUnitsMatchingByRule: () => [1, 2, 3, 4],
+        getCenterOfMass: () => new Vector2(12, 10), getMaxDistanceToCenterOfMass: () => 5, getUniqueName: () => "fieldArmy" };
+    const squad = new CombatSquad(new Vector2(12, 10), new Vector2(12, 10), 15);
+    const actionBatcher = new ActionBatcher();
+    const context: any = { game: f.game, actionBatcher, difficulty: "brutal", player: { name: "bot" }, campaign: {},
+        matchAwareness: { getHostilesNearPoint: () => [] } };
+    repair.onAiUpdate(context);
+    expect(repair.getPendingParasiteRepairTarget(context)).toBe(f.backup.id);
+    squad.onAiUpdate(context, mission, () => {}, undefined, undefined, undefined, repair.getPendingParasiteRepairTarget(context));
+    const orders: unknown[][] = [];
+    actionBatcher.resolve({ orderUnits: (...args: unknown[]) => { orders.push(args); } } as any, f.game.mapApi);
+    expect(orders).toContainEqual([[medic.id], OrderType.Attack, f.backup.id]);
+    expect(orders).toContainEqual([[f.shooter.id], OrderType.ForceAttack, f.host.id]);
+    expect(orders.some(order => order[1] === OrderType.ForceAttack && order[2] === f.backup.id)).toBe(false);
+
+    const otherBatch = new ActionBatcher();
+    const withoutMedic = new CombatSquad(new Vector2(12, 10), new Vector2(12, 10), 15);
+    withoutMedic.onAiUpdate({ ...context, actionBatcher: otherBatch }, mission, () => {});
+    const otherOrders: unknown[][] = [];
+    otherBatch.resolve({ orderUnits: (...args: unknown[]) => { otherOrders.push(args); } } as any, f.game.mapApi);
+    expect(otherOrders).toContainEqual([[spare.id], OrderType.ForceAttack, f.backup.id]);
+
+    f.at(6);
+    expect(repair.getPendingParasiteRepairTarget(context)).toBeUndefined();
+    medic.isIdle = false;
+    medic.primaryWeapon.cooldownTicks = 5;
+    expect(repair.getPendingParasiteRepairTarget(context)).toBe(f.backup.id);
+    f.backup.tile.rx = 22;
+    expect(repair.getPendingParasiteRepairTarget(context)).toBeUndefined();
+});
+
+test("an assigned exact patient docks only at its proven timely depot and is released if its route closes", () => {
+    const f = fixture();
+    const unfinished = { ...f.depot, id: 41, tile: { ...f.depot.tile, rx: 13 }, buildStatus: BuildStatus.BuildUp };
+    f.own.push(unfinished, f.depot);
+    const repair = new VehicleRepairMission(() => {});
+    repair.addUnit(f.host.id);
+    const context: any = { game: f.game, difficulty: "brutal", player: { name: "bot" }, actionBatcher: new ActionBatcher() };
+    repair.onAiUpdate(context);
+    const orders: unknown[][] = [];
+    context.actionBatcher.resolve({ orderUnits: (...args: unknown[]) => { orders.push(args); } } as any, f.game.mapApi);
+    expect(orders).toEqual([[[f.host.id], OrderType.Dock, f.depot.id]]);
+
+    f.at(6);
+    f.host.isIdle = false;
+    f.blocked.add("13,10");
+    context.actionBatcher = new ActionBatcher();
+    expect(repair.onAiUpdate(context)).toMatchObject({ type: "releaseUnits", unitIds: [f.host.id] });
+    orders.length = 0;
+    context.actionBatcher.resolve({ orderUnits: (...args: unknown[]) => { orders.push(args); } } as any, f.game.mapApi);
+    expect(orders).toEqual([[[f.host.id], OrderType.Stop]]);
+});
+
+test("confirmed field ownership is preserved and a free repair patient can be requested", () => {
+    const f = fixture();
+    f.own.push(f.depot);
+    const controller = new MissionController(() => {});
+    const field = new FieldArmyMission(null, controller, () => {});
+    const repair = new VehicleRepairMission(() => {}, controller);
+    controller.addMission(repair);
+    controller.addMission(field);
+    field.addUnit(f.host.id);
+    const context: any = { game: f.game, difficulty: "brutal", player: { name: "bot" }, actionBatcher: new ActionBatcher() };
+    expect(repair.onAiUpdate(context)).toMatchObject({ type: "noop" });
+    expect(field.getUnitIds()).toContain(f.host.id);
+    field.removeUnit(f.host.id);
+    expect(repair.onAiUpdate(context)).toMatchObject({ type: "requestSpecific", unitIds: [f.host.id], priority: 98 });
 });

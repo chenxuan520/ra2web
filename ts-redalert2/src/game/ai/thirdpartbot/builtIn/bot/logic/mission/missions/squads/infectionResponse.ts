@@ -166,7 +166,8 @@ export class InfectionResponse {
     private recent: Egress[] = [];
 
     plan(game: GameApi, player: PlayerData, contacts: Contact[], target: Vector2,
-        lastOrders: Record<number, BatchableAction>, safe: (unit: UnitData, point: Vector2) => boolean): Map<number, BatchableAction> {
+        lastOrders: Record<number, BatchableAction>, safe: (unit: UnitData, point: Vector2) => boolean,
+        medicTarget?: number): Map<number, BatchableAction> {
         const orders = new Map<number, BatchableAction>();
         if (!game.mapApi.isVisibleTile) return orders;
         const tick = game.getCurrentTick();
@@ -192,6 +193,10 @@ export class InfectionResponse {
             if (host.hitPoints! <= host.maxHitPoints! * yellow) egress.push(current.get(host.id)!);
             const canHold = !isFiringBurst(host) && !host.isIdle && !defending(game, { unit: host, hostiles });
             const damaged = host.hitPoints! < host.maxHitPoints!;
+            if (host.id === medicTarget) {
+                if (canHold) orders.set(host.id, BatchableAction.noTarget(host.id, OrderType.Stop));
+                continue;
+            }
             const available = healthy.filter(contact => {
                 const prev = lastOrders[contact.unit.id];
                 const continuing = prev?.targetId === host.id && (prev.orderType === OrderType.ForceAttack ||

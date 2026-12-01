@@ -8,6 +8,8 @@ import { MissionController } from "../missionController";
 import { isFiringBurst } from "./squads/tacticalTargeting";
 import { isVehicleParasiteInfested, updateParasiteWatch } from "../../common/parasiteCure";
 import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
+import { DesolatorTactics } from "./squads/desolatorTactics";
+import { canHealWithCurrentWeapon, getReachableParasiteDepot } from "./squads/infectionResponse";
 
 const REPAIRABLE_COMBAT_VEHICLES = new Set([
     "MTNK",
@@ -23,6 +25,10 @@ const REPAIRABLE_COMBAT_VEHICLES = new Set([
 
 const HIGH_VALUE_VEHICLES = new Set(["APOC", "SREF", "MGTK", "TTNK", "TNKD", "HARV", "CMIN"]);
 
+const MEDIC_INTERVAL = 18;
+const isConfirmedArmorPatient = (unit: UnitData) => unit.hasActiveParasite === true &&
+    unit.zone === ZoneType.Ground && !unit.onBridge && !unit.rules.harvester;
+const loadedMedic = (unit: UnitData) => unit.name === "FV" && unit.primaryWeapon?.rules?.damage < 0;
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
 /**
@@ -38,8 +44,10 @@ export class VehicleRepairMission extends Mission {
     private lastDockOrder = new Map<number, { depotId: number; tick: number }>();
     private medicIfvId: number | null = null;
     private lastMedicOrderTick = -Infinity;
+    private exactMedicOrder?: { medicId: number; targetId: number; tick: number };
+    private readonly radiation = new DesolatorTactics();
 
-    constructor(logger: DebugLogger) {
+    constructor(logger: DebugLogger, private readonly controller?: MissionController) {
         super("vehicleRepair", logger);
     }
 
@@ -53,6 +61,22 @@ export class VehicleRepairMission extends Mission {
 
     getGlobalDebugText(): string {
         return "service depot veteran tank repair cycle";
+    }
+
+    /** Selected and actually ordered repair, only while its exact own target remains reachable. */
+    getPendingParasiteRepairTarget(context: MissionContext): number | undefined {
+        const order = this.exactMedicOrder;
+        if (!order || !this.isActive() || !this.getUnitIds().includes(order.medicId)) return;
+        const { game, player } = context;
+        const medic = game.getUnitData(order.medicId);
+        const patient = game.getUnitData(order.targetId);
+        const justOrdered = game.getCurrentTick() === order.tick;
+        const underway = medic && !medic.isIdle && game.getCurrentTick() - order.tick < MEDIC_INTERVAL &&
+            (isFiringBurst(medic) || (medic.primaryWeapon?.cooldownTicks ?? 0) > 0);
+        if ((justOrdered || underway) && isObservedLivingUnit(medic) && loadedMedic(medic) &&
+            medic.owner === player.name && medic.canMove && medic.hasActiveParasite !== true &&
+            isObservedLivingUnit(patient) && patient.owner === player.name && isConfirmedArmorPatient(patient) &&
+            canHealWithCurrentWeapon(game, player.name, medic, patient, !justOrdered)) return patient.id;
     }
 
     _onAiUpdate(context: MissionContext): MissionAction {
@@ -73,8 +97,9 @@ export class VehicleRepairMission extends Mission {
         if (this.medicIfvId !== null && !medicIfv) {
             this.medicIfvId = null;
         }
-        if (!medicIfv && ownEngineers.length > 0) {
-            const candidateFv = allMissionUnits.find((u) => u.name === "FV");
+        if (!medicIfv) {
+            const candidateFv = allMissionUnits.find(loadedMedic) ??
+                (ownEngineers.length > 0 ? allMissionUnits.find(u => u.name === "FV") : undefined);
             if (candidateFv) {
                 medicIfv = candidateFv;
                 this.medicIfvId = candidateFv.id;
@@ -106,9 +131,23 @@ export class VehicleRepairMission extends Mission {
                     !!u && u.hitPoints > 0 && !u.isWarpedOut && u.zone !== ZoneType.Air && u.canMove,
             );
 
-        // Operate Allied Mobile Repair IFV (`FV + ENGINEER`) if present!
-        if (medicIfv) {
-            const isLoadedRepairIfv = (medicIfv.primaryWeapon?.damage ?? 1) < 0;
+        const pendingRepair = this.getPendingParasiteRepairTarget(context);
+        if (pendingRepair === undefined) this.exactMedicOrder = undefined;
+        const medicTargetIsSafe = (target: UnitData) => !enemies.some(enemy =>
+            enemy.rules.isSelectableCombatant && posOf(enemy).distanceTo(posOf(target)) <= 7);
+        // Only an actual ready repair weapon receives an exact field target.
+        const exactMedicTarget = medicIfv && loadedMedic(medicIfv) && medicIfv.owner === player.name && medicIfv.canMove &&
+            medicIfv.hasActiveParasite !== true && !isFiringBurst(medicIfv) && pendingRepair === undefined
+            ? allOwnCombatVehicles.filter(patient => patient.id !== medicIfv.id && isConfirmedArmorPatient(patient) &&
+                medicTargetIsSafe(patient) && canHealWithCurrentWeapon(game, player.name, medicIfv, patient))
+                .sort((a, b) => a.hitPoints / a.maxHitPoints - b.hitPoints / b.maxHitPoints || a.id - b.id)[0]
+            : undefined;
+        if (medicIfv && exactMedicTarget) {
+            actionBatcher.push(BatchableAction.toTargetId(medicIfv.id, OrderType.Attack, exactMedicTarget.id));
+            this.exactMedicOrder = { medicId: medicIfv.id, targetId: exactMedicTarget.id, tick };
+            this.lastMedicOrderTick = tick;
+        } else if (medicIfv && pendingRepair === undefined) {
+            const isLoadedRepairIfv = loadedMedic(medicIfv);
             if (!isLoadedRepairIfv && ownEngineers.length > 0) {
                 if (tick >= this.lastMedicOrderTick + 24) {
                     actionBatcher.push(
@@ -116,15 +155,14 @@ export class VehicleRepairMission extends Mission {
                     );
                     this.lastMedicOrderTick = tick;
                 }
-            } else if (isLoadedRepairIfv && tick >= this.lastMedicOrderTick + 18) {
+            } else if (isLoadedRepairIfv && tick >= this.lastMedicOrderTick + MEDIC_INTERVAL) {
                 const medicPos = posOf(medicIfv);
                 const urgentPatient = allOwnCombatVehicles
                     .filter(
                         (u) =>
-                            u.id !== medicIfv!.id &&
+                            u.id !== medicIfv!.id && !isConfirmedArmorPatient(u) &&
                             (infestedSet.has(u.id) || u.hitPoints < u.maxHitPoints * 0.82) &&
-                            posOf(u).distanceTo(medicPos) <= 18 &&
-                            !enemies.some((e) => e.rules.isSelectableCombatant && posOf(e).distanceTo(posOf(u)) <= 7),
+                            posOf(u).distanceTo(medicPos) <= 18 && medicTargetIsSafe(u),
                     )
                     .sort((a, b) => {
                         const aInf = infestedSet.has(a.id) ? 1 : 0;
@@ -174,21 +212,38 @@ export class VehicleRepairMission extends Mission {
         const canOperateDepot =
             depots.length > 0 && !playerData.power?.isLowPower && playerData.credits >= 50;
 
-        // Release healed / spider-cured patients, or abort if depot is gone / unpowered / out of funds / timed out
+        const medicPatient = this.getPendingParasiteRepairTarget(context);
+        const confirmedRequests = allOwnCombatVehicles.filter(unit =>
+            isConfirmedArmorPatient(unit) && !liveSet.has(unit.id) && unit.id !== medicPatient);
+        const assigned = confirmedRequests.length && new Set(this.controller?.getMissions().flatMap(mission => mission.getUnitIds()));
+        const freeConfirmed = assigned ? confirmedRequests.filter(unit => !assigned.has(unit.id)) : confirmedRequests;
+        if (freeConfirmed.length || currentPatients.some(isConfirmedArmorPatient)) this.radiation.observe(context, allOwnCombatVehicles);
+        const reachableDepot = (patient: UnitData) => getReachableParasiteDepot(game, playerData, patient,
+            enemies, allOwnCombatVehicles, point => this.radiation.isSafeMove(patient, point), true);
+        const exactDepots = new Map<number, UnitData>();
+        // Release healed patients or those without a timely cure.
         const toRelease: number[] = [];
         for (const patient of currentPatients) {
             if (!this.patientSince.has(patient.id)) {
                 this.patientSince.set(patient.id, tick);
-                if (infestedSet.has(patient.id)) this.wasInfestedPatient.add(patient.id);
+                if (infestedSet.has(patient.id) || isConfirmedArmorPatient(patient)) this.wasInfestedPatient.add(patient.id);
             }
             const startedAt = this.patientSince.get(patient.id)!;
             const spiderCuredFastRelease =
                 this.wasInfestedPatient.has(patient.id) &&
                 !infestedSet.has(patient.id) &&
                 patient.hitPoints >= patient.maxHitPoints * 0.72;
-            const healed = patient.hitPoints >= patient.maxHitPoints * 0.92 || spiderCuredFastRelease;
+            const confirmed = isConfirmedArmorPatient(patient);
+            const attending = patient.id === medicPatient;
+            const exactDepot = confirmed && !attending ? reachableDepot(patient) : undefined;
+            if (exactDepot) exactDepots.set(patient.id, exactDepot);
+            const healed = !confirmed && (patient.hitPoints >= patient.maxHitPoints * 0.92 || spiderCuredFastRelease);
             const timedOut = tick - startedAt > 900;
-            if (!canOperateDepot || healed || timedOut) {
+            const canRepair = confirmed ? attending || !!exactDepot : canOperateDepot;
+            if (!canRepair || healed || timedOut) {
+                if (confirmed && this.lastDockOrder.has(patient.id) && !patient.isIdle && !isFiringBurst(patient)) {
+                    actionBatcher.push(BatchableAction.noTarget(patient.id, OrderType.Stop));
+                }
                 toRelease.push(patient.id);
                 this.patientSince.delete(patient.id);
                 this.wasInfestedPatient.delete(patient.id);
@@ -199,26 +254,39 @@ export class VehicleRepairMission extends Mission {
             return releaseUnits(toRelease);
         }
 
-        if (canOperateDepot) {
-            // Issue Dock orders to active patients without interrupting ongoing docking/repairing
-            for (const patient of currentPatients) {
-                if (isFiringBurst(patient)) continue;
-                const nearestDepot = [...depots].sort(
-                    (a, b) => posOf(a).distanceTo(posOf(patient)) - posOf(b).distanceTo(posOf(patient)) || a.id - b.id,
-                )[0];
-                if (!nearestDepot) continue;
-                const prev = this.lastDockOrder.get(patient.id);
-                const dist = posOf(patient).distanceTo(posOf(nearestDepot));
-                if (!prev || prev.depotId !== nearestDepot.id || (dist > 2.5 && patient.isIdle && tick >= prev.tick + 45)) {
-                    actionBatcher.push(BatchableAction.toTargetId(patient.id, OrderType.Dock, nearestDepot.id));
-                    this.lastDockOrder.set(patient.id, { depotId: nearestDepot.id, tick });
+        for (const patient of currentPatients) {
+            if (isFiringBurst(patient)) continue;
+            if (patient.id === medicPatient) {
+                if (this.lastDockOrder.delete(patient.id) && !patient.isIdle) {
+                    actionBatcher.push(BatchableAction.noTarget(patient.id, OrderType.Stop));
                 }
+                continue;
             }
+            const exact = isConfirmedArmorPatient(patient);
+            if (exact && patient.hitPoints >= patient.maxHitPoints) continue;
+            const depot = exact ? exactDepots.get(patient.id) : [...depots].sort(
+                (a, b) => posOf(a).distanceTo(posOf(patient)) - posOf(b).distanceTo(posOf(patient)) || a.id - b.id,
+            )[0];
+            if (!depot) continue;
+            const prev = this.lastDockOrder.get(patient.id);
+            const dist = posOf(patient).distanceTo(posOf(depot));
+            if (!prev || prev.depotId !== depot.id || (dist > 2.5 && patient.isIdle && tick >= prev.tick + 45)) {
+                actionBatcher.push(BatchableAction.toTargetId(patient.id, OrderType.Dock, depot.id));
+                this.lastDockOrder.set(patient.id, { depotId: depot.id, tick });
+            }
+        }
 
-            // 1. URGENT SPIDER-INFESTED VEHICLE RESCUE (`priority 98` — includes HARV/CMIN & tanks up to 36 tiles!)
+        if (currentPatients.length < Math.max(2, depots.length * 2)) {
+            const free = freeConfirmed.sort((a, b) => (b.rules.cost ?? 0) - (a.rules.cost ?? 0) || a.id - b.id)
+                .slice(0, 2).find(patient => reachableDepot(patient));
+            if (free) return requestSpecificUnits([free.id], 98);
+        }
+
+        if (canOperateDepot) {
+            // Retain the existing repair policy for miners and legacy parasite observations.
             const infestedCandidates = allOwnCombatVehicles
                 .filter((u) => {
-                    if (liveSet.has(u.id) || !infestedSet.has(u.id)) return false;
+                    if (liveSet.has(u.id) || isConfirmedArmorPatient(u) || !infestedSet.has(u.id)) return false;
                     // Allied CMIN cures itself via 1-frame Refinery teleport unless right next to depot!
                     if (u.name === "CMIN") {
                         const d = Math.min(...depots.map((dep) => posOf(dep).distanceTo(posOf(u))));
@@ -242,7 +310,7 @@ export class VehicleRepairMission extends Mission {
                 if (healthyFieldVehicles.length >= 4) {
                     const candidates = allOwnCombatVehicles
                         .filter((u) => {
-                            if (liveSet.has(u.id) || u.name === "CMIN") return false;
+                            if (liveSet.has(u.id) || isConfirmedArmorPatient(u) || u.name === "CMIN") return false;
                             if (u.name === "HARV") {
                                 const minD = Math.min(...depots.map((d) => posOf(d).distanceTo(posOf(u))));
                                 return u.hitPoints < u.maxHitPoints * 0.4 && minD <= 15;
@@ -307,6 +375,6 @@ export function ensureVehicleRepair(
     logger: DebugLogger,
 ): void {
     if (context.difficulty === "brutal") {
-        missions.addMission(new VehicleRepairMission(logger));
+        missions.addMission(new VehicleRepairMission(logger, missions));
     }
 }

@@ -11,6 +11,7 @@ import { DebugLogger } from "../../common/utils";
 import { Mission, releaseUnits, requestSpecificUnits, requestUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
+import { VehicleRepairMission } from "./vehicleRepairMission";
 import {
     canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, getBrutalEffectiveGiFloor,
     getBrutalFirstKirovPriority, getMemoryAdjustedEnemyCounts, isPassableGroundSearchTile, observedSovietRecoveryEndTick,
@@ -377,8 +378,12 @@ export class FieldArmyMission extends Mission {
             !homeThreats.some(enemy => anchors.some(base =>
                 location(base).distanceTo(location(enemy)) <= sp(game, player.name, 'defense.directBaseAssaultRadius')))
             ? enemies.find(enemy => enemy.id === this.interceptionTargetId && enemy.name === "HTNK") : undefined;
+        // The standard strategy registers the repair mission before the field army.
+        const medicTarget = campaign && fighting.length < units.length
+            ? this.controller.getMissions().find((mission): mission is VehicleRepairMission => mission instanceof VehicleRepairMission)
+                ?.getPendingParasiteRepairTarget(context) : undefined;
         this.squad.onAiUpdate(context, this, this.logger,
-            giInterceptionTarget ? { target: giInterceptionTarget, enemies } : undefined, undefined, this.pressure);
+            giInterceptionTarget ? { target: giInterceptionTarget, enemies } : undefined, undefined, this.pressure, medicTarget);
 
         const available = new Set(player.production.getAvailableObjects().map(option => option.name));
         const requests: Record<string, number> = {};

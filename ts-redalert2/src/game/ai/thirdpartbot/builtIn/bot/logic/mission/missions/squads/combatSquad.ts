@@ -118,7 +118,7 @@ export class CombatSquad implements Squad {
 
     public onAiUpdate(context: MissionContext, mission: Mission<any>, logger: DebugLogger,
         giInterception?: { target: UnitData; enemies: UnitData[] }, captureThreats?: UnitData[],
-        pressure?: PressureApproach): MissionAction {
+        pressure?: PressureApproach, medicTarget?: number): MissionAction {
         const { game, actionBatcher, matchAwareness } = context;
         const brutal = context.difficulty === "brutal";
         const tick = game.getCurrentTick();
@@ -251,7 +251,7 @@ export class CombatSquad implements Squad {
                     spreaders.reduce((sum, unit) => sum + unit.tile.rx, 0) / spreaders.length,
                     spreaders.reduce((sum, unit) => sum + unit.tile.ry, 0) / spreaders.length) : undefined;
                 const infection = ownField ? this.infectionResponse.plan(game, playerData, observations, targetPoint, this.lastOrderGiven,
-                    (unit, point) => this.desolatorTactics.isSafeMove(unit, point)) : undefined;
+                    (unit, point) => this.desolatorTactics.isSafeMove(unit, point), medicTarget) : undefined;
                 const parasiteVolley = ownField
                     ? planAntiParasiteVolley(game, context.player.name, observations.filter(({ unit }) =>
                         CORE_TANK_NAMES.has(unit.name) && unit.hasActiveParasite !== true && !isFiringBurst(unit) && unit.canMove &&
