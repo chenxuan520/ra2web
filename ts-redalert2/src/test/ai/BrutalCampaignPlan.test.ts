@@ -19,7 +19,7 @@ function fixture() {
     const ref = { id: 2, name: "GAREFN", type: ObjectType.Building, tile: { rx: 24, ry: 20 },
         buildStatus: BuildStatus.Ready, hitPoints: 1000, rules: { name: "GAREFN", refinery: true, cost: 2000, buildTimeMultiplier: 1 } };
     const factory = { id: 3, name: "GAWEAP", type: ObjectType.Building, tile: { rx: 27, ry: 26 },
-        buildStatus: BuildStatus.Ready, hitPoints: 1000, rules: { name: "GAWEAP", weaponsFactory: true, cost: 2000 } };
+        buildStatus: BuildStatus.Ready, hitPoints: 1000, rules: { name: "GAWEAP", weaponsFactory: true, cost: 2000, buildTimeMultiplier: 1 } };
     const miner = { id: 4, name: "CMIN", type: ObjectType.Vehicle, tile: { rx: 26, ry: 22 },
         zone: ZoneType.Ground, hitPoints: 1000, harvestedOre: 0, harvestedGems: 0,
         rules: { name: "CMIN", harvester: true, cost: 1400, buildTimeMultiplier: 1 } };
@@ -29,6 +29,7 @@ function fixture() {
             speed: 7, primary: "105mm", cost: 700, buildTimeMultiplier: 1 },
     });
     const own: any[] = [yard, ref, factory, miner, tank(5, 27, 24)];
+    const available = [ref.rules, factory.rules, miner.rules, tank(0, 0, 0).rules];
     const enemies: ReturnType<typeof tank>[] = [];
     const ore = Array.from({ length: 20 }, (_, i) => ({ tile: { rx: 21 + i % 5, ry: 18 + Math.floor(i / 5) }, ore: 8, gems: 0 }));
     let tick = 0;
@@ -44,14 +45,14 @@ function fixture() {
             mapApi: { getAllTilesResourceData: () => ore, isVisibleTile: () => true },
         },
         player: { name: player.name, production: {
-            getAvailableObjects: () => [ref.rules, factory.rules, miner.rules, tank(0, 0, 0).rules],
+            getAvailableObjects: () => available,
             getQueueData: (type: QueueType) => {
                 const items = queueItems.get(type) ?? [];
                 return { status: queueStatus.get(type) ?? (items.length ? QueueStatus.Active : QueueStatus.Idle), items };
             },
         } },
     } as unknown as SupabotContext;
-    return { player, own, enemies, ref, factory, miner, tank, queueItems, queueStatus, at: (n: number) => {
+    return { player, own, available, enemies, ore, ref, factory, miner, tank, queueItems, queueStatus, at: (n: number) => {
         tick = n;
         return planner.update(context);
     } };
@@ -63,6 +64,75 @@ function minerDevelopmentFixture(armor = 4) {
     for (let i = 1; i < armor; i++) f.own.push(f.tank(20 + i, 25 + i, 24));
     return f;
 }
+
+function matureFixture(factories: number, refineries: number, miners: number, armor: number) {
+    const f = fixture();
+    const addCopies = (record: { id: number }, count: number, startId: number) => {
+        const copies = Array.from({ length: count - 1 }, (_, i) => ({ ...record, id: startId + i }));
+        f.own.push(...copies);
+        return copies;
+    };
+    addCopies(f.factory, factories, 10);
+    addCopies(f.ref, refineries, 20);
+    const miningFleet = [f.miner, ...addCopies(f.miner, miners, 30)] as (typeof f.miner)[];
+    for (let i = 1; i < armor; i++) f.own.push(f.tank(40 + i, 25 + i, 24));
+    return { ...f, miningFleet };
+}
+
+describe("V7 mature development through the campaign ledger", () => {
+    test.each([3, 4])("a fourth or fifth factory requires proved capacity and paid tank delivery, with %i standing factories", factories => {
+        const run = (deliversOre: boolean, unpaidOther = 0) => {
+            const f = matureFixture(factories, 3, 6, 6);
+            f.player.credits = factories === 3 ? 3900 : 4500;
+            const head = f.tank(0, 0, 0);
+            f.queueItems.set(QueueType.Vehicles, [{ rules: head.rules, quantity: 1, creditsEach: 700, creditsSpent: 350 }]);
+            if (unpaidOther) f.queueItems.set(QueueType.Armory, [{ rules: { name: "TESLA" }, quantity: 1, creditsEach: 1500,
+                creditsSpent: 1500 - unpaidOther }]);
+            f.at(11700);
+            if (deliversOre) for (const miner of f.miningFleet) miner.harvestedOre = 20;
+            f.at(12150);
+            for (const miner of f.miningFleet) miner.harvestedOre = 0;
+            return { f, plan: f.at(12600) };
+        };
+        const funded = run(true);
+        expect(funded.plan).toMatchObject({ development: "factory", reserveCredits: 700, incomePerTick: 2.5 });
+        expect(run(false).plan.development).toBeUndefined();
+        expect(run(true, 700).plan.development).toBeUndefined();
+
+        funded.f.player.credits -= 700;
+        expect(funded.f.at(12624).development).toBeUndefined();
+        funded.f.queueItems.set(QueueType.Structures, [{ rules: funded.f.factory.rules, quantity: 1,
+            creditsEach: 2000, creditsSpent: 100 }]);
+        expect(funded.f.at(12648).development).toBe("factory");
+    });
+
+    test("a cash-ready Allied lab can use the V7 maturity path without Soviet armor contact", () => {
+        const run = (credits: number) => {
+            const f = matureFixture(2, 2, 3, 4);
+            f.player.credits = credits;
+            f.available.push({ name: "GATECH", cost: 2000, buildTimeMultiplier: 1 } as typeof f.factory.rules);
+            return f.at(7200);
+        };
+        expect(run(2700)).toMatchObject({ development: "tech", reserveCredits: 700 });
+        expect(run(2699).development).toBeUndefined();
+    });
+
+    test("a served resource pool can fund a V7 fourth refinery or a fifth paid miner without changing the reserve", () => {
+        const refinery = matureFixture(2, 3, 4, 6);
+        Object.assign(refinery.ref.rules, { freeUnit: "CMIN" });
+        for (const tile of refinery.ore) tile.ore = 20;
+        expect(refinery.at(8400)).toMatchObject({ development: "refinery", reserveCredits: 700 });
+
+        const miner = matureFixture(2, 2, 4, 8);
+        miner.available.splice(0, 1);
+        for (const tile of miner.ore) tile.ore = 20;
+        expect(miner.at(8400)).toMatchObject({ development: "miner", reserveCredits: 700 });
+
+        const shallow = matureFixture(2, 2, 4, 8);
+        shallow.available.splice(0, 1);
+        expect(shallow.at(8400).development).toBeUndefined();
+    });
+});
 
 describe("a shared Brutal campaign plan", () => {
     test("a guarded miner investment forecasts its actual build while keeping the full tank reserve", () => {
