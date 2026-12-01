@@ -24,6 +24,9 @@ export class ProductionApi {
         items: Array<{
             rules: any;
             quantity: number;
+            readonly creditsEach?: number;
+            readonly creditsSpent?: number;
+            readonly progress?: number;
         }>;
     } {
         const queueData = this.production.getQueue(queue);
@@ -34,7 +37,11 @@ export class ProductionApi {
             type: queueData.type,
             items: queueData.getAll().map(item => ({
                 rules: item.rules,
-                quantity: item.quantity
+                quantity: item.quantity,
+                // These are the costs paid by the player bound to this production API.
+                creditsEach: item.creditsEach,
+                creditsSpent: item.creditsSpent,
+                progress: item.progress,
             }))
         };
     }
