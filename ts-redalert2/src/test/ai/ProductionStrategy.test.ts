@@ -78,7 +78,7 @@ function thirdAlliedMinerScenario(credits: number, difficulty: "normal" | "bruta
     return s;
 }
 
-function sovietExpansionScenario(miners = 3, status = QueueStatus.Idle) {
+function sovietExpansionScenario(miners = 3, status = QueueStatus.Idle, visibleOre?: boolean) {
     const s = productionScenario(3679, "brutal");
     s.at(9000);
     const refinery = { name: "NAREFN", refinery: true, type: ObjectType.Building, cost: 2000 };
@@ -86,9 +86,13 @@ function sovietExpansionScenario(miners = 3, status = QueueStatus.Idle) {
     for (let i = 0; i < miners; i++) s.owned.push({ name: "HARV", harvester: true });
     for (let i = 0; i < 6; i++) s.owned.push({ name: "HTNK" });
     const getPlayerData = s.context.game.getPlayerData;
+    const ore = Array.from({ length: 12 }, (_, i) => ({ tile: { rx: 62 + i % 4, ry: 1 + Math.floor(i / 4) }, ore: 10, gems: 0 }));
+    const visibleTiles = new Set(ore.map(({ tile }) => `${tile.rx},${tile.ry}`));
     const game = Object.assign(s.context.game, {
         getPlayerData: () => ({ ...getPlayerData(), startLocation: new Vector2() }),
-        mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry }), isVisibleTile: () => false },
+        mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry }),
+            ...(visibleOre === undefined ? {} : { getAllTilesResourceData: () => visibleOre ? ore : [] }),
+            isVisibleTile: (tile: { rx: number; ry: number }) => visibleOre === true && visibleTiles.has(`${tile.rx},${tile.ry}`) },
         getVisibleUnits: (_: string, relation: string, predicate = (_rules: any) => true) =>
             (relation === "enemy" ? s.hostiles : s.owned).flatMap((rules, id) => predicate(rules) ? [relation === "enemy" ? -id - 1 : id] : []),
         getUnitData: (id: number) => {
@@ -490,11 +494,18 @@ describe("AI production economy", () => {
         { name: "NAPOWR", power: 150 },
         { name: "GAPILE" },
     ])("an observed $name still admits passive expansion in the absence of threats", (building) => {
-        const s = sovietExpansionScenario();
+        const s = sovietExpansionScenario(3, QueueStatus.Idle, true);
         s.hostiles.push({ ...building, type: ObjectType.Building });
         s.run();
         expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "HARV", ObjectType.Vehicle, 1);
         expect(s.refineryPriority()).toBeGreaterThan(0);
+    });
+
+    test("a confirmed passive base does not justify another paid miner with no visible ore", () => {
+        const s = sovietExpansionScenario(3, QueueStatus.Idle, false);
+        s.hostiles.push({ name: "GACNST", constructionYard: true, type: ObjectType.Building });
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "HTNK", ObjectType.Vehicle, 1);
     });
 
     test("visible and remembered armed defenses block the passive expansion", () => {
