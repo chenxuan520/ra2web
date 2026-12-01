@@ -3,6 +3,7 @@ import { BuildStatus } from "@/game/gameobject/Building";
 import { LandType } from "@/game/type/LandType";
 import { ObjectType, OrderType, SpeedType, Vector2, ZoneType } from "../../game/ai/thirdpartbot/builtIn/game-api";
 import { MinerDefence } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/minerDefence";
+import { findHarvesterRaidThreat } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/minerEscortMission";
 
 function fixture() {
     let tick = 60;
@@ -13,7 +14,7 @@ function fixture() {
         zone: ZoneType.Ground, onBridge: false,
     };
     const miners = [miner];
-    const refineries: any[] = [{ id: 10, owner: "bot", tile: { rx: 0, ry: -12, z: 0 }, rules: { refinery: true }, buildStatus: BuildStatus.Ready }];
+    const refineries: any[] = [{ id: 10, owner: "bot", tile: { rx: 0, ry: -12, z: 0 }, rules: { refinery: true }, hitPoints: 1000, buildStatus: BuildStatus.Ready }];
     const enemies: any[] = [];
     const resources: any[] = [{ tile: { rx: 4, ry: 0, z: 0 }, ore: 0, gems: 10 }];
     const hidden = new Set<string>();
@@ -153,6 +154,78 @@ describe("independent miner economy", () => {
         ]);
     });
 
+    test("a miner taking fresh damage docks before it can be sent to safe gems", () => {
+        const f = fixture();
+        f.resources[0].tile.rx = 25;
+        f.enemies.push(hostile(20, 3));
+        f.miner.isIdle = false;
+        f.run();
+
+        f.miner.hitPoints = 800;
+        f.miner.isIdle = true;
+        f.at(90);
+        f.run();
+        expect(f.actions.orderUnits.mock.calls).toEqual([[[7], OrderType.Dock, 10]]);
+    });
+
+    test("the shorter raid search preserves damage alerts for outfield escorts", () => {
+        const f = fixture();
+        f.miner.tile.rx = 54;
+        f.miners.push({ ...f.miner, id: 8, tile: { rx: 0, ry: 0, z: 0 } });
+        const raider = hostile(20, 68);
+        f.enemies.push(raider);
+        expect(findHarvesterRaidThreat(f.game, "bot", f.enemies, 60)).toBeUndefined();
+
+        f.miner.hitPoints = 800;
+        f.at(90);
+        expect(findHarvesterRaidThreat(f.game, "bot", f.enemies, 48)).toBeUndefined();
+        expect(findHarvesterRaidThreat(f.game, "bot", f.enemies, 60)).toBe(raider);
+
+        f.at(360);
+        expect(findHarvesterRaidThreat(f.game, "bot", f.enemies, 60)).toBeUndefined();
+    });
+
+    test("a still-threatened miner retries docking after the cooldown even while busy", () => {
+        const f = fixture();
+        f.miner.hitPoints = 400;
+        f.miner.isIdle = false;
+        f.enemies.push(hostile(20, 3));
+        f.run();
+        f.at(90); f.run();
+        f.at(120); f.run();
+        expect(f.actions.orderUnits).toHaveBeenCalledTimes(1);
+        f.at(150); f.run();
+        expect(f.actions.orderUnits).toHaveBeenCalledTimes(2);
+        expect(f.actions.orderUnits).toHaveBeenLastCalledWith([7], OrderType.Dock, 10);
+    });
+
+    test("a refinery becomes a retreat destination only when ready and present", () => {
+        const f = fixture();
+        f.miner.hitPoints = 400;
+        f.miner.isIdle = false;
+        f.enemies.push(hostile(20, 3));
+        f.refineries[0].buildStatus = BuildStatus.BuildUp;
+        f.run();
+        expect(f.actions.orderUnits).not.toHaveBeenCalled();
+        f.refineries[0].buildStatus = BuildStatus.Ready;
+        f.refineries[0].isWarpedOut = true;
+        f.at(90); f.run();
+        expect(f.actions.orderUnits).not.toHaveBeenCalled();
+        f.refineries[0].isWarpedOut = false;
+        f.at(120); f.run();
+        expect(f.actions.orderUnits).toHaveBeenCalledWith([7], OrderType.Dock, 10);
+    });
+
+    test("weapons that cannot hit the miner do not interrupt income", () => {
+        const f = fixture();
+        f.miner.hitPoints = 400;
+        const enemy = hostile(20, 3);
+        enemy.primaryWeapon.projectileRules.isAntiGround = false;
+        f.enemies.push(enemy);
+        f.run();
+        expect(f.actions.orderUnits).not.toHaveBeenCalled();
+    });
+
     test("a mature Soviet economy reserves a short regular ore commute for one empty War Miner", () => {
         const f = warCommuteFixture();
         const scan = mock(f.game.mapApi.getAllTilesResourceData);
@@ -255,7 +328,7 @@ describe("independent miner economy", () => {
         f.miner.tile.rx = 15;
         f.miner.hitPoints = 400;
         f.refineries[0].tile.rx = -10;
-        f.refineries.push({ id: 11, owner: "bot", tile: { rx: 20, ry: 10, z: 0 }, rules: { refinery: true }, buildStatus: BuildStatus.Ready });
+        f.refineries.push({ id: 11, owner: "bot", tile: { rx: 20, ry: 10, z: 0 }, rules: { refinery: true }, hitPoints: 1000, buildStatus: BuildStatus.Ready });
         f.enemies.push(hostile(20, 16));
         f.run();
         expect(f.actions.orderUnits).toHaveBeenCalledWith([7], OrderType.Dock, 11);

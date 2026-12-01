@@ -173,16 +173,12 @@ export function findHarvesterRaidAlert(
     maxDistFromStart = 54,
 ): MinerRaidAlert | undefined {
     const start = game.getPlayerData(playerName).startLocation;
-    const miners = game
-        .getVisibleUnits(playerName, "self", (r) => r.harvester)
+    const allMiners = game.getVisibleUnits(playerName, "self", (rules) => rules.harvester)
         .map((id) => game.getUnitData(id))
-        .filter(
-            (m): m is UnitData =>
-                !!m && m.hitPoints > 0 && !m.isWarpedOut && (!start || posOf(m).distanceTo(start) <= maxDistFromStart),
-        );
+        .filter((miner): miner is UnitData => !!miner && miner.hitPoints > 0 && !miner.isWarpedOut);
+    const damagedMinerIds = updateMinerDamageWatch(game, playerName, allMiners);
+    const miners = allMiners.filter((miner) => !start || posOf(miner).distanceTo(start) <= maxDistFromStart);
     if (miners.length === 0) return undefined;
-
-    const damagedMinerIds = updateMinerDamageWatch(game, playerName, miners);
     const enemyById = new Map(enemies.map((e) => [e.id, e]));
 
     const candidates: { enemy: UnitData; miner: UnitData; score: number }[] = [];
