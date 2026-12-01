@@ -1,16 +1,16 @@
 import { sp } from "../../strategy/params";
 import { GameApi, OrderType, UnitData, Vector2 } from "../../../game-api";
-import { getVisibleResourcePatches } from "./baseStretchPlacement";
+import { getVisibleResourcePatches, scoreResourcePatchUtility } from "./baseStretchPlacement";
 import { getKnownEnemyBuildings } from "../common/enemyIntel";
 
 export type MinerOrderMemory = Map<number, { tick: number; activeSwitch: boolean }>;
 
 /**
- * Actively guide healthy Brutal harvesters to double-income Gem fields:
- * - Idle harvesters redirect to the nearest reachable safe gem tile (bounded to once per 90 ticks).
- * - Non-idle real-engine harvesters actively digging normal ore (`ore > 0 && gems === 0`) with light cargo
- *   (`<= 5` bails) switch to safe visible gems (bounded to once per 420 ticks so travel is never interrupted).
- * - Multi-patch load balancing spreads overcrowded low-cargo miners across empty served patches.
+ * Risk-Distance-Yield Balanced Harvester Dispatcher (`储量价值 ÷ 往返路程 - 动态危险度`):
+ * - Evaluates visible Gem and Gold Ore patches using `scoreResourcePatchUtility` (incorporating
+ *   `BattlefieldField` enemy movement vectors, 45s miner ambush heat-memory, remaining richness,
+ *   and `HARV` vs `CMIN` round-trip travel physics) instead of blindly chasing dangerous/distant gems!
+ * - Preserves uninterrupted harvester transit (`never redirecting non-idle miners in open ground`).
  */
 export function distributeBrutalMiners(
     game: GameApi,
@@ -37,18 +37,35 @@ export function distributeBrutalMiners(
         .map((id) => game.getUnitData(id))
         .filter((u): u is UnitData => !!u && !!u.tile);
 
-    const enemyCombatants = enemies.filter((e) => e.rules.isSelectableCombatant);
+    const enemyCombatants = enemies.filter((e) => e.rules.isSelectableCombatant && e.name !== "DOG" && e.name !== "ADOG");
     const knownEnemyBuildings = game.getPlayers ? getKnownEnemyBuildings(game, playerName) : [];
     const gemHomeRadius = sp(game, playerName, "economy.gemHomeRadius");
     const gemRefineryRadius = sp(game, playerName, "economy.gemRefineryRadius");
     const gemThreatRadius = sp(game, playerName, "economy.gemThreatRadius");
     const minHpRatio = sp(game, playerName, "economy.gemMinerHpRatio");
 
-    // Only slow non-teleporting War Miners (`HARV`) suffer two-way travel starvation when alone;
-    // Chrono Miners (`CMIN`) teleport back to the refinery in 0 travel ticks!
     const soleSlowMiner = allMiners.length === 1 && allMiners[0].name === "HARV";
     const effectiveHomeGemRadius = soleSlowMiner ? 34 : gemHomeRadius;
     const effectiveRefineryGemRadius = soleSlowMiner ? 26 : gemRefineryRadius;
+
+    const patches = getVisibleResourcePatches(game, playerData);
+    const bestHomeOreUtility = patches
+        .filter((p) => !p.isGem && p.isSafe && p.distToRefinery <= 14)
+        .reduce((best, p) => Math.max(best, scoreResourcePatchUtility(p, 0, false)), 0);
+
+    // Filter candidate Gem patches by unified Risk-Distance-Yield Utility:
+    // Reject gems that are actively enemy-occupied (`dangerScore >= 55`), nearly depleted (`< $150`),
+    // or beyond viable round-trip distance vs adjacent lush Gold Ore!
+    const highUtilityGemPatchTileKeys = new Set<string>();
+    for (const p of patches) {
+        if (p.gemValue < 150 || !p.isSafe || p.dangerScore >= 55) continue;
+        const anyChrono = allMiners.some((m) => m.name === "CMIN");
+        const gemUtil = scoreResourcePatchUtility(p, 0, anyChrono);
+        if (bestHomeOreUtility > 0 && gemUtil < bestHomeOreUtility * 0.78) continue;
+        for (const t of p.tiles) {
+            if (t.gems > 0) highUtilityGemPatchTileKeys.add(`${t.tile.rx},${t.tile.ry}`);
+        }
+    }
 
     const gemResources = game.mapApi
         .getAllTilesResourceData()
@@ -56,6 +73,7 @@ export function distributeBrutalMiners(
             (res) =>
                 game.mapApi.isVisibleTile(res.tile, playerName) &&
                 res.gems > 0 &&
+                highUtilityGemPatchTileKeys.has(`${res.tile.rx},${res.tile.ry}`) &&
                 (home.distanceTo(new Vector2(res.tile.rx, res.tile.ry)) <= effectiveHomeGemRadius ||
                     refineries.some(
                         (ref) =>
@@ -89,6 +107,7 @@ export function distributeBrutalMiners(
     const isNearRefineryDock = (m: UnitData): boolean =>
         refineries.some((ref) => (ref.tile.rx - m.tile.rx) ** 2 + (ref.tile.ry - m.tile.ry) ** 2 <= 16);
 
+    // 1. Utility-filtered Gem allocation (capped at 75% of fleet, never interrupting mid-road travel)
     if (gemResources.length > 0) {
         const desiredGemMiners = Math.min(gemResources.length, Math.max(1, Math.ceil(allMiners.length * 0.75)));
         let activeGemMiners = 0;
@@ -111,7 +130,6 @@ export function distributeBrutalMiners(
             const isMiningGems = Boolean(currentTileRes && currentTileRes.gems > 0);
             if (isMiningGems) continue;
 
-            // Real-engine active switch: miner is non-idle because HarvesterTrait auto-sent it to dig normal ore
             const bails = (m.harvestedOre ?? 0) + (m.harvestedGems ?? 0);
             const isDiggingNormalOre =
                 !m.isIdle &&
@@ -151,14 +169,14 @@ export function distributeBrutalMiners(
         }
     }
 
-    // Multi-patch load balancing when >= 3 miners and >= 2 safe served patches exist
+    // 3. Multi-patch load balancing when >= 3 miners and >= 2 safe served patches exist
     if (allMiners.length >= 3) {
-        const patches = getVisibleResourcePatches(game, playerData).filter((p) => p.isSafe && p.isServed);
-        if (patches.length >= 2) {
+        const servedPatches = patches.filter((p) => p.isSafe && p.dangerScore < 35 && p.isServed);
+        if (servedPatches.length >= 2) {
             const countOnPatch = new Map<string, UnitData[]>();
-            for (const p of patches) countOnPatch.set(p.id, []);
+            for (const p of servedPatches) countOnPatch.set(p.id, []);
             for (const m of allMiners) {
-                const nearest = patches
+                const nearest = servedPatches
                     .map((p) => ({
                         p,
                         d: Math.min(...p.tiles.map((t) => (t.tile.rx - m.tile.rx) ** 2 + (t.tile.ry - m.tile.ry) ** 2)),
@@ -167,7 +185,7 @@ export function distributeBrutalMiners(
                     .sort((a, b) => a.d - b.d)[0];
                 if (nearest) countOnPatch.get(nearest.p.id)!.push(m);
             }
-            const emptyPatch = patches.find((p) => (countOnPatch.get(p.id)?.length ?? 0) === 0);
+            const emptyPatch = servedPatches.find((p) => (countOnPatch.get(p.id)?.length ?? 0) === 0);
             const crowdedEntry = [...countOnPatch.entries()]
                 .filter(([, list]) => list.length >= 3)
                 .sort((a, b) => b[1].length - a[1].length)[0];
@@ -190,12 +208,12 @@ export function distributeBrutalMiners(
         }
     }
 
-    // Long-war ore depletion migration: when all served home patches run dry, guide idle empty miners
-    // to safe secondary/tertiary visible ore or gem patches across the map (up to 72-tile path).
+    // 4. Long-war ore depletion migration ranked by Risk-Distance-Yield Utility
     if (tick >= 6000) {
-        const allSafePatches = getVisibleResourcePatches(game, playerData).filter(
+        const allSafePatches = patches.filter(
             (p) =>
                 p.isSafe &&
+                p.dangerScore < 42 &&
                 p.oreValue + p.gemValue >= 400 &&
                 !knownEnemyBuildings.some((b) => (b.tile.rx - p.center.x) ** 2 + (b.tile.ry - p.center.y) ** 2 <= 22 * 22),
         );
@@ -203,37 +221,41 @@ export function distributeBrutalMiners(
             .filter((p) => p.isServed)
             .reduce((sum, p) => sum + p.oreValue + p.gemValue, 0);
         if (servedValue < 800 && allSafePatches.length > 0) {
-            const expansionPatches = [...allSafePatches]
-                .filter((p) => !p.isServed)
-                .sort((a, b) => Number(b.isGem) - Number(a.isGem) || a.distToStart - b.distToStart || a.id.localeCompare(b.id));
-            if (expansionPatches.length > 0) {
-                const isLongReachable = (m: UnitData, targetTile: any): boolean => {
-                    if (!game.mapApi.findPath || m.rules.speedType === undefined) return true;
-                    const path = game.mapApi.findPath(
-                        m.rules.speedType,
-                        { tile: m.tile, onBridge: !!m.onBridge },
-                        { tile: targetTile, onBridge: false },
-                        { bestEffort: false, maxExpandedNodes: 1024 },
+            const isLongReachable = (m: UnitData, targetTile: any): boolean => {
+                if (!game.mapApi.findPath || m.rules.speedType === undefined) return true;
+                const path = game.mapApi.findPath(
+                    m.rules.speedType,
+                    { tile: m.tile, onBridge: !!m.onBridge },
+                    { tile: targetTile, onBridge: false },
+                    { bestEffort: false, maxExpandedNodes: 1024 },
+                );
+                return (
+                    path.length > 0 &&
+                    path.length <= 72 &&
+                    path.some((node) => node.tile.rx === targetTile.rx && node.tile.ry === targetTile.ry)
+                );
+            };
+            for (const m of [...allMiners].sort((a, b) => a.id - b.id)) {
+                if (m.id === excludedMinerId || !m.isIdle || m.hitPoints < m.maxHitPoints * minHpRatio) continue;
+                const bails = (m.harvestedOre ?? 0) + (m.harvestedGems ?? 0);
+                if (bails > 0 || isNearRefineryDock(m)) continue;
+                const prev = orderMemory.get(m.id);
+                if (prev && tick - prev.tick < 240) continue;
+                const mPos = new Vector2(m.tile.rx, m.tile.ry);
+                const expansionPatches = [...allSafePatches]
+                    .filter((p) => !p.isServed)
+                    .sort(
+                        (a, b) =>
+                            scoreResourcePatchUtility(b, mPos.distanceTo(b.center), m.name === "CMIN") -
+                                scoreResourcePatchUtility(a, mPos.distanceTo(a.center), m.name === "CMIN") ||
+                            a.id.localeCompare(b.id),
                     );
-                    return (
-                        path.length > 0 &&
-                        path.length <= 72 &&
-                        path.some((node) => node.tile.rx === targetTile.rx && node.tile.ry === targetTile.ry)
-                    );
-                };
-                for (const m of [...allMiners].sort((a, b) => a.id - b.id)) {
-                    if (m.id === excludedMinerId || !m.isIdle || m.hitPoints < m.maxHitPoints * minHpRatio) continue;
-                    const bails = (m.harvestedOre ?? 0) + (m.harvestedGems ?? 0);
-                    if (bails > 0 || isNearRefineryDock(m)) continue;
-                    const prev = orderMemory.get(m.id);
-                    if (prev && tick - prev.tick < 240) continue;
-                    for (const patch of expansionPatches) {
-                        const dest = patch.tiles.find((t) => isLongReachable(m, t.tile));
-                        if (dest) {
-                            actions.orderUnits([m.id], OrderType.Gather, dest.tile.rx, dest.tile.ry);
-                            orderMemory.set(m.id, { tick, activeSwitch: false });
-                            break;
-                        }
+                for (const patch of expansionPatches) {
+                    const dest = patch.tiles.find((t) => isLongReachable(m, t.tile));
+                    if (dest) {
+                        actions.orderUnits([m.id], OrderType.Gather, dest.tile.rx, dest.tile.ry);
+                        orderMemory.set(m.id, { tick, activeSwitch: false });
+                        break;
                     }
                 }
             }

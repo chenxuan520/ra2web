@@ -1,19 +1,106 @@
 import { isObservedLivingUnit } from "../../common/observedUnit";
 import { GameApi, ObjectType, OrderType, SpeedType, UnitData, Vector2, ZoneType } from "../../../../game-api";
-import { MissionContext, SupabotContext } from "../../common/context";
+import { MissionContext } from "../../common/context";
 import { DebugLogger, isOwnedByNeutral } from "../../common/utils";
 import { BatchableAction } from "../actionBatcher";
 import { Mission, MissionAction, noop, releaseUnits, requestSpecificUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { chooseTacticalTarget, getCombatWeapon, isFiringBurst } from "./squads/tacticalTargeting";
+import { predictIncomingThreatsToPoint } from "../../common/enemyIntel";
 
 const ESCORT_VEHICLE_NAMES = new Set(["HTNK", "MTNK", "FV", "HTK", "MGTK"]);
-const CORE_TANK_NAMES = new Set(["HTNK", "MTNK", "APOC", "SREF", "MGTK"]);
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
 type MinerDamageState = Map<number, { hp: number; damagedAt: number }>;
+type HazardMarker = { x: number; y: number; tick: number; intensity: number };
+
 const minerDamageByGame = new WeakMap<GameApi, Map<string, MinerDamageState>>();
+const minerHazardsByGame = new WeakMap<GameApi, Map<string, HazardMarker[]>>();
+
+const HAZARD_DECAY_TICKS = 675; // 45s ambush memory on raided ore/gem patches
+
+export function recordMinerHazardZone(game: GameApi, playerName: string, x: number, y: number, intensity = 90): void {
+    let byPlayer = minerHazardsByGame.get(game);
+    if (!byPlayer) {
+        byPlayer = new Map();
+        minerHazardsByGame.set(game, byPlayer);
+    }
+    const tick = game.getCurrentTick();
+    let list = byPlayer.get(playerName);
+    if (!list || (list.length > 0 && tick < list[0].tick - 10)) {
+        list = [];
+        byPlayer.set(playerName, list);
+    }
+    // Refresh nearby existing marker within 8 tiles instead of stacking infinitely
+    const existing = list.find((h) => (h.x - x) ** 2 + (h.y - y) ** 2 <= 64);
+    if (existing) {
+        existing.tick = tick;
+        existing.intensity = Math.max(existing.intensity, intensity);
+    } else {
+        list.push({ x, y, tick, intensity });
+    }
+    if (list.length > 12) list.shift();
+}
+
+export function getMinerHazardHeatAt(game: GameApi, playerName: string, pt: Vector2): number {
+    const list = minerHazardsByGame.get(game)?.get(playerName);
+    if (!list || list.length === 0) return 0;
+    const tick = game.getCurrentTick();
+    let maxHeat = 0;
+    for (let i = list.length - 1; i >= 0; i--) {
+        const h = list[i];
+        const age = tick - h.tick;
+        if (age < 0 || age > HAZARD_DECAY_TICKS) {
+            list.splice(i, 1);
+            continue;
+        }
+        const dist = Math.hypot(pt.x - h.x, pt.y - h.y);
+        if (dist <= 15) {
+            const timeFactor = 1 - age / HAZARD_DECAY_TICKS;
+            const spaceFactor = 1 - dist / 18;
+            const heat = h.intensity * timeFactor * spaceFactor;
+            if (heat > maxHeat) maxHeat = heat;
+        }
+    }
+    return maxHeat;
+}
+
+export function updateMinerDamageWatch(game: GameApi, playerName: string, miners: UnitData[]): Set<number> {
+    let byPlayer = minerDamageByGame.get(game);
+    if (!byPlayer) {
+        byPlayer = new Map();
+        minerDamageByGame.set(game, byPlayer);
+    }
+    let state = byPlayer.get(playerName);
+    if (!state) {
+        state = new Map();
+        byPlayer.set(playerName, state);
+    }
+    const tick = game.getCurrentTick();
+    const liveIds = new Set(miners.map((m) => m.id));
+    for (const id of state.keys()) {
+        if (!liveIds.has(id)) state.delete(id);
+    }
+
+    const activelyDamagedIds = new Set<number>();
+    for (const m of miners) {
+        const prev = state.get(m.id);
+        let damagedAt = prev?.damagedAt ?? -Infinity;
+        if (prev && tick < prev.damagedAt - 10) {
+            damagedAt = -Infinity;
+        }
+        if (prev && m.hitPoints < prev.hp) {
+            damagedAt = tick;
+            activelyDamagedIds.add(m.id);
+            recordMinerHazardZone(game, playerName, m.tile.rx, m.tile.ry, 95);
+        } else if (tick - damagedAt <= 240) {
+            activelyDamagedIds.add(m.id);
+        }
+        state.set(m.id, { hp: m.hitPoints, damagedAt });
+    }
+    return activelyDamagedIds;
+}
 
 export function evacuateLiveDamagedMiners(
     game: GameApi,
@@ -27,16 +114,27 @@ export function evacuateLiveDamagedMiners(
 ): void {
     const activelyDamaged = updateMinerDamageWatch(game, playerName, allMiners);
     for (const m of allMiners) {
-        const takingLiveFire = activelyDamaged.has(m.id) && m.hitPoints < m.maxHitPoints * 0.85;
-        if (takingLiveFire || m.hitPoints < m.maxHitPoints * retreatHpRatio) {
-            const nearbyHostiles = enemies.filter(
-                (e) =>
-                    e.rules.isSelectableCombatant &&
-                    !e.rules.harvester &&
-                    e.name !== "DOG" &&
-                    e.name !== "ADOG" &&
-                    posOf(e).distanceTo(posOf(m)) <= retreatThreatRadius,
+        const mPos = posOf(m);
+        // Immediate pre-emptive spider dodge: if an enemy Terror Drone (`DRON`) is within 14 tiles
+        // or moving on an intercept trajectory toward this harvester, pull back to Refinery immediately!
+        const spiderClosing =
+            enemies.some((e) => (e.name === "DRON" || e.name === "TERROR") && posOf(e).distanceTo(mPos) <= 14) ||
+            predictIncomingThreatsToPoint(game, playerName, mPos, 14, 24, 10).some(
+                (u) => u.name === "DRON" || u.name === "TERROR",
             );
+
+        const takingLiveFire = activelyDamaged.has(m.id) && m.hitPoints < m.maxHitPoints * 0.85;
+        if (spiderClosing || takingLiveFire || m.hitPoints < m.maxHitPoints * retreatHpRatio) {
+            const nearbyHostiles = spiderClosing
+                ? [true]
+                : enemies.filter(
+                      (e) =>
+                          e.rules.isSelectableCombatant &&
+                          !e.rules.harvester &&
+                          e.name !== "DOG" &&
+                          e.name !== "ADOG" &&
+                          posOf(e).distanceTo(mPos) <= retreatThreatRadius,
+                  );
             if (nearbyHostiles.length > 0) {
                 const refinery = game
                     .getVisibleUnits(playerName, "self", (rules) => rules.refinery)
@@ -67,51 +165,23 @@ export function evacuateLiveDamagedMiners(
     }
 }
 
-export function updateMinerDamageWatch(game: GameApi, playerName: string, miners: UnitData[]): Set<number> {
-    let byPlayer = minerDamageByGame.get(game);
-    if (!byPlayer) {
-        byPlayer = new Map();
-        minerDamageByGame.set(game, byPlayer);
-    }
-    let state = byPlayer.get(playerName);
-    if (!state) {
-        state = new Map();
-        byPlayer.set(playerName, state);
-    }
-    const tick = game.getCurrentTick();
-    const liveIds = new Set(miners.map((m) => m.id));
-    for (const id of state.keys()) {
-        if (!liveIds.has(id)) state.delete(id);
-    }
-
-    const activelyDamagedIds = new Set<number>();
-    for (const m of miners) {
-        const prev = state.get(m.id);
-        let damagedAt = prev?.damagedAt ?? -Infinity;
-        if (prev && tick < prev.damagedAt - 10) {
-            damagedAt = -Infinity;
-        }
-        if (prev && m.hitPoints < prev.hp) {
-            damagedAt = tick;
-            activelyDamagedIds.add(m.id);
-        } else if (tick - damagedAt <= 240) {
-            activelyDamagedIds.add(m.id);
-        }
-        state.set(m.id, { hp: m.hitPoints, damagedAt });
-    }
-    return activelyDamagedIds;
+export interface MinerRaidAlert {
+    raider: UnitData;
+    threatenedMiner: UnitData;
+    raiderCount: number;
+    interceptPoint: Vector2;
 }
 
 /**
- * Find any enemy raider actively threatening our Harvesters out in the ore/gem fields
- * so both `MinerEscortMission` and `FieldArmyMission` can rescue endangered miners immediately.
+ * Detect enemy raiders EITHER already attacking our Harvesters OR observed moving on a heading vector
+ * toward our Harvesters (`predictIncomingThreatsToPoint` up to 30 tiles out)!
  */
-export function findHarvesterRaidThreat(
+export function findHarvesterRaidAlert(
     game: GameApi,
     playerName: string,
     enemies: UnitData[],
-    maxDistFromStart = 48,
-): UnitData | undefined {
+    maxDistFromStart = 54,
+): MinerRaidAlert | undefined {
     const start = game.getPlayerData(playerName).startLocation;
     const miners = game
         .getVisibleUnits(playerName, "self", (r) => r.harvester)
@@ -123,43 +193,103 @@ export function findHarvesterRaidThreat(
     if (miners.length === 0) return undefined;
 
     const damagedMinerIds = updateMinerDamageWatch(game, playerName, miners);
+    const enemyById = new Map(enemies.map((e) => [e.id, e]));
 
-    const raiders: { enemy: UnitData; score: number }[] = [];
-    for (const enemy of enemies) {
-        if (enemy.rules.harvester || (enemy.type as any) === ObjectType.Building) continue;
-        const isArmedThreat =
-            enemy.name === "TERROR" ||
-            enemy.rules.isSelectableCombatant && Boolean(enemy.rules.primary || enemy.rules.secondary);
-        if (!isArmedThreat) continue;
-        // Ignore harmless enemy scout dogs near miners (dogs cannot damage harvesters!)
-        if (enemy.name === "DOG" || enemy.name === "ADOG") continue;
+    const candidates: { enemy: UnitData; miner: UnitData; score: number }[] = [];
+    const distinctRaiderIds = new Set<number>();
 
-        for (const m of miners) {
-            const d = posOf(enemy).distanceTo(posOf(m));
-            const alertRadius = damagedMinerIds.has(m.id) ? 16 : 12;
-            if (d <= alertRadius) {
+    for (const m of miners) {
+        const mPos = posOf(m);
+        const directRadius = damagedMinerIds.has(m.id) ? 16 : 12;
+
+        // 1. Direct proximity check on live visible enemies (works even on single-frame unit tests)
+        for (const enemy of enemies) {
+            if (enemy.rules.harvester || (enemy.type as any) === ObjectType.Building) continue;
+            const isSpider = enemy.name === "DRON" || enemy.name === "TERROR";
+            const isArmedThreat =
+                isSpider ||
+                (enemy.rules.isSelectableCombatant && Boolean(enemy.rules.primary || enemy.rules.secondary));
+            if (!isArmedThreat || enemy.name === "DOG" || enemy.name === "ADOG") continue;
+
+            const d = posOf(enemy).distanceTo(mPos);
+            if (d <= directRadius) {
+                distinctRaiderIds.add(enemy.id);
                 const urgency =
-                    (damagedMinerIds.has(m.id) ? 120 : 0) +
-                    (enemy.name === "TERROR" ? 150 : 0) +
-                    ((enemy.type as any) === ObjectType.Vehicle || enemy.zone === ZoneType.Air ? 80 : 30) -
+                    (damagedMinerIds.has(m.id) ? 130 : 0) +
+                    (isSpider ? 160 : 0) +
+                    ((enemy.type as any) === ObjectType.Vehicle || enemy.zone === ZoneType.Air ? 85 : 30) -
                     d * 3;
-                raiders.push({ enemy, score: urgency });
+                candidates.push({ enemy, miner: m, score: urgency });
+            }
+        }
+
+        // 2. Dynamic Velocity-Vector Prediction: catch fast raiders/spiders/aircraft (`DRON`, `TERROR`, `FV`, `HTK`, `Air`)
+        // heading toward our miner 13..24 tiles out without prematurely splitting our main army on slow mid-map MBT columns!
+        if (game.getPlayers) {
+            const incoming = predictIncomingThreatsToPoint(game, playerName, mPos, directRadius, 24, 10);
+            for (const tracked of incoming) {
+                const liveEnemy = enemyById.get(tracked.id) ?? game.getUnitData(tracked.id);
+                if (!isObservedLivingUnit(liveEnemy)) continue;
+                const d = posOf(liveEnemy).distanceTo(mPos);
+                const isFastRaider =
+                    liveEnemy.name === "DRON" ||
+                    liveEnemy.name === "TERROR" ||
+                    liveEnemy.name === "FV" ||
+                    liveEnemy.name === "HTK" ||
+                    liveEnemy.zone === ZoneType.Air;
+                if (d > directRadius && !isFastRaider) continue;
+                distinctRaiderIds.add(liveEnemy.id);
+                if (d > directRadius) {
+                    const isSpider = liveEnemy.name === "DRON" || liveEnemy.name === "TERROR";
+                    const urgency =
+                        95 +
+                        (isSpider ? 150 : 0) +
+                        ((liveEnemy.type as any) === ObjectType.Vehicle || liveEnemy.zone === ZoneType.Air ? 65 : 20) -
+                        d * 2;
+                    candidates.push({ enemy: liveEnemy, miner: m, score: urgency });
+                }
             }
         }
     }
 
-    raiders.sort((a, b) => b.score - a.score || a.enemy.id - b.enemy.id);
-    return raiders[0]?.enemy;
+    if (candidates.length === 0) return undefined;
+    candidates.sort((a, b) => b.score - a.score || a.enemy.id - b.enemy.id);
+    const top = candidates[0];
+    const mPos = posOf(top.miner);
+    const rPos = posOf(top.enemy);
+    const interceptPoint = new Vector2(
+        Math.round(mPos.x + (rPos.x - mPos.x) * 0.55),
+        Math.round(mPos.y + (rPos.y - mPos.y) * 0.55),
+    );
+
+    return {
+        raider: top.enemy,
+        threatenedMiner: top.miner,
+        raiderCount: Math.max(1, distinctRaiderIds.size),
+        interceptPoint,
+    };
+}
+
+export function findHarvesterRaidThreat(
+    game: GameApi,
+    playerName: string,
+    enemies: UnitData[],
+    maxDistFromStart = 54,
+): UnitData | undefined {
+    return findHarvesterRaidAlert(game, playerName, enemies, maxDistFromStart)?.raider;
 }
 
 /**
- * Dedicated Harvester Protection Squad (`MinerEscortMission`):
- * - Immediately intercepts enemy raiders, Terror Drones, and aircraft attacking any friendly Harvester!
- * - Maintains 1-2 standing escort tanks on our most exposed Gem/Secondary-Ore mining patch once core >= 7,
- *   releasing them cleanly back to `FieldArmyMission` if our main tank count drops low without active raids.
+ * Reactive Vector-Predicted Harvester Interceptor (`MinerEscortMission`):
+ * - ZERO idle peacetime standing tank tax: keeps 0 tanks when no enemy is heading toward our miners!
+ * - The instant an enemy tank, Terror Drone, or aircraft is observed approaching or attacking our miners,
+ *   dispatches 1-3 nearby fast vehicles onto the proactive intercept line between the miner and the raider,
+ *   then immediately releases them back to `FieldArmyMission` once the threat is eliminated or turns away!
  */
 export class MinerEscortMission extends Mission {
     private lastOrders = new Map<number, { action: BatchableAction; tick: number }>();
+    private holdUntilTick = -Infinity;
+    private lastInterceptPt?: Vector2;
 
     constructor(
         private controller: MissionController,
@@ -170,7 +300,7 @@ export class MinerEscortMission extends Mission {
     }
 
     getPriority(): number {
-        return 74;
+        return 76;
     }
 
     isUnitsLocked(): boolean {
@@ -178,13 +308,13 @@ export class MinerEscortMission extends Mission {
     }
 
     getGlobalDebugText(): string {
-        return "active harvester shield & anti-raid escort";
+        return "reactive vector-predicted harvester interceptor";
     }
 
     private submit(context: MissionContext, unit: UnitData, action: BatchableAction) {
         const tick = context.game.getCurrentTick();
         const prev = this.lastOrders.get(unit.id);
-        if (!prev || !prev.action.isSameAs(action) || (unit.isIdle && tick >= prev.tick + 30)) {
+        if (!prev || !prev.action.isSameAs(action) || (unit.isIdle && tick >= prev.tick + 24)) {
             context.actionBatcher.push(action);
             this.lastOrders.set(unit.id, { action, tick });
         }
@@ -192,7 +322,7 @@ export class MinerEscortMission extends Mission {
 
     _onAiUpdate(context: MissionContext): MissionAction {
         if (context.difficulty !== "brutal") return noop();
-        const { game, player, matchAwareness } = context;
+        const { game, player } = context;
         const tick = game.getCurrentTick();
 
         const guards = this.getUnits(game).filter((u) => u.hitPoints > 0 && !u.isWarpedOut);
@@ -215,16 +345,22 @@ export class MinerEscortMission extends Mission {
             .map((id) => game.getUnitData(id))
             .filter((e): e is UnitData => isObservedLivingUnit(e) && !isOwnedByNeutral(e));
 
-        const activeRaider = findHarvesterRaidThreat(game, player.name, enemies, 60);
-        const totalCoreTanks = game.getVisibleUnits(player.name, "self", (r) => CORE_TANK_NAMES.has(r.name)).length;
+        const raidAlert = findHarvesterRaidAlert(game, player.name, enemies, 60);
+        const isSmallRaid = Boolean(raidAlert && raidAlert.raiderCount <= 3);
+        if (isSmallRaid && raidAlert) {
+            this.holdUntilTick = tick + 60;
+            this.lastInterceptPt = raidAlert.interceptPoint;
+        }
 
-        // Desired escort size:
-        // - During an active raid on our miners: immediately dispatch up to 2 nearby combat vehicles to kill the raider!
-        // - Standing peacetime outfield guard: 1 tank only when totalCore >= 10 (never diluting mid-game 5-8 tank waves!).
-        const desiredGuards = activeRaider
+        const totalCoreTanks = game.getVisibleUnits(player.name, "self", (r) =>
+            ["HTNK", "MTNK", "APOC", "SREF", "MGTK"].includes(r.name),
+        ).length;
+
+        // ZERO standing peacetime tax, and 2v1 Lanchester superiority (`2` tanks whenever `totalCore >= 3`) during active/predicted raids!
+        const desiredGuards = isSmallRaid && raidAlert
             ? Math.min(2, Math.max(1, totalCoreTanks >= 3 ? 2 : 1))
-            : totalCoreTanks >= 10
-              ? 1
+            : tick < this.holdUntilTick && !raidAlert
+              ? Math.min(guards.length, 2)
               : 0;
 
         if (guards.length > desiredGuards) {
@@ -235,73 +371,50 @@ export class MinerEscortMission extends Mission {
             return releaseUnits(toRelease);
         }
 
-        // Command existing escort tanks
         if (guards.length > 0 && tick % 6 === 0) {
-            if (activeRaider) {
+            if (raidAlert) {
                 const nearbyTargets = enemies.filter(
                     (e) =>
                         !e.rules.harvester &&
                         (e.type as any) !== ObjectType.Building &&
-                        miners.some((m) => posOf(m).distanceTo(posOf(e)) <= 16),
+                        e.name !== "DOG" &&
+                        e.name !== "ADOG" &&
+                        miners.some((m) => posOf(m).distanceTo(posOf(e)) <= 24),
                 );
                 const committed = new Map<number, number>();
                 for (const g of guards) {
                     if (isFiringBurst(g)) continue;
                     const target =
-                        chooseTacticalTarget(g, nearbyTargets.length ? nearbyTargets : [activeRaider], committed, undefined, game) ??
-                        activeRaider;
-                    if (getCombatWeapon(g, target, false, game)) {
+                        chooseTacticalTarget(g, nearbyTargets.length ? nearbyTargets : [raidAlert.raider], committed, undefined, game) ??
+                        raidAlert.raider;
+                    const distToRaider = posOf(g).distanceTo(posOf(target));
+                    if (distToRaider <= 12 && getCombatWeapon(g, target, false, game)) {
                         this.submit(context, g, BatchableAction.toTargetId(g.id, OrderType.Attack, target.id));
                     } else {
-                        this.submit(context, g, BatchableAction.toPoint(g.id, OrderType.AttackMove, posOf(activeRaider)));
+                        // Cut off the raider along the intercept vector between miner and approaching enemy!
+                        const cutPt = distToRaider > 14 ? raidAlert.interceptPoint : posOf(target);
+                        const tile = game.mapApi.getTile(cutPt.x, cutPt.y);
+                        const passable =
+                            tile && game.mapApi.isPassableTile(tile, g.rules.speedType ?? SpeedType.Track, false, false);
+                        this.submit(context, g, BatchableAction.toPoint(g.id, OrderType.AttackMove, passable ? cutPt : posOf(target)));
                     }
                 }
-            } else {
-                // Guard our most exposed active outfield Harvester (standing 4 tiles toward rally/enemy, off ore/dock!)
-                const refineries = game
-                    .getVisibleUnits(player.name, "self", (r) => r.refinery)
-                    .map((id) => game.getUnitData(id))
-                    .filter((u): u is UnitData => !!u);
-                const exposedMiner = [...miners].sort((a, b) => {
-                    const da = refineries.length ? Math.min(...refineries.map((r) => posOf(r).distanceTo(posOf(a)))) : 0;
-                    const db = refineries.length ? Math.min(...refineries.map((r) => posOf(r).distanceTo(posOf(b)))) : 0;
-                    return db - da || a.id - b.id;
-                })[0];
-
-                if (exposedMiner) {
-                    const rally = matchAwareness.getMainRallyPoint();
-                    const dir = rally.clone().sub(posOf(exposedMiner));
-                    if (dir.length() < 0.1) dir.set(1, 0);
-                    else dir.multiplyScalar(1 / dir.length());
-
-                    for (const [idx, g] of guards.entries()) {
-                        if (isFiringBurst(g)) continue;
-                        const lateral = idx % 2 === 0 ? 2 : -2;
-                        const guardPt = new Vector2(
-                            Math.round(exposedMiner.tile.rx + dir.x * 4 - dir.y * lateral),
-                            Math.round(exposedMiner.tile.ry + dir.y * 4 + dir.x * lateral),
-                        );
-                        const tile = game.mapApi.getTile(guardPt.x, guardPt.y);
-                        const validTile =
-                            tile &&
-                            game.mapApi.isPassableTile(tile, g.rules.speedType ?? SpeedType.Track, false, false) &&
-                            !refineries.some((r) => posOf(r).distanceTo(guardPt) < 4);
-                        const finalPt = validTile ? guardPt : rally;
-                        if (posOf(g).distanceTo(finalPt) > 2.5) {
-                            this.submit(context, g, BatchableAction.toPoint(g.id, OrderType.AttackMove, finalPt));
-                        } else if (!g.isIdle) {
-                            this.submit(context, g, BatchableAction.noTarget(g.id, OrderType.Stop));
-                        }
+            } else if (this.lastInterceptPt) {
+                for (const g of guards) {
+                    if (isFiringBurst(g)) continue;
+                    if (posOf(g).distanceTo(this.lastInterceptPt) > 3) {
+                        this.submit(context, g, BatchableAction.toPoint(g.id, OrderType.AttackMove, this.lastInterceptPt));
                     }
                 }
             }
         }
 
-        // Claim needed escort vehicles from unassigned pool or nearby FieldArmy units
-        if (guards.length < desiredGuards) {
+        // Dynamically peel off nearest fast vehicles ONLY when an active or approaching raid is detected!
+        if (isSmallRaid && raidAlert && guards.length < desiredGuards) {
             const needed = desiredGuards - guards.length;
-            const anchorPos = activeRaider ? posOf(activeRaider) : posOf(miners[0]);
-            const needAntiAir = activeRaider?.zone === ZoneType.Air;
+            const anchorPos = raidAlert.interceptPoint;
+            const needAntiAir = raidAlert.raider.zone === ZoneType.Air;
+            const isSpider = raidAlert.raider.name === "DRON" || raidAlert.raider.name === "TERROR";
 
             const allCandidates = game
                 .getVisibleUnits(player.name, "self", (r) => ESCORT_VEHICLE_NAMES.has(r.name))
@@ -310,13 +423,22 @@ export class MinerEscortMission extends Mission {
                     (u): u is UnitData =>
                         !!u &&
                         !guardIds.has(u.id) &&
-                        u.hitPoints >= u.maxHitPoints * 0.65 &&
+                        u.hitPoints >= u.maxHitPoints * 0.6 &&
                         (u.passengerSlotCount ?? 0) === 0 &&
                         u.canMove &&
                         (!needAntiAir || u.name === "HTK" || u.name === "FV") &&
-                        posOf(u).distanceTo(anchorPos) <= (activeRaider ? 36 : 28),
+                        posOf(u).distanceTo(anchorPos) <= 42,
                 )
-                .sort((a, b) => posOf(a).distanceTo(anchorPos) - posOf(b).distanceTo(anchorPos) || a.id - b.id);
+                .sort((a, b) => {
+                    // Prefer fast Flak Track / IFV to gun down spiders before they reach tanks or miners!
+                    const aFastBonus = isSpider && (a.name === "HTK" || a.name === "FV") ? -8 : 0;
+                    const bFastBonus = isSpider && (b.name === "HTK" || b.name === "FV") ? -8 : 0;
+                    return (
+                        posOf(a).distanceTo(anchorPos) +
+                            aFastBonus -
+                            (posOf(b).distanceTo(anchorPos) + bFastBonus) || a.id - b.id
+                    );
+                });
 
             const donor = this.getDonorArmy();
             const donorIds = new Set(donor?.getUnitIds() ?? []);
@@ -331,10 +453,8 @@ export class MinerEscortMission extends Mission {
             for (const cand of allCandidates) {
                 if (assignedOther.has(cand.id)) continue;
                 if (donorIds.has(cand.id)) {
-                    // Never strip FieldArmy below 4 vehicles unless an active raider is killing a Harvester right now!
                     const remainingDonor = (donor?.getUnitIds().length ?? 0) - chosen.length;
-                    if (!activeRaider && remainingDonor <= 5) continue;
-                    if (activeRaider && remainingDonor <= 2) continue;
+                    if (remainingDonor <= 2) continue;
                     donor?.removeUnit(cand.id);
                 }
                 chosen.push(cand.id);
@@ -342,7 +462,7 @@ export class MinerEscortMission extends Mission {
             }
 
             if (chosen.length > 0) {
-                return requestSpecificUnits(chosen, activeRaider ? 94 : 74);
+                return requestSpecificUnits(chosen, 94);
             }
         }
 

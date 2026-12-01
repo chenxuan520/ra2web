@@ -13,9 +13,21 @@ import {
     Vector2,
     ZoneType,
 } from "../../game/ai/thirdpartbot/builtIn/game-api";
-import { getBrutalRefineryPlacement, getBrutalStretchPlacement } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/baseStretchPlacement";
+import { getBrutalRefineryPlacement, getBrutalStretchPlacement, scoreResourcePatchUtility } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/baseStretchPlacement";
 import { distributeBrutalMiners } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/minerDistribution";
-import { isArmedEnemyStructure, updateEnemyIntel } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/enemyIntel";
+import { isArmedEnemyStructure, predictIncomingThreatsToPoint, updateEnemyIntel } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/enemyIntel";
+import { sampleBattlefieldAt } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/battlefieldField";
+import {
+    evaluateDefenseMatrixPriority,
+    evaluateMcvRelocationPlan,
+    getRequiredMatrixPowerBuffer,
+    selectAntiHeistBunkerSlamTile,
+    selectOptimalDefenseMatrixTile,
+    selectTerrainAdvantageStagingPoint,
+} from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/utilityEngine";
+import { runAssetMicroDirector } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/assetMicroDirector";
+import { evaluateTerrorDroneProductionPriority } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/terrorDroneMission";
+import { McvRelocateMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/mcvRelocateMission";
 import {
     canCleanupCrippledEnemy,
     chooseBrutalStrategicObjective,
@@ -36,7 +48,7 @@ import {
 } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/brutalEconomyBoost";
 import { chooseTacticalTarget } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/tacticalTargeting";
 import { raidTargetIsSafe } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/strategicTargets";
-import { ArmoredHeistMission, ArmoredHeistMissionFactory, planArmoredHeist, selectForwardBunkerDropTile } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/armoredHeistMission";
+import { ArmoredHeistMission, ArmoredHeistMissionFactory, defendOwnConYardAgainstHeist, isHoldingHeistBunker, markHoldingHeistBunker, planArmoredHeist, selectForwardBunkerDropTile } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/armoredHeistMission";
 import { findHarvesterRaidThreat, MinerEscortMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/minerEscortMission";
 import { MultiProngMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/multiProngMission";
 import { ActionBatcher } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher";
@@ -1155,5 +1167,366 @@ describe("Super-Brutal AI upgrades", () => {
             matchAwareness: { getHostilesNearPoint2d: () => [] },
         } as any);
         expect(pincerMission.getState()).toBe("pincer:luring");
+    });
+
+    test("Spatial Battlefield Field + Continuous Utility Engine: terrain high-ground, vector raid intercept, balanced ore utility, French Grand Cannon Matrix, MCV relocation, and Soviet opening spider", () => {
+        // 1. Terrain Topology: high-ground plateau (z=4) overlooking ramp/low-ground (z=0) scores highGroundBonus & attracts staging!
+        const terrainGame: any = {
+            getCurrentTick: () => 600,
+            getPlayers: () => ["bot", "enemy"],
+            areAlliedPlayers: () => false,
+            getPlayerData: (n: string) => ({
+                name: n,
+                isCombatant: true,
+                country: { name: "French", side: 0 },
+                credits: 2000,
+                power: { total: 400, drain: 150, isLowPower: false },
+                startLocation: n === "bot" ? new Vector2(18, 20) : new Vector2(80, 20),
+            }),
+            getVisibleUnits: () => [],
+            getUnitData: () => undefined,
+            getGameObjectData: () => undefined,
+            mapApi: {
+                getRealMapSize: () => ({ width: 96, height: 64 }),
+                getStartingLocations: () => [new Vector2(18, 20), new Vector2(80, 20)],
+                isVisibleTile: () => false,
+                hasBridgeOnTile: () => false,
+                isPassableTile: (t: any) => !t.blocked,
+                getTile: (rx: number, ry: number) => {
+                    if (rx < 0 || ry < 0 || rx >= 96 || ry >= 64) return undefined;
+                    // High-ground cliff plateau at rx 20..27, ry 16..27 (z=4) overlooking ramp at rx 28..31
+                    const isPlateau = rx >= 20 && rx <= 27 && ry >= 16 && ry <= 27;
+                    const isRamp = rx >= 28 && rx <= 31 && ry >= 20 && ry <= 23;
+                    const isCliffWall = rx === 28 && !(ry >= 20 && ry <= 23) && ry >= 16 && ry <= 27;
+                    return {
+                        id: `${rx},${ry}`,
+                        rx,
+                        ry,
+                        z: isPlateau ? 4 : 0,
+                        rampType: isRamp ? 1 : 0,
+                        landType: isCliffWall ? LandType.Cliff : LandType.Clear,
+                        blocked: isCliffWall,
+                    };
+                },
+            },
+        };
+        const plateauSample = sampleBattlefieldAt(terrainGame, "bot", 25, 22);
+        const lowFlatSample = sampleBattlefieldAt(terrainGame, "bot", 44, 22);
+        expect(plateauSample.highGroundBonus).toBeGreaterThan(lowFlatSample.highGroundBonus);
+        const stagedAnchor = selectTerrainAdvantageStagingPoint(terrainGame, terrainGame.getPlayerData("bot"), new Vector2(21, 22));
+        expect(stagedAnchor.x).toBeLessThanOrEqual(27);
+        expect(stagedAnchor.x).toBeGreaterThanOrEqual(20);
+
+        // 2. Enemy Movement Vector Prediction + Zero Peacetime Miner Escort Tax:
+        let simTick = 1000;
+        const ownMiner: any = {
+            id: 1,
+            name: "CMIN",
+            owner: "bot",
+            hitPoints: 1000,
+            maxHitPoints: 1000,
+            isWarpedOut: false,
+            tile: { rx: 20, ry: 20 },
+            rules: { name: "CMIN", harvester: true },
+        };
+        const ownTanks: any[] = Array.from({ length: 12 }, (_, i) => ({
+            id: 10 + i,
+            name: "MTNK",
+            owner: "bot",
+            type: ObjectType.Vehicle,
+            hitPoints: 300,
+            maxHitPoints: 300,
+            canMove: true,
+            passengerSlotCount: 0,
+            isWarpedOut: false,
+            tile: { rx: 24, ry: 20 + (i % 3) },
+            rules: { name: "MTNK", type: ObjectType.Vehicle, isSelectableCombatant: true, speedType: SpeedType.Track },
+        }));
+        const enemyRaider: any = {
+            id: 99,
+            name: "DRON",
+            owner: "enemy",
+            type: ObjectType.Vehicle,
+            zone: ZoneType.Ground,
+            hitPoints: 100,
+            maxHitPoints: 100,
+            tile: { rx: 46, ry: 20 },
+            rules: { name: "DRON", type: ObjectType.Vehicle, isSelectableCombatant: true, primary: "DroneJump" },
+        };
+        let enemyVisible = false;
+        const vectorGame: any = {
+            ...terrainGame,
+            getCurrentTick: () => simTick,
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) => {
+                if (rel === "enemy") return enemyVisible ? [99] : [];
+                return [ownMiner, ...ownTanks].filter((u) => pred(u.rules)).map((u) => u.id);
+            },
+            getUnitData: (id: number) => [ownMiner, ...ownTanks, enemyRaider].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [ownMiner, ...ownTanks, enemyRaider].find((u) => u.id === id),
+        };
+        const controller = new MissionController(() => {});
+        const escort = new MinerEscortMission(controller, () => undefined, () => {});
+        controller.addMission(escort);
+        // Peacetime with 12 tanks: 0 standing guards held!
+        const peaceAction: any = escort.onAiUpdate({
+            difficulty: "brutal",
+            game: vectorGame,
+            actionBatcher: new ActionBatcher(),
+            player: { name: "bot" },
+        } as any);
+        expect(peaceAction.type).toBe("noop");
+        expect(escort.getUnitIds().length).toBe(0);
+
+        // Now enemy Rhino at rx=46 -> rx=40 (20 tiles away, OUTSIDE 12-tile static radius, driving west toward miner at rx=20!)
+        simTick = 1006;
+        enemyVisible = true;
+        updateEnemyIntel(vectorGame, "bot");
+        simTick = 1030;
+        enemyRaider.tile = { rx: 40, ry: 20 };
+        updateEnemyIntel(vectorGame, "bot");
+        const predicted = predictIncomingThreatsToPoint(vectorGame, "bot", new Vector2(20, 20), 12, 30, 13);
+        expect(predicted.map((u) => u.id)).toContain(99);
+        const interceptAction: any = escort.onAiUpdate({
+            difficulty: "brutal",
+            game: vectorGame,
+            actionBatcher: new ActionBatcher(),
+            player: { name: "bot" },
+        } as any);
+        expect(interceptAction.type).toBe("requestSpecific");
+
+        // 3. Risk-Distance-Yield Mining Balance: close safe lush Gold Ore beats a far/contested 38-tile gem warzone!
+        const lushCloseOre: any = {
+            id: "home_ore",
+            oreValue: 3000,
+            gemValue: 0,
+            isGem: false,
+            isServed: true,
+            isSafe: true,
+            dangerScore: 0,
+            distToStart: 7,
+            distToRefinery: 7,
+        };
+        const farContestedGems: any = {
+            id: "mid_gems",
+            oreValue: 0,
+            gemValue: 2000,
+            isGem: true,
+            isServed: false,
+            isSafe: true,
+            dangerScore: 38,
+            distToStart: 38,
+            distToRefinery: 38,
+        };
+        expect(scoreResourcePatchUtility(lushCloseOre, 0, false)).toBeGreaterThan(
+            scoreResourcePatchUtility(farContestedGems, 30, false),
+        );
+
+        // 4. French Grand Cannon Matrix + Proactive Power Buffer + Interlocking Spacing:
+        const frenchObjects: any[] = [
+            { id: 1, name: "GACNST", owner: "bot", tile: { rx: 16, ry: 20, z: 0 }, foundation: { width: 4, height: 4 }, rules: { name: "GACNST", type: ObjectType.Building, constructionYard: true, baseNormal: true } },
+            { id: 2, name: "GAREFN", owner: "bot", tile: { rx: 20, ry: 24, z: 0 }, foundation: { width: 4, height: 3 }, rules: { name: "GAREFN", type: ObjectType.Building, refinery: true, baseNormal: true } },
+            { id: 3, name: "GAREFN", owner: "bot", tile: { rx: 22, ry: 16, z: 0 }, foundation: { width: 4, height: 3 }, rules: { name: "GAREFN", type: ObjectType.Building, refinery: true, baseNormal: true } },
+            { id: 4, name: "GAWEAP", owner: "bot", tile: { rx: 14, ry: 14, z: 0 }, foundation: { width: 4, height: 3 }, rules: { name: "GAWEAP", type: ObjectType.Building, weaponsFactory: true, baseNormal: true } },
+            { id: 5, name: "GAAIRC", owner: "bot", tile: { rx: 14, ry: 25, z: 0 }, foundation: { width: 2, height: 2 }, rules: { name: "GAAIRC", type: ObjectType.Building, baseNormal: true } },
+            { id: 6, name: "GTGCAN", owner: "bot", tile: { rx: 24, ry: 20, z: 4 }, foundation: { width: 2, height: 2 }, rules: { name: "GTGCAN", type: ObjectType.Building, primary: "GrandCannonWeapon", baseNormal: false } },
+            ...[30, 31, 32].map((id) => ({ id, name: "CMIN", owner: "bot", tile: { rx: 22, ry: 22 }, rules: { name: "CMIN", harvester: true } })),
+            ...[40, 41, 42, 43, 44, 45].map((id) => ({ id, name: "MTNK", owner: "bot", tile: { rx: 25, ry: 20 }, rules: { name: "MTNK", type: ObjectType.Vehicle, isSelectableCombatant: true } })),
+        ];
+        const frenchGame: any = {
+            ...terrainGame,
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? [] : frenchObjects.filter((o) => pred(o.rules)).map((o) => o.id),
+            getUnitData: (id: number) => frenchObjects.find((o) => o.id === id),
+            getGameObjectData: (id: number) => frenchObjects.find((o) => o.id === id),
+            getBuildingPlacementData: () => ({ foundation: { width: 2, height: 2 }, foundationCenter: new Vector2(1, 1) }),
+            canPlaceBuilding: () => true,
+            mapApi: {
+                ...terrainGame.mapApi,
+                getTilesInRect: (rect: any) => {
+                    const out = [];
+                    for (let x = rect.x; x < rect.x + rect.width; x++) {
+                        for (let y = rect.y; y < rect.y + rect.height; y++) {
+                            const t = terrainGame.mapApi.getTile(x, y);
+                            if (t) out.push(t);
+                        }
+                    }
+                    return out;
+                },
+            },
+        };
+        const frenchPlayer = frenchGame.getPlayerData("bot");
+        expect(getRequiredMatrixPowerBuffer(frenchGame, frenchPlayer)).toBe(125);
+        // Even with 1 GTGCAN already built, France builds GTGCAN #2 (interlocking matrix) + GAPILL blind-spot screen!
+        expect(evaluateDefenseMatrixPriority(frenchGame, frenchPlayer, { name: "GTGCAN", power: -100, cost: 2000 } as any, false)).toBeGreaterThan(50);
+        expect(evaluateDefenseMatrixPriority(frenchGame, frenchPlayer, { name: "GAPILL", power: -15, cost: 500 } as any, false)).toBe(54);
+        const secondCannonTile = selectOptimalDefenseMatrixTile(
+            frenchGame,
+            frenchPlayer,
+            { name: "GTGCAN", type: ObjectType.Building, adjacent: 4, power: -100 } as any,
+        );
+        expect(secondCannonTile).toBeDefined();
+        const distBetweenCannons = Math.hypot(secondCannonTile!.rx - 24, secondCannonTile!.ry - 20);
+        expect(distBetweenCannons).toBeGreaterThanOrEqual(4.2);
+
+        // 5. MCV Relocation (`拉基地开二矿`): triggers when home ore is depleted and rich safe 2nd patch sits 24 tiles out!
+        const mcvPatches = [
+            { tile: { rx: 42, ry: 20, z: 0 }, ore: 0, gems: 35 },
+            { tile: { rx: 43, ry: 20, z: 0 }, ore: 0, gems: 35 },
+        ];
+        const mcvObjects = frenchObjects.filter((o) => o.name !== "GTGCAN"); // 2 Refineries, 1 Factory, 3 Miners, 6 Tanks
+        mcvObjects[0].hitPoints = 1000;
+        mcvObjects[0].maxHitPoints = 1000;
+        const mcvGame: any = {
+            ...frenchGame,
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? [] : mcvObjects.filter((o) => pred(o.rules)).map((o) => o.id),
+            getUnitData: (id: number) => mcvObjects.find((o) => o.id === id),
+            getGameObjectData: (id: number) => mcvObjects.find((o) => o.id === id),
+            mapApi: {
+                ...frenchGame.mapApi,
+                isVisibleTile: () => true,
+                getAllTilesResourceData: () => mcvPatches,
+                getTileResourceData: (t: any) => mcvPatches.find((p) => p.tile.rx === t?.rx && p.tile.ry === t?.ry),
+                findPath: (_s: any, start: any, end: any) => [start, end],
+            },
+        };
+        const mcvPlan = evaluateMcvRelocationPlan(mcvGame, mcvGame.getPlayerData("bot"));
+        expect(mcvPlan).toBeDefined();
+        expect(mcvPlan!.reason).toBe("natural-expansion");
+        const mcvMission = new McvRelocateMission("mcv_test", mcvPlan!, new Vector2(16, 20), [], 4000, () => {});
+        const packOrders: any[][] = [];
+        mcvMission.onAiUpdate({
+            difficulty: "brutal",
+            game: mcvGame,
+            actionBatcher: new ActionBatcher(),
+            player: { name: "bot", actions: { orderUnits: (...args: any[]) => packOrders.push(args) } },
+            matchAwareness: { getHostilesNearPoint2d: () => [] },
+        } as any);
+        expect(packOrders.some((o) => o[0][0] === 1 && o[1] === OrderType.Move)).toBe(true);
+
+        // 6. Soviet Opening Spider (`开局蜘蛛`) Disruption ROI: active at tick 4600 on 2-refinery setup before enemy has Depot!
+        const sovUnits: any[] = [
+            { id: 1, name: "NAREFN", owner: "sov", rules: { name: "NAREFN", refinery: true } },
+            { id: 2, name: "NAREFN", owner: "sov", rules: { name: "NAREFN", refinery: true } },
+            { id: 3, name: "HARV", owner: "sov", rules: { name: "HARV", harvester: true } },
+            { id: 4, name: "HARV", owner: "sov", rules: { name: "HARV", harvester: true } },
+            { id: 5, name: "HTNK", owner: "sov", rules: { name: "HTNK", type: ObjectType.Vehicle } },
+            { id: 6, name: "HTNK", owner: "sov", rules: { name: "HTNK", type: ObjectType.Vehicle } },
+        ];
+        const sovGame: any = {
+            ...terrainGame,
+            getCurrentTick: () => 4600,
+            getPlayers: () => ["sov", "enemy"],
+            getPlayerData: (n = "sov") =>
+                n === "sov"
+                    ? { name: "sov", isCombatant: true, country: { name: "Russians", side: 1 }, credits: 900, startLocation: new Vector2(18, 20) }
+                    : { name: "enemy", isCombatant: true, country: { name: "Americans", side: 0 }, credits: 900, startLocation: new Vector2(80, 20) },
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? [] : sovUnits.filter((u) => pred(u.rules)).map((u) => u.id),
+        };
+        expect(evaluateTerrorDroneProductionPriority(sovGame, sovGame.getPlayerData(), 0, 0, false)).toBe(89);
+
+        // 7. Anti-Heist Pocket Bunker (`手里捏地堡见偷秒拍`) + ConYard Pack-Dodge (`秒收基地躲敌工程师`):
+        const ownCy: any = { id: 1, name: "NACNST", owner: "sov", tile: { rx: 20, ry: 20 }, rules: { name: "NACNST", constructionYard: true } };
+        const ownWf: any = { id: 2, name: "NAWEAP", owner: "sov", tile: { rx: 28, ry: 20 }, rules: { name: "NAWEAP", weaponsFactory: true } };
+        const enemyEng: any = {
+            id: 77,
+            name: "ENGINEER",
+            owner: "enemy",
+            hitPoints: 100,
+            maxHitPoints: 100,
+            isWarpedOut: false,
+            tile: { rx: 23, ry: 21 },
+            rules: { name: "ENGINEER", type: ObjectType.Infantry, isSelectableCombatant: true },
+        };
+        let engSpotted = false;
+        const pocketGame: any = {
+            getCurrentTick: () => 5000,
+            getPlayerData: () => ({ name: "sov", country: { name: "Russians", side: 1 } }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? (engSpotted && pred(enemyEng.rules) ? [77] : []) : [ownCy, ownWf].filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: (id: number) => [ownCy, ownWf, enemyEng].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [ownCy, ownWf, enemyEng].find((u) => u.id === id),
+        };
+        // Peaceful base with held pocket bunker -> holds Ready NALASR in pocket (`true`) at 0 power drain!
+        markHoldingHeistBunker(pocketGame, "sov", 5500);
+        expect(isHoldingHeistBunker(pocketGame, "sov", "NALASR")).toBe(true);
+        // Enemy Engineer enters base -> immediately overrides hold (`false`) for 0-tick defensive slam AND packs ConYard if uncovered!
+        engSpotted = true;
+        expect(isHoldingHeistBunker(pocketGame, "sov", "NALASR")).toBe(false);
+        const dodgeOrders: any[][] = [];
+        defendOwnConYardAgainstHeist({
+            difficulty: "brutal",
+            game: pocketGame,
+            player: { name: "sov", actions: { orderUnits: (...args: any[]) => dodgeOrders.push(args) } },
+        } as any);
+        expect(dodgeOrders.some((o) => o[0][0] === 1 && o[1] === OrderType.Move)).toBe(true);
+
+        // 8. AssetMicroDirector: Body-block bunker slam + Doomed-bunker last-frame salvage + Cash-stall idle bunker & dry refinery liquidation!
+        const blockFactory: any = { id: 10, name: "NAWEAP", owner: "sov", hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 20, ry: 20, z: 0 }, foundation: { width: 4, height: 3 }, rules: { name: "NAWEAP", type: ObjectType.Building, weaponsFactory: true, baseNormal: true } };
+        const attackingTank: any = { id: 88, name: "FV", owner: "enemy", type: ObjectType.Vehicle, hitPoints: 200, maxHitPoints: 200, tile: { rx: 28, ry: 21, z: 0 }, rules: { name: "FV", type: ObjectType.Vehicle, isSelectableCombatant: true } };
+        const slamGame: any = {
+            ...frenchGame,
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? (pred(attackingTank.rules) ? [88] : []) : [blockFactory].filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: (id: number) => [blockFactory, attackingTank].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [blockFactory, attackingTank].find((u) => u.id === id),
+            getBuildingPlacementData: () => ({ foundation: { width: 1, height: 1 }, foundationCenter: new Vector2(0, 0) }),
+        };
+        const blockTile = selectAntiHeistBunkerSlamTile(slamGame, { name: "sov" } as any, { name: "NALASR", type: ObjectType.Building, adjacent: 4 } as any);
+        expect(blockTile).toBeDefined();
+        // Body-block tile lands between NAWEAP (rx=20..23) and attacking tank (rx=28), clear of exit lane!
+        expect(blockTile!.rx).toBeGreaterThanOrEqual(22);
+        expect(blockTile!.rx).toBeLessThanOrEqual(27);
+
+        let dirTick = 4200;
+        const soldIds: number[] = [];
+        const bunkerUnit: any = { id: 30, name: "NALASR", owner: "sov", hitPoints: 400, maxHitPoints: 400, tile: { rx: 18, ry: 18 }, rules: { name: "NALASR", type: ObjectType.Building } };
+        const activeRef: any = { id: 31, name: "NAREFN", owner: "sov", hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 20, ry: 26 }, rules: { name: "NAREFN", type: ObjectType.Building, refinery: true } };
+        const activeRefTwo: any = { id: 34, name: "NAREFN", owner: "sov", hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 24, ry: 26 }, rules: { name: "NAREFN", type: ObjectType.Building, refinery: true } };
+        const dryOldRef: any = { id: 32, name: "NAREFN", owner: "sov", hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 60, ry: 60 }, rules: { name: "NAREFN", type: ObjectType.Building, refinery: true } };
+        const soleMiner: any = { id: 33, name: "HARV", owner: "sov", hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 20, ry: 30 }, rules: { name: "HARV", harvester: true } };
+        let liveBlds = [blockFactory, bunkerUnit, activeRef, activeRefTwo, dryOldRef];
+        const dirGame: any = {
+            getCurrentTick: () => dirTick,
+            getPlayerData: () => ({ name: "sov", credits: 80, power: { total: 300, drain: 150, isLowPower: false }, startLocation: new Vector2(20, 20) }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                rel === "enemy" ? [] : [...liveBlds, soleMiner].filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: (id: number) => [...liveBlds, soleMiner].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [...liveBlds, soleMiner].find((u) => u.id === id),
+            mapApi: {
+                isVisibleTile: () => true,
+                getAllTilesResourceData: () => [{ tile: { rx: 20, ry: 30, z: 0 }, ore: 20, gems: 0 }],
+            },
+        };
+        const dirCtx: any = {
+            difficulty: "brutal",
+            game: dirGame,
+            player: {
+                name: "sov",
+                production: { getQueueData: () => ({ status: QueueStatus.OnHold, items: [] }) },
+                actions: { sellBuilding: (id: number) => { soldIds.push(id); liveBlds = liveBlds.filter((b) => b.id !== id); }, orderUnits: () => {} },
+            },
+        };
+        // Step A: Cash-stalled (`credits=80`, `QueueStatus.OnHold`) with 0 enemies -> sells idle bunker #30 first!
+        runAssetMicroDirector(dirCtx, () => {});
+        expect(soldIds).toContain(30);
+
+        // Step B: Still cash-stalled 42 ticks later with 2 Refineries (1 dry at 60,60; 1 active at 20,26) and only 1 Miner -> sells dry #32, keeps #31!
+        dirTick = 4242;
+        runAssetMicroDirector(dirCtx, () => {});
+        expect(soldIds).toContain(32);
+        expect(soldIds).not.toContain(31);
+
+        // Step C: Doomed building under rapid focus fire (`400 -> 45` HP = 11.2% HP) -> salvage-sold on final frame!
+        const doomedBunker: any = { id: 35, name: "NALASR", owner: "sov", hitPoints: 400, maxHitPoints: 400, tile: { rx: 22, ry: 22 }, rules: { name: "NALASR", type: ObjectType.Building } };
+        liveBlds.push(doomedBunker);
+        dirTick = 4290;
+        dirCtx.player.production.getQueueData = () => ({ status: QueueStatus.Idle, items: [] });
+        runAssetMicroDirector(dirCtx, () => {});
+        doomedBunker.hitPoints = 45;
+        dirTick = 4296;
+        runAssetMicroDirector(dirCtx, () => {});
+        expect(soldIds).toContain(35);
     });
 });

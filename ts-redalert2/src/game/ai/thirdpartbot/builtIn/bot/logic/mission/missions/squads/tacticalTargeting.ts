@@ -125,8 +125,16 @@ export function chooseTacticalTarget(
             score += 52;
         }
         if (remainingHealth <= (estimatedMaxHitPoints(target) ?? 100) * 0.35 && (!target.rules.harvester || !hasCombatVehicleThreat)) score += 35;
+        // Real-engine elevation advantage (`RangeHelper` + `LosHelper`):
+        // Shooting down from high ground (`attacker.z > target.z`) extends effective range & sight;
+        // targets up on a cliff (`target.z >= attacker.z + 2`) often block direct-fire LoS!
+        const attackerZ = attacker.tile?.z ?? 0;
+        const targetZ = target.tile?.z ?? 0;
+        const effectiveRange = attackerZ > targetZ && attacker.zone !== ZoneType.Air ? attack.range + 1.25 : attack.range;
+        if (attackerZ > targetZ) score += 14;
+        else if (targetZ >= attackerZ + 2 && attacker.zone !== ZoneType.Air && !attack.weapon.projectileRules?.arcing) score -= 32;
         // Never march past something we can shoot to chase a slightly higher value target.
-        score += distance <= attack.range ? 35 : -12 * (distance - attack.range);
+        score += distance <= effectiveRange ? 35 : -12 * (distance - effectiveRange);
         score -= distance * 1.5;
         if (committed > 0) score += 25;
         if (target.id === currentTargetId) score += 15;
@@ -170,7 +178,13 @@ export function getTacticalRetreatPoint(attacker: UnitData, targets: UnitData[],
         nearestDistance < (isBuildingThreat ? threatRange + 0.75 : ownWeapon.range - 0.5);
     const insideMinimumRange = ownWeapon && nearestDistance < (ownWeapon.weapon.minRange ?? 0);
     const fleeCrusher = !isBuildingThreat && Boolean(attacker.rules?.crushable) && Boolean(nearestThreat.rules?.crusher) && nearestDistance <= 2.5;
-    if (!injured && !canKite && !insideMinimumRange && !fleeCrusher) return null;
+    // Terrain Disadvantage Pull-Back: if an enemy tank/cannon on high ground (`z >= attacker.z + 2`) is shelling us
+    // while we sit in the low-ground kill zone, pull back 2-3 tiles to force them down off the cliff!
+    const underCliffDisadvantage =
+        !isBuildingThreat &&
+        (nearestThreat.tile?.z ?? 0) >= (attacker.tile?.z ?? 0) + 2 &&
+        nearestDistance >= threatRange - 1.5;
+    if (!injured && !canKite && !insideMinimumRange && !fleeCrusher && !underCliffDisadvantage) return null;
 
     // Integer tile destinations are stable across clients; the game still validates pathfinding.
     const dx = attacker.tile.rx - nearestThreat.tile.rx;

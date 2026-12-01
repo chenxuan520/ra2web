@@ -1,6 +1,6 @@
 import { sp } from "../../../strategy/params";
 import { GameApi, ObjectType, SpeedType, UnitData, Vector2, ZoneType } from "../../../../game-api";
-import { estimatedDefenseRange, getRememberedUnseenEnemyCounts, isArmedEnemyStructure, updateEnemyIntel } from "../../common/enemyIntel";
+import { estimatedDefenseRange, getEnemyMovementSummary, getRememberedUnseenEnemyCounts, isArmedEnemyStructure, isVectorHeadingToward, updateEnemyIntel } from "../../common/enemyIntel";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
@@ -84,6 +84,31 @@ export function shouldHoldTrickleAssault(
     const enemyRhinos = enemies.filter((e) => e.name === "HTNK" || e.name === "APOC").length;
     if (grizzlies > 0 && grizzlies === armorCount && enemyRhinos >= 3 && !hasSiege && airCount < 2 && armorCount < 6 && armorCount < enemyRhinos + 3) {
         return true;
+    }
+    // Dynamic Vector Ambush: ONLY when outnumbered (`armorCount < mainArmy.count`) AND backed by own static defense
+    // (`GTGCAN` / `TESLA` / `GAPILL` / `NALASR`), brace under our defensive umbrella as the enemy column approaches!
+    if (_game && _playerName && _game.getPlayers) {
+        const home = _game.getPlayerData(_playerName)?.startLocation;
+        const move = getEnemyMovementSummary(_game, _playerName);
+        if (home && move.mainArmy && move.mainArmy.count >= 4 && armorCount < move.mainArmy.count) {
+            const ownDefenses = _game.getVisibleUnits(_playerName, "self", (r) =>
+                ["GTGCAN", "TESLA", "ATESLA", "GAPILL", "NALASR"].includes(r.name),
+            ).length;
+            if (ownDefenses > 0) {
+                const check = isVectorHeadingToward(
+                    move.mainArmy.centroid,
+                    move.mainArmy.velocity.x,
+                    move.mainArmy.velocity.y,
+                    home,
+                    38,
+                    15,
+                    0.032,
+                );
+                if (check.approaching) {
+                    return true;
+                }
+            }
+        }
     }
     return false;
 }

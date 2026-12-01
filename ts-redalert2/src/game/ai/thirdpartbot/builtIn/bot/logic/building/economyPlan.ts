@@ -41,7 +41,7 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
             if (intruders.length >= sp(game, player.name, 'economy.secondRefineryIntruderCount')) return 0;
         }
         const curArmor = (s.own.MTNK ?? 0) + (s.own.HTNK ?? 0) + (s.own.MGTK ?? 0) + (s.own.APOC ?? 0) + (s.own.SREF ?? 0);
-        const thirdRefBoost = getBrutalThirdRefineryBoost(game, refineries, factories, s.harvesters, curArmor, s.credits, committed);
+        const thirdRefBoost = getBrutalThirdRefineryBoost(game, refineries, factories, s.harvesters, curArmor, s.credits, committed, player);
         if (thirdRefBoost !== undefined) return thirdRefBoost;
         const passiveRefineryBoom = isConfirmedPassiveOpponent(game, player) && s.harvesters >= refineries;
         return refineries < sp(game, player.name, 'economy.maxRefineries') && (passiveRefineryBoom || s.harvesters >= refineries * sp(game, player.name, 'economy.harvestersPerRefinery')) ? sp(game, player.name, 'economy.extraRefineryPriority') : 0;

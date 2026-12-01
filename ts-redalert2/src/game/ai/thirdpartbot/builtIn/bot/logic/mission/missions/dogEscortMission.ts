@@ -1,6 +1,6 @@
 import { sp } from "../../../strategy/params";
 import { isObservedLivingUnit } from "../../common/observedUnit";
-import { GameApi, ObjectType, OrderType, QueueType, UnitData, Vector2, ZoneType } from "../../../../game-api";
+import { GameApi, ObjectType, OrderType, QueueType, StanceType, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { MissionContext } from "../../common/context";
 import { DebugLogger } from "../../common/utils";
 import { Mission, noop, requestUnits } from "../mission";
@@ -57,7 +57,17 @@ export class DogEscortMission extends Mission {
                     pointOf(enemy).distanceTo(pointOf(dog)) <= (hunt ? sp(context.game, context.player.name, 'assault.dogBiteRange') : 1.75) &&
                     pointOf(enemy).distanceTo(pointOf(anchor)) <= (hunt ? sp(context.game, context.player.name, 'assault.dogLeash') : 4) && !claimed.has(enemy.id) &&
                     getCombatWeapon(dog, enemy, true, game) && this.safety.isSafeMove(dog, pointOf(enemy)))
-                    .sort((a, b) => pointOf(a).distanceTo(pointOf(dog)) - pointOf(b).distanceTo(pointOf(dog)) || a.id - b.id)[0];
+                    .sort((a, b) => {
+                        const threatValue = (inf: UnitData) => {
+                            if (["DESO", "YURI", "TANY", "SNIPE"].includes(inf.name)) return 120;
+                            if (["ENGINEER", "SENGINEER", "SPY", "IVAN", "TERROR", "CLEG"].includes(inf.name)) return 105;
+                            if (inf.name === "GGI" || (inf.stance as any) === StanceType.Deployed) return 65;
+                            return 25;
+                        };
+                        const scoreA = threatValue(a) - pointOf(a).distanceTo(pointOf(dog)) * 12;
+                        const scoreB = threatValue(b) - pointOf(b).distanceTo(pointOf(dog)) * 12;
+                        return scoreB - scoreA || a.id - b.id;
+                    })[0];
                 if (bite) {
                     if (hunt) claimed.add(bite.id);
                     this.submit(context, dog, BatchableAction.toTargetId(dog.id, OrderType.Attack, bite.id));

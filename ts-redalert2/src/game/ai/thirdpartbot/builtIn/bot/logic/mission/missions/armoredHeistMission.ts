@@ -6,6 +6,7 @@ import { BatchableAction } from "../actionBatcher";
 import { Mission, MissionAction, disbandMission, noop, releaseUnits, requestSpecificUnits, requestUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { estimatedDefenseRange, getKnownEnemyBuildings, isArmedEnemyStructure } from "../../common/enemyIntel";
+import { sampleBattlefieldAt } from "../../common/battlefieldField";
 import { findBaseThreat } from "./strategicTargets";
 import { getCombatWeapon } from "./squads/tacticalTargeting";
 import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
@@ -28,13 +29,86 @@ export function clearHoldingHeistBunker(game: GameApi, playerName: string): void
 }
 
 /**
- * Hold a pre-built `GAPILL` / `NALASR` at `QueueStatus.Ready` in pocket while our Heist Engineer
- * is seconds away from capturing an enemy base structure so we can slam it onto the enemy's Refinery!
+ * Hold a pre-built `GAPILL` / `NALASR` at `QueueStatus.Ready` in pocket (`手里捏地堡` at 0 power drain!):
+ * - Immediately releases (`returns false`) the instant ANY enemy Engineer, Transport (`FV`/`HTK`), Spider,
+ *   or Raider enters within 20 tiles of our own ConYard / Factory / Refinery so `QueueController` slams it down in 0 ticks!
+ * - Holds (`returns true`) during offensive Heist runs OR during peacetime (`owned === 0` placed bunkers)
+ *   so we always keep 1 instant-cast anti-heist / offensive-slam bunker ready in hand!
  */
 export function isHoldingHeistBunker(game: GameApi, playerName: string, buildingName: string): boolean {
     if (buildingName !== "GAPILL" && buildingName !== "NALASR") return false;
+
+    const anchors = game
+        .getVisibleUnits(playerName, "self", (r) => r.constructionYard || r.weaponsFactory || r.refinery)
+        .map((id) => game.getUnitData?.(id) ?? game.getGameObjectData?.(id))
+        .filter((u): u is UnitData => !!u && !!u.tile);
+
+    const hasHomeIntruder = game
+        .getVisibleUnits(playerName, "enemy", (r) => r.isSelectableCombatant && !r.harvester)
+        .some((id) => {
+            const e = game.getUnitData?.(id);
+            if (!e?.tile) return false;
+            return anchors.some((a) => (e.tile.rx - a.tile.rx) ** 2 + (e.tile.ry - a.tile.ry) ** 2 <= 26 * 26);
+        });
+
+    // Home base under attack/heist -> release any held Ready bunker immediately for 0-tick body-block / anti-heist slam!
+    if (hasHomeIntruder) return false;
+
     const until = activeHeistHoldUntil.get(game)?.get(playerName) ?? 0;
     return game.getCurrentTick() < until;
+}
+
+/**
+ * Pro Anti-Heist Reflex (`秒拍口袋地堡 + 工程师贴脸秒收基地车防偷`):
+ * If an enemy Engineer (`ENGINEER` / `SENGINEER`) gets within 5.5 tiles of our Construction Yard
+ * without a friendly Pillbox/Sentry Gun or Dog right on top of it, pack the ConYard (`OrderType.Move`)
+ * into an un-capturable MCV and order nearby units to eliminate the Engineer!
+ */
+export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: DebugLogger): void {
+    const { game, player } = context;
+    const conyardIds = game.getVisibleUnits(player.name, "self", (r) => r.constructionYard);
+    if (conyardIds.length === 0) return;
+
+    const enemyEngineers = game
+        .getVisibleUnits(player.name, "enemy", (r) => r.name === "ENGINEER" || r.name === "SENGINEER")
+        .map((id) => game.getUnitData(id))
+        .filter((e): e is UnitData => isObservedLivingUnit(e) && !!e.tile);
+    if (enemyEngineers.length === 0) return;
+
+    const ownBunkersAndDogs = game
+        .getVisibleUnits(player.name, "self", (r) =>
+            ["GAPILL", "NALASR", "DOG", "ADOG"].includes(r.name),
+        )
+        .map((id) => game.getUnitData(id))
+        .filter((u): u is UnitData => !!u && !!u.tile && u.hitPoints > 0);
+
+    const factories = game
+        .getVisibleUnits(player.name, "self", (r) => r.weaponsFactory)
+        .map((id) => game.getUnitData(id))
+        .filter((u): u is UnitData => !!u && !!u.tile);
+
+    for (const cyId of conyardIds) {
+        const cy = game.getUnitData(cyId);
+        if (!cy?.tile) continue;
+        const cyCenter = new Vector2(cy.tile.rx + 1.5, cy.tile.ry + 1.5);
+
+        const closingEngineer = enemyEngineers.find((eng) => posOf(eng).distanceTo(cyCenter) <= 5.8);
+        if (!closingEngineer) continue;
+
+        // Check if an already-placed Pillbox/Sentry Gun or adjacent Dog has this Engineer covered
+        const coveredByDefense = ownBunkersAndDogs.some((g) => {
+            const maxR = g.name === "DOG" || g.name === "ADOG" ? 3.5 : 6.0;
+            return posOf(g).distanceTo(posOf(closingEngineer)) <= maxR;
+        });
+        if (coveredByDefense) continue;
+
+        // Pack the ConYard (`OrderType.Move` -> `UndeployIntoTask`) toward our War Factory so the Engineer cannot capture it!
+        const retreatTarget = factories[0]
+            ? posOf(factories[0])
+            : cyCenter.clone().add(cyCenter.clone().sub(posOf(closingEngineer)));
+        player.actions.orderUnits([cy.id], OrderType.Move, Math.round(retreatTarget.x), Math.round(retreatTarget.y));
+        logger?.(`Anti-Heist Reflex: packing ConYard #${cy.id} to dodge enemy ${closingEngineer.name} #${closingEngineer.id}!`);
+    }
 }
 
 /**
@@ -296,6 +370,8 @@ export function planArmoredHeist(
                 const routePts = [new Vector2(wp1.rx, wp1.ry), new Vector2(wp2.rx, wp2.ry)];
                 let threatPenalty = 0;
                 for (const rp of routePts) {
+                    const field = sampleBattlefieldAt(game, playerName, rp.x, rp.y);
+                    threatPenalty += field.enemyThreat * 1.1 + field.enemyMomentum * 1.8;
                     if (avoidBattlePoint) {
                         const dBattle = rp.distanceTo(avoidBattlePoint);
                         if (dBattle < 18) threatPenalty += (18 - dBattle) * 10;

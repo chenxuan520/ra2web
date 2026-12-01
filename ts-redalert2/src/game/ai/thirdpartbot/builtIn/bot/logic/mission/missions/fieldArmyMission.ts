@@ -288,7 +288,7 @@ export class FieldArmyMission extends Mission {
             ? getBrutalEffectiveGiFloor(armor.length, sp(game, player.name, 'defense.freeGiReserveCount'))
             : sp(game, player.name, 'defense.freeGiReserveCount');
         const free = game.getVisibleUnits(player.name, "self", rules => rules.isSelectableCombatant && !rules.harvester &&
-            !["DESO", "DOG", "ADOG", "TERROR", "BEAG", "ORCA"].includes(rules.name) &&
+            !["DESO", "DOG", "ADOG", "TERROR", "DRON", "BEAG", "ORCA"].includes(rules.name) &&
             (rules.name !== "E1" || (s.own.E1 ?? 0) > giReserveFloor) &&
             (rules.name !== "E2" || (!mobileRoles && (s.own.E2 ?? 0) > conscripts.reserve)))
             .filter(id => !assigned.has(id));

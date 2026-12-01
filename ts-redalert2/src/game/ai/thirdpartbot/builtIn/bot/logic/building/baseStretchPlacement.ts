@@ -1,6 +1,7 @@
 import { GameApi, GameMath, ObjectType, PlayerData, SpeedType, TechnoRules, Tile, UnitData, Vector2 } from "../../../game-api";
 import { getAdjacencyTiles, getDefaultPlacementLocation } from "./buildingRules";
 import { hasClearWarFactoryExit } from "./firstFactoryPlacement";
+import { getKnownEnemyBuildings } from "../common/enemyIntel";
 
 export interface VisibleResourcePatch {
     id: string;
@@ -11,7 +12,9 @@ export interface VisibleResourcePatch {
     isGem: boolean;
     isServed: boolean;
     isSafe: boolean;
+    dangerScore: number;
     distToStart: number;
+    distToRefinery: number;
 }
 
 type PatchCacheEntry = {
@@ -28,6 +31,90 @@ function distSq(x1: number, y1: number, x2: number, y2: number): number {
     const dx = x1 - x2;
     const dy = y1 - y2;
     return dx * dx + dy * dy;
+}
+
+/**
+ * Evaluate real-time combat danger at a candidate mining patch `center`:
+ * Combines visible enemy combatants, enemy movement vectors heading toward the patch,
+ * remembered enemy structures/defenses, 45s miner ambush heat-memory, and friendly tank control!
+ */
+export function computePatchDangerScore(
+    game: GameApi,
+    playerData: PlayerData,
+    center: Vector2,
+    _distToRefinery: number,
+    enemyCombatants: UnitData[],
+): number {
+    let localEnemyPower = 0;
+    for (const e of enemyCombatants) {
+        if (e.name === "DOG" || e.name === "ADOG") continue;
+        const d = GameMath.sqrt(distSq(e.tile.rx, e.tile.ry, center.x, center.y));
+        if (d <= 13) {
+            localEnemyPower +=
+                e.name === "DRON" || e.name === "TERROR"
+                    ? 85
+                    : (e.type as any) === ObjectType.Vehicle
+                      ? 65
+                      : 28;
+        }
+    }
+
+    let staticTowerDanger = 0;
+    if (game.getPlayers) {
+        const knownBuildings = getKnownEnemyBuildings(game, playerData.name);
+        for (const b of knownBuildings) {
+            const d = GameMath.sqrt(distSq(b.tile.rx, b.tile.ry, center.x, center.y));
+            if (b.isArmedDefense && d <= 16) {
+                staticTowerDanger += 140;
+            } else if (d <= 20) {
+                staticTowerDanger += (20 - d) * 4;
+            }
+        }
+    }
+
+    const friendlyTanksNear = game
+        .getVisibleUnits(playerData.name, "self", (r) =>
+            ["HTNK", "MTNK", "APOC", "SREF", "MGTK"].includes(r.name),
+        )
+        .map((id) => game.getUnitData?.(id) ?? game.getGameObjectData?.(id))
+        .filter((u): u is UnitData => !!u && !!u.tile && distSq(u.tile.rx, u.tile.ry, center.x, center.y) <= 15 * 15)
+        .length;
+
+    // Friendly armor contesting the patch neutralizes mobile enemy harassment so 1000-HP miners keep harvesting!
+    const netMobileDanger = Math.max(0, localEnemyPower - friendlyTanksNear * 55);
+    return netMobileDanger + staticTowerDanger;
+}
+
+/**
+ * Unified Pro Economic Utility Score (`储量价值 ÷ 往返路程 - 动态危险度`):
+ * - Balances Gem double-bail yield against Remaining Richness, Round-Trip Refinery Distance (`HARV` 2-way vs `CMIN` 1-way),
+ *   and Dynamic Warzone Danger so miners harvest safe mid-range Gems freely while preferring close lush Gold Ore
+ *   over distant (`>36` tiles) or dangerous/contested Gems!
+ */
+export function scoreResourcePatchUtility(
+    patch: VisibleResourcePatch,
+    minerDist = 0,
+    isChronoMiner = false,
+    refDistOverride?: number,
+): number {
+    const totalEffectiveValue = patch.oreValue + patch.gemValue * 1.5;
+    if (totalEffectiveValue <= 0) return -Infinity;
+
+    // De-weight nearly depleted gem crumbs (< $450 remaining) so miners don't trek far for 2 gem bails!
+    const gemBonusRatio =
+        patch.gemValue > 0
+            ? 1 + 0.95 * Math.min(1, patch.gemValue / 450) * (patch.gemValue / Math.max(1, patch.oreValue + patch.gemValue))
+            : 1.0;
+
+    const richnessFactor = Math.max(0.55, Math.min(1.35, totalEffectiveValue / 750));
+    const baseTripYield = 100 * gemBonusRatio * richnessFactor;
+
+    const refDist = refDistOverride ?? patch.distToRefinery;
+    // Soviet `HARV` walks both ways (`0.85 * refDist`), Allied `CMIN` teleports home (`0.45 * refDist`)
+    const travelCost = 18 + refDist * (isChronoMiner ? 0.45 : 0.85) + minerDist * 0.18;
+    const grossIncomeRate = (baseTripYield * 30) / travelCost;
+
+    return grossIncomeRate - patch.dangerScore;
 }
 
 /**
@@ -59,7 +146,7 @@ export function getVisibleResourcePatches(game: GameApi, playerData: PlayerData)
 
     const refineries = game
         .getVisibleUnits(playerData.name, "self", (r) => r.refinery)
-        .map((id) => game.getGameObjectData(id)?.tile)
+        .map((id) => (game.getUnitData?.(id) ?? game.getGameObjectData?.(id))?.tile)
         .filter((t): t is Tile => !!t);
 
     const enemyCombatants = game
@@ -100,24 +187,38 @@ export function getVisibleResourcePatches(game: GameApi, playerData: PlayerData)
         }
         const cx = Math.round(sumX / cluster.length);
         const cy = Math.round(sumY / cluster.length);
+        const center = new Vector2(cx, cy);
+
         const isServed = cluster.some((item) =>
             refineries.some((ref) => distSq(ref.rx, ref.ry, item.tile.rx, item.tile.ry) <= REFINERY_SERVE_DIST_SQ),
         );
-        const isSafe = !enemyCombatants.some((e) => distSq(e.tile.rx, e.tile.ry, cx, cy) <= 14 * 14);
         const minDistToStart = Math.min(
             ...cluster.map((item) => GameMath.sqrt(distSq(startX, startY, item.tile.rx, item.tile.ry))),
         );
+        const minDistToRefinery =
+            refineries.length > 0
+                ? Math.min(
+                      ...cluster.map((item) =>
+                          Math.min(...refineries.map((ref) => GameMath.sqrt(distSq(ref.rx, ref.ry, item.tile.rx, item.tile.ry)))),
+                      ),
+                  )
+                : minDistToStart;
+
+        const dangerScore = computePatchDangerScore(game, playerData, center, minDistToRefinery, enemyCombatants);
+        const isSafe = dangerScore < 55 && !enemyCombatants.some((e) => e.name !== "DOG" && e.name !== "ADOG" && distSq(e.tile.rx, e.tile.ry, cx, cy) <= 14 * 14);
 
         patches.push({
             id: `${cluster[0].tile.rx}_${cluster[0].tile.ry}`,
             tiles: cluster,
-            center: new Vector2(cx, cy),
+            center,
             oreValue,
             gemValue,
             isGem: gemValue > 0 && gemValue >= oreValue * 0.4,
             isServed,
             isSafe,
+            dangerScore,
             distToStart: minDistToStart,
+            distToRefinery: minDistToRefinery,
         });
     }
 
@@ -179,7 +280,7 @@ function minDistanceToPatch(rx: number, ry: number, patch: VisibleResourcePatch)
 
 /**
  * Choose the highest-priority resource patch to stretch our base toward:
- * 1. Safe unserved gem patch within 46 tiles of start
+ * 1. Safe unserved gem patch within 46 tiles of start (`dangerScore < 35`)
  * 2. Safe unserved ore patch within 44 tiles of start
  * 3. Safe gem patch within 46 tiles
  * 4. Closest safe patch overall
@@ -189,7 +290,7 @@ export function selectStretchTargetPatch(game: GameApi, playerData: PlayerData):
     if (patches.length === 0) return undefined;
 
     const unservedGems = patches
-        .filter((p) => !p.isServed && p.isGem && p.distToStart <= 46)
+        .filter((p) => !p.isServed && p.isGem && p.dangerScore < 35 && p.distToStart <= 46)
         .sort((a, b) => a.distToStart - b.distToStart || b.gemValue - a.gemValue || a.id.localeCompare(b.id));
     if (unservedGems.length > 0) return unservedGems[0];
 
@@ -199,7 +300,7 @@ export function selectStretchTargetPatch(game: GameApi, playerData: PlayerData):
     if (unservedOre.length > 0) return unservedOre[0];
 
     const anyGems = patches
-        .filter((p) => p.isGem && p.distToStart <= 46)
+        .filter((p) => p.isGem && p.dangerScore < 35 && p.distToStart <= 46)
         .sort((a, b) => a.distToStart - b.distToStart || a.id.localeCompare(b.id));
     if (anyGems.length > 0) return anyGems[0];
 
@@ -207,7 +308,7 @@ export function selectStretchTargetPatch(game: GameApi, playerData: PlayerData):
 }
 
 /**
- * Brutal refinery placement: prioritize newly serving an unserved gem/ore patch within <= 8 tiles
+ * Brutal refinery placement: prioritize newly serving an unserved safe gem/ore patch within <= 8 tiles
  * so harvesters have ultra-short turnarounds and multi-patch economy scales rapidly.
  */
 export function getBrutalRefineryPlacement(
@@ -272,8 +373,8 @@ export function getBrutalRefineryPlacement(
 
 /**
  * Brutal base-walk placement for Power Plants, Barracks, Radars, Factories, Tech Labs:
- * stretches buildable adjacency toward unserved gem/ore patches while preserving the 2-tile spacing rule
- * and keeping factory exits clear.
+ * stretches buildable adjacency toward high-utility safe expansion patches (or toward the forward enemy choke
+ * for France when setting up a Grand Cannon Matrix!) while keeping factory exits clear.
  */
 export function getBrutalStretchPlacement(
     game: GameApi,

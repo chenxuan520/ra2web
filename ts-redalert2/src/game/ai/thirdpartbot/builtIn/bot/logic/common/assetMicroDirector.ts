@@ -1,0 +1,250 @@
+import { GameApi, ObjectType, OrderType, QueueStatus, QueueType, UnitData } from "../../../game-api";
+import { SupabotContext } from "./context";
+import { DebugLogger } from "./utils";
+import { defendOwnConYardAgainstHeist } from "../mission/missions/armoredHeistMission";
+import { getVisibleResourcePatches } from "../building/baseStretchPlacement";
+import { markPocketBunkerConsumed } from "./utilityEngine";
+
+type BuildingDamageRecord = { hp: number; recentLoss: number; tick: number };
+const buildingHpByGame = new WeakMap<GameApi, Map<string, Map<number, BuildingDamageRecord>>>();
+const lastDirectorSaleTick = new WeakMap<GameApi, Map<string, number>>();
+
+function getLastSaleTick(game: GameApi, playerName: string): number {
+    return lastDirectorSaleTick.get(game)?.get(playerName) ?? -Infinity;
+}
+
+function recordSaleTick(game: GameApi, playerName: string, tick: number): void {
+    let byPlayer = lastDirectorSaleTick.get(game);
+    if (!byPlayer) {
+        byPlayer = new Map();
+        lastDirectorSaleTick.set(game, byPlayer);
+    }
+    byPlayer.set(playerName, tick);
+}
+
+function updateBuildingDamageWatch(
+    game: GameApi,
+    playerName: string,
+    buildings: UnitData[],
+): Map<number, BuildingDamageRecord> {
+    let byPlayer = buildingHpByGame.get(game);
+    if (!byPlayer) {
+        byPlayer = new Map();
+        buildingHpByGame.set(game, byPlayer);
+    }
+    let state = byPlayer.get(playerName);
+    const tick = game.getCurrentTick();
+    if (!state) {
+        state = new Map();
+        byPlayer.set(playerName, state);
+    }
+    const liveIds = new Set(buildings.map((b) => b.id));
+    for (const id of state.keys()) {
+        if (!liveIds.has(id)) state.delete(id);
+    }
+    for (const b of buildings) {
+        const prev = state.get(b.id);
+        if (!prev || tick < prev.tick) {
+            state.set(b.id, { hp: b.hitPoints, recentLoss: 0, tick });
+            continue;
+        }
+        const deltaLoss = Math.max(0, prev.hp - b.hitPoints);
+        const decayedLoss = prev.recentLoss * 0.55 + deltaLoss;
+        state.set(b.id, { hp: b.hitPoints, recentLoss: decayedLoss, tick });
+    }
+    return state;
+}
+
+/**
+ * Unified Pro Asset, Liquidity & Tactical Building Micro Director (`assetMicroDirector.ts`):
+ *
+ * 1. **Anti-Heist ConYard Pack-Dodge (`秒收基地车防工程师`)**:
+ *    Packs an uncovered ConYard into an un-capturable MCV if an enemy Engineer closes within 5.8 tiles.
+ * 2. **Doomed-Building Last-Frame Salvage (`残血建筑临死秒卖 —— 防送敌军星级 + 秒回款 + 刷步兵挡炮`)**:
+ *    Sells doomed buildings (`<= 16%` HP under rapid focus fire — including body-block bunkers that just soaked
+ *    340 HP of tank shells!) to deny enemy veterancy XP, refund cash, and spawn free crew infantry!
+ * 3. **Cash-Stall Asset Liquidation (`卡钱秒卖闲置地堡 / 冗余枯竭矿场 / 重复建筑盘活产线`)**:
+ *    When cash-stalled (`credits < 260` with paused/starved production queues):
+ *    - Sells idle peacetime `GAPILL`/`NALASR` bunkers (`> 30` tiles from any enemy),
+ *    - Sells redundant or ore-depleted extra Refineries (`when refineries >= 2` and either `harvesters < refineries`
+ *      or a back-corner Refinery sits `> 18` tiles from all remaining ore while another Refinery serves active ore!),
+ *    - Sells duplicate captured Barracks/Radars (`count >= 2`).
+ * 4. **Emergency Combat Blackout Triage (`交战断电秒卖非核心高耗电建筑保巨炮/磁暴塔在线`)**:
+ *    Brings offline `GTGCAN`/`TESLA`/`ATESLA` back online immediately during base defense when broke.
+ * 5. **War Factory Exit Lane Anti-Jam (`重工门口自动清障`)**:
+ *    Scatters idle vehicles blocking active War Factory exit tiles so tanks/harvesters roll out with zero delay.
+ */
+export function runAssetMicroDirector(context: SupabotContext, logger: DebugLogger): void {
+    if (context.difficulty !== "brutal") return;
+    const { game, player } = context;
+    const tick = game.getCurrentTick();
+    if (tick % 6 !== 0) return;
+
+    // 1. ConYard Pack-Dodge vs closing enemy Engineers
+    defendOwnConYardAgainstHeist(context, logger);
+
+    const playerData = game.getPlayerData(player.name);
+    const sellBuilding = player.actions.sellBuilding?.bind(player.actions);
+
+    const ownBuildings = game
+        .getVisibleUnits(player.name, "self", (r) => r.type === ObjectType.Building)
+        .map((id) => game.getUnitData(id))
+        .filter((b): b is UnitData => !!b && !!b.tile && b.hitPoints > 0);
+
+    if (ownBuildings.length === 0) return;
+
+    const dmgWatch = updateBuildingDamageWatch(game, player.name, ownBuildings);
+
+    const visibleEnemies = game
+        .getVisibleUnits(player.name, "enemy", (r) => r.isSelectableCombatant && !r.harvester)
+        .map((id) => game.getUnitData(id))
+        .filter((e): e is UnitData => !!e && !!e.tile);
+
+    const counts: Record<string, number> = {};
+    for (const b of ownBuildings) {
+        counts[b.name] = (counts[b.name] ?? 0) + 1;
+    }
+    const refineries = ownBuildings.filter((b) => b.rules.refinery);
+    const factories = ownBuildings.filter((b) => b.rules.weaponsFactory);
+    const harvesters = game.getVisibleUnits(player.name, "self", (r) => r.harvester).length;
+
+    if (sellBuilding && tick - getLastSaleTick(game, player.name) >= 36) {
+        // 2. Doomed Tactical Bunker Last-Frame Salvage (`拍地堡挡炮吸完伤害剩 <=16% 血时秒卖回半价 + 刷步兵再挡一炮`)
+        // (Core $2000 Factories/Refineries use wrench repair instead so recoverable buildings are never prematurely sold!)
+        for (const b of ownBuildings) {
+            if (b.name !== "GAPILL" && b.name !== "NALASR") continue;
+            const rec = dmgWatch.get(b.id);
+            if (!rec || b.maxHitPoints <= 0) continue;
+
+            const hpRatio = b.hitPoints / b.maxHitPoints;
+            const rapidFocusFire = rec.recentLoss >= b.maxHitPoints * 0.05;
+            if (hpRatio > 0.16 || !rapidFocusFire) continue;
+
+            markPocketBunkerConsumed(game, player.name);
+            sellBuilding(b.id);
+            recordSaleTick(game, player.name, tick);
+            logger(
+                `AssetMicro: salvage-sold body-block ${b.name} #${b.id} at ${Math.round(hpRatio * 100)}% HP (denies enemy vet XP + refunds cash + spawns crew)`,
+            );
+            return;
+        }
+
+        const vehQ = player.production.getQueueData(QueueType.Vehicles);
+        const structQ = player.production.getQueueData(QueueType.Structures);
+        const isQueueCashStalled =
+            (playerData.credits < 260 &&
+                (vehQ.status === QueueStatus.OnHold || structQ.status === QueueStatus.OnHold)) ||
+            (harvesters === 0 && playerData.credits < 800);
+
+        // 3A. Duplicate Captured Auxiliary Buildings (`2+` same-side Barracks or Radars)
+        if (playerData.credits < 600) {
+            const dupAux = ownBuildings.find(
+                (b) =>
+                    ["GAPILE", "NAHAND", "AMRADR", "NARADR", "GADEPT", "NADEPT"].includes(b.name) &&
+                    (counts[b.name] ?? 0) >= 2,
+            );
+            if (dupAux) {
+                sellBuilding(dupAux.id);
+                recordSaleTick(game, player.name, tick);
+                logger(`AssetMicro: sold duplicate ${dupAux.name} #${dupAux.id} to free power & cash`);
+                return;
+            }
+        }
+
+        // 3B. Cash-Stall Liquidation: Sell Idle Bunkers OR Redundant/Dry Extra Refineries (`卡钱卖地堡 / 卖冗余矿场`)!
+        if (isQueueCashStalled && tick >= 3300) {
+            // Priority 1: Sell an idle peacetime `GAPILL` / `NALASR` (`> 30` tiles from any enemy, not screening GTGCAN)
+            const hasGrandCannon = (counts.GTGCAN ?? 0) > 0;
+            const idleBunker = ownBuildings.find((b) => {
+                if (b.name !== "GAPILL" && b.name !== "NALASR") return false;
+                if (hasGrandCannon && (counts[b.name] ?? 0) <= 1) return false;
+                const anyEnemyNear = visibleEnemies.some(
+                    (e) => (e.tile.rx - b.tile.rx) ** 2 + (e.tile.ry - b.tile.ry) ** 2 <= 30 * 30,
+                );
+                return !anyEnemyNear;
+            });
+            if (idleBunker) {
+                markPocketBunkerConsumed(game, player.name);
+                sellBuilding(idleBunker.id);
+                recordSaleTick(game, player.name, tick);
+                logger(`AssetMicro: cash-stall sold idle ${idleBunker.name} #${idleBunker.id} to unfreeze production!`);
+                return;
+            }
+
+            // Priority 2: Sell a Redundant or Ore-Exhausted Extra Refinery (`refineries >= 2`, never selling our last!)
+            // Safe when:
+            //   (a) We have excess Refineries relative to active Harvesters (`refineries >= 2 && harvesters <= refineries - 1`,
+            //       or `refineries >= 3 && harvesters <= 4` — e.g. already collected the free Harvester!), OR
+            //   (b) We have `>= 2` Refineries and one old Refinery is completely dry (`> 18` tiles from all visible ore)
+            //       while at least one other Refinery sits close (`<= 14` tiles) to active ore!
+            if (refineries.length >= 2) {
+                const patches = getVisibleResourcePatches(game, playerData);
+                const minOreDist = (ref: UnitData) => {
+                    if (patches.length === 0) return 0;
+                    return Math.min(
+                        ...patches.map((p) =>
+                            Math.hypot(p.center.x - ref.tile.rx, p.center.y - ref.tile.ry),
+                        ),
+                    );
+                };
+
+                const refsWithDist = refineries
+                    .map((r) => ({ ref: r, oreDist: minOreDist(r) }))
+                    .sort((a, b) => b.oreDist - a.oreDist || b.ref.id - a.ref.id);
+
+                const worst = refsWithDist[0];
+                const best = refsWithDist[refsWithDist.length - 1];
+                // Never drop from 2 Refineries down to 1 (which would revoke dual-refinery 2nd War Factory & Radar unlocks)
+                // unless we have 0 Harvesters left and need emergency survival cash!
+                const canSellThirdPlusRef =
+                    refineries.length >= 3 && (harvesters <= 3 || (worst.oreDist > 18 && best.oreDist <= 13));
+                const emergencyZeroMinerSell = refineries.length >= 2 && harvesters === 0;
+
+                // Ensure no harvester is within 4 tiles actively unloading into `worst.ref` right this frame!
+                const minerDockingOnWorst = game
+                    .getVisibleUnits(player.name, "self", (r) => r.harvester)
+                    .some((id) => {
+                        const m = game.getUnitData(id);
+                        return (
+                            !!m?.tile &&
+                            (m.tile.rx - worst.ref.tile.rx) ** 2 + (m.tile.ry - worst.ref.tile.ry) ** 2 <= 20
+                        );
+                    });
+
+                if ((canSellThirdPlusRef || emergencyZeroMinerSell) && !minerDockingOnWorst) {
+                    sellBuilding(worst.ref.id);
+                    recordSaleTick(game, player.name, tick);
+                    logger(
+                        `AssetMicro: cash-stall sold redundant/dry ${worst.ref.name} #${worst.ref.id} (oreDist=${Math.round(worst.oreDist)}, refs=${refineries.length}, miners=${harvesters})!`,
+                    );
+                    return;
+                }
+            }
+        }
+
+        // 4. Emergency Combat Blackout Triage (`交战断电秒卖非核心高耗电建筑保巨炮/磁暴线圈在线`)
+        const hasOfflinePoweredTower =
+            Boolean(playerData.power?.isLowPower) &&
+            ((counts.GTGCAN ?? 0) > 0 || (counts.TESLA ?? 0) > 0 || (counts.ATESLA ?? 0) > 0);
+        const baseUnderActiveAttack = visibleEnemies.some((e) =>
+            ownBuildings.some((b) => (e.tile.rx - b.tile.rx) ** 2 + (e.tile.ry - b.tile.ry) ** 2 <= 20 * 20),
+        );
+        if (hasOfflinePoweredTower && baseUnderActiveAttack && playerData.credits < 260) {
+            const powerBuildingInProgress =
+                structQ.items.length > 0 && (structQ.items[0].rules.power ?? 0) > 0 && playerData.credits >= 180;
+            if (!powerBuildingInProgress) {
+                const highDrainAux = ownBuildings.find((b) =>
+                    ["NATECH", "GATECH", "NARADR", "AMRADR"].includes(b.name),
+                );
+                if (highDrainAux) {
+                    sellBuilding(highDrainAux.id);
+                    recordSaleTick(game, player.name, tick);
+                    logger(
+                        `AssetMicro: emergency blackout sale of ${highDrainAux.name} #${highDrainAux.id} to bring powered defenses online!`,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}

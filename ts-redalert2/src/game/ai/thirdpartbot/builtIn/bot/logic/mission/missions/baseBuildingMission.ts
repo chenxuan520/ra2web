@@ -12,6 +12,7 @@ import { queueTypeToName } from "../../building/queueController";
 import { getGrandCannonPlacement, getStrategicBuildingPriority } from "../../building/strategicBuildings";
 import { getCompactFirstFactoryPlacement } from "../../building/firstFactoryPlacement";
 import { getEconomyBuildingPriority } from "../../building/economyPlan";
+import { selectAntiHeistBunkerSlamTile, selectOptimalDefenseMatrixTile } from "../../common/utilityEngine";
 
 // Legacy mission encompassing the old "build queue" logic.
 export class BaseBuildingMission extends Mission {
@@ -118,7 +119,18 @@ export class BaseBuildingMission extends Mission {
         difficulty?: "normal" | "brutal",
     ): { rx: number; ry: number } | undefined {
         if (difficulty === "brutal" && objectReady.name === "GTGCAN") {
-            return getGrandCannonPlacement(game, playerData, objectReady);
+            return selectOptimalDefenseMatrixTile(game, playerData, objectReady) ?? getGrandCannonPlacement(game, playerData, objectReady);
+        }
+        if (difficulty === "brutal" && (objectReady.name === "GAPILL" || objectReady.name === "NALASR")) {
+            const antiHeistTile = selectAntiHeistBunkerSlamTile(game, playerData, objectReady);
+            if (antiHeistTile) return antiHeistTile;
+            if (
+                objectReady.name === "GAPILL" &&
+                game.getVisibleUnits(playerData.name, "self", (r) => r.name === "GTGCAN").length > 0
+            ) {
+                const screenSite = selectOptimalDefenseMatrixTile(game, playerData, objectReady);
+                if (screenSite) return screenSite;
+            }
         }
         if (BUILDING_NAME_TO_RULES.has(objectReady.name)) {
             let logic = BUILDING_NAME_TO_RULES.get(objectReady.name)!;

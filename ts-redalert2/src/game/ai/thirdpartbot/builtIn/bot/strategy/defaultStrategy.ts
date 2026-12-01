@@ -12,6 +12,7 @@ import { SneakCaptureMissionFactory } from "../logic/mission/missions/sneakCaptu
 import { ArmoredHeistMissionFactory } from "../logic/mission/missions/armoredHeistMission";
 import { MinerEscortMission } from "../logic/mission/missions/minerEscortMission";
 import { MultiProngMissionFactory } from "../logic/mission/missions/multiProngMission";
+import { McvRelocateMissionFactory } from "../logic/mission/missions/mcvRelocateMission";
 import { ensureBaseReserve } from "../logic/mission/missions/baseReserveMission";
 import { ensureInfantryHome } from "../logic/mission/missions/infantryHomeMission";
 import { MinerDefence } from "../logic/mission/missions/minerDefence";
@@ -25,6 +26,7 @@ import { ensureAirStrikeWing } from "../logic/mission/missions/airStrikeMission"
 import { ensureTerrorDrone } from "../logic/mission/missions/terrorDroneMission";
 import { ensureVehicleRepair } from "../logic/mission/missions/vehicleRepairMission";
 import { updateEnemyIntel } from "../logic/common/enemyIntel";
+import { runAssetMicroDirector } from "../logic/common/assetMicroDirector";
 import { SupabotContext } from "../logic/common/context";
 import { MissionController } from "../logic/mission/missionController";
 import { DebugLogger } from "../logic/common/utils";
@@ -123,6 +125,7 @@ export class DefaultStrategy implements Strategy {
     private sneakCaptureFactory = new SneakCaptureMissionFactory();
     private armoredHeistFactory = new ArmoredHeistMissionFactory();
     private multiProngFactory = new MultiProngMissionFactory();
+    private mcvRelocateFactory = new McvRelocateMissionFactory();
     private minerEscort?: MinerEscortMission;
     private minerDefence = new MinerDefence();
     private fieldArmy?: FieldArmyMission;
@@ -133,6 +136,7 @@ export class DefaultStrategy implements Strategy {
     onAiUpdate(context: SupabotContext, missionController: MissionController, logger: DebugLogger) {
         if (context.difficulty === "brutal") {
             updateEnemyIntel(context.game, context.player.name);
+            runAssetMicroDirector(context, logger);
         }
         this.paraDropSupport.onAiUpdate(context);
         this.superWeaponSupport.onAiUpdate(context);
@@ -165,6 +169,7 @@ export class DefaultStrategy implements Strategy {
             }
             this.multiProngFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
             this.fieldHarassment.maybeCreateMissions(context, missionController, logger, [this.fieldArmy]);
+            this.mcvRelocateFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
         } else if (composition) {
             this.attackFactory.maybeCreateMissions(context, missionController, logger, composition);
         }

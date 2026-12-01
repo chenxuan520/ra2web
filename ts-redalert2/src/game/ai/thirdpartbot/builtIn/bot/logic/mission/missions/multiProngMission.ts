@@ -6,7 +6,8 @@ import { BatchableAction } from "../actionBatcher";
 import { Mission, MissionAction, disbandMission, noop, requestSpecificUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
-import { estimatedDefenseRange, getKnownEnemyBuildings, isArmedEnemyStructure } from "../../common/enemyIntel";
+import { estimatedDefenseRange, getEnemyMovementSummary, getKnownEnemyBuildings, isArmedEnemyStructure, isVectorHeadingToward } from "../../common/enemyIntel";
+import { evaluateCorridorPotential, sampleBattlefieldAt } from "../../common/battlefieldField";
 import { findBaseThreat } from "./strategicTargets";
 import { getCombatWeapon, isFiringBurst } from "./squads/tacticalTargeting";
 import { ArmoredHeistMission } from "./armoredHeistMission";
@@ -44,20 +45,12 @@ function canTrackReach(game: GameApi, from: Tile, to: Tile): boolean {
 export type MultiProngMode = "feint" | "pincer";
 
 /**
- * Pro Multi-Prong & Feint-and-Strike Operations (`MultiProngMission`):
- *
- * 1) Mode `"feint"` (声东击西佯攻拉扯 — 2 fast tanks):
- *    - During an active `ArmoredHeistMission`, shells the OPPOSITE side of the enemy base away from
- *      the rear drop zone to pull enemy tanks & dogs out of position.
- *    - During an 8+ tank standoff (`!fieldArmy.isAttacking()`), pokes the enemy outer perimeter / miner
- *      and kites chasing enemy vehicles straight back toward our main army rally!
- *
- * 2) Mode `"pincer"` (双翼分兵包夹 + 敌进我退拉扯 — 2-3 fast tanks):
- *    - When `FieldArmyMission` attacks with >= 8 core tanks (always retaining >= 6 in main force),
- *      detaches a 2-3 tank Flank Wing along a lateral (`±90°`) corridor to hammer Refineries/Harvesters/Power
- *      from a second angle simultaneously.
- *    - If outnumbered locally (`enemyVehiclesNear > units.length`), dynamically enters `"luring"` pull-back
- *      kiting for 90 ticks instead of suiciding — dragging enemy defenders away from the main battlefront!
+ * Spatial-Field-Driven Multi-Prong & Feint Operations (`MultiProngMission`):
+ * - Uses `BattlefieldField` (`enemyThreat`, `enemyMomentum`, `highGroundBonus`) to route flanks
+ *   automatically through whichever corridor the enemy main army just vacated (`敌军调往东侧，分兵必插西侧`)!
+ * - Counter-Mobilization Strike: when `getEnemyMovementSummary` observes the enemy main army marching
+ *   far out from their base (`>= 20` tiles), dispatches fast flankers into their unguarded mineral line!
+ * - Guerrilla Hit-and-Pull (`luring`): dynamically kites away when locally outnumbered instead of trading down!
  */
 export class MultiProngMission extends Mission<string> {
     private stage: "claiming" | "advancing" | "engaging" | "luring" = "claiming";
@@ -74,7 +67,7 @@ export class MultiProngMission extends Mission<string> {
         private flankWaypoint: Vector2,
         private objectivePos: Vector2,
         private createdAt: number,
-        private isMainArmyAttacking: () => boolean,
+        private shouldKeepPincerActive: () => boolean,
         logger: DebugLogger,
     ) {
         super(name, logger);
@@ -149,12 +142,11 @@ export class MultiProngMission extends Mission<string> {
             return disbandMission("wiped");
         }
 
-        // Immediate recall if home base is threatened or lifetime expired
         const maxLife = this.mode === "feint" ? 1050 : 2100;
         if (findBaseThreat(context) || tick - this.createdAt > maxLife) {
             return disbandMission("recalled-to-main");
         }
-        if (this.mode === "pincer" && (!this.isMainArmyAttacking() || units.length < 2)) {
+        if (this.mode === "pincer" && (!this.shouldKeepPincerActive() || units.length < 2)) {
             return disbandMission("pincer-merged");
         }
 
@@ -214,14 +206,12 @@ export class MultiProngMission extends Mission<string> {
             return this.squad.onAiUpdate(context, this, this.logger);
         }
 
-        // === MODE 2: TWO-WING PINCER + GUERRILLA HIT-AND-PULL (`双翼包夹 + 敌进我退拉扯`) ===
+        // === MODE 2: TWO-WING PINCER / COUNTER-MOBILIZATION FLANK + GUERRILLA KITING ===
         const badlyDamagedCount = units.filter((u) => u.hitPoints < u.maxHitPoints * 0.42).length;
         if (badlyDamagedCount >= 2 || units.every((u) => u.hitPoints < u.maxHitPoints * 0.5)) {
             return disbandMission("pincer-preserved-veterans");
         }
 
-        // Dynamic guerrilla kiting: if outnumbered locally on the flank, kite back toward flankWaypoint
-        // to drag enemy defenders away from the main front instead of trading 2v4!
         if (this.stage !== "luring" && (enemyCombatVehiclesNear.length > units.length || heavyTowersNear)) {
             this.stage = "luring";
             this.lureUntil = tick + 90;
@@ -260,13 +250,12 @@ export class MultiProngMission extends Mission<string> {
             }
         }
 
-        // Prioritize exposed enemy Harvesters, Refineries, War Factories, and Power on the flank!
         const flankTarget = enemies
             .filter((e) => e.zone !== ZoneType.Air && !!getCombatWeapon(units[0], e, false, game))
             .map((e) => {
                 const pt = posOf(e);
                 let score = -squadCenter.distanceTo(pt) * 2;
-                if (e.rules.harvester) score += 105;
+                if (e.rules.harvester) score += 110;
                 else if (e.rules.refinery) score += 95;
                 else if (e.rules.weaponsFactory) score += 85;
                 else if ((e.rules.power ?? 0) > 0) score += 75;
@@ -283,7 +272,7 @@ export class MultiProngMission extends Mission<string> {
 export class MultiProngMissionFactory {
     private lastCheck = -Infinity;
     private nextFeintTick = 3900;
-    private nextPincerTick = 4500;
+    private nextPincerTick = 4200;
 
     maybeCreateMissions(
         context: SupabotContext,
@@ -330,6 +319,7 @@ export class MultiProngMissionFactory {
               : undefined;
         if (!enemyBasePt || enemyBasePt.distanceTo(home) < 20) return;
 
+        const enemyMovement = getEnemyMovementSummary(game, player.name);
         const heavyTowerZones = [
             ...knownBuildings
                 .filter((b) => ["GTGCAN", "TESLA", "ATESLA"].includes(b.name))
@@ -350,12 +340,11 @@ export class MultiProngMissionFactory {
 
         const totalArmyTanks = armyUnits.filter((u) => ["MTNK", "HTNK", "MGTK", "APOC", "SREF"].includes(u.name)).length;
 
-        // === 1. ACTIVE HEIST COVER FEINT (`声东击西掩护偷车`: highest priority when Heist is en-route!) ===
+        // === 1. ACTIVE HEIST COVER FEINT (`声东击西掩护偷车`) ===
         const heistEnRoute =
             !!activeHeist && ["flanking", "unloading", "capturing"].includes(activeHeist.getState());
         if (heistEnRoute && totalArmyTanks >= 6 && fastHealthyTanks.length >= 2 && tick >= this.nextFeintTick) {
             const dropPos = activeHeist!.getDropPosition();
-            // Aim at the known enemy building or front corner FURTHEST from the Heist's rear drop zone!
             const candidateTargets = [
                 ...knownBuildings.map((b) => new Vector2(b.tile.rx, b.tile.ry)),
                 ...visibleEnemies.filter((e) => (e.type as any) === ObjectType.Building).map((e) => posOf(e)),
@@ -389,23 +378,46 @@ export class MultiProngMissionFactory {
             }
         }
 
-        // === 2. TWO-WING PINCER SPLIT (`双翼分兵包夹`: when FieldArmy attacks with >= 8 core tanks, retaining >= 6!) ===
+        // === 2. SPATIAL-FIELD PINCER & COUNTER-MOBILIZATION STRIKE (`双翼包夹 & 趁敌主力调动掏空虚侧翼`) ===
+        // Detect if enemy main army (`>= 4` vehicles) has rotated sideways away from BOTH their base (`>= 22` tiles)
+        // AND away from our home (`>= 42` tiles, not heading toward us!), leaving their backdoor unguarded!
+        const enemyMainHeadingToUs = Boolean(
+            enemyMovement.mainArmy &&
+                isVectorHeadingToward(
+                    enemyMovement.mainArmy.centroid,
+                    enemyMovement.mainArmy.velocity.x,
+                    enemyMovement.mainArmy.velocity.y,
+                    home,
+                    55,
+                    20,
+                    0.028,
+                ).approaching,
+        );
+        const enemyMainOutOfPosition = Boolean(
+            enemyMovement.mainArmy &&
+                enemyMovement.mainArmy.count >= 4 &&
+                !enemyMainHeadingToUs &&
+                enemyMovement.mainArmy.centroid.distanceTo(enemyBasePt) >= 22 &&
+                enemyMovement.mainArmy.centroid.distanceTo(home) >= 42 &&
+                totalArmyTanks - 2 >= enemyMovement.mainArmy.count,
+        );
         const wingSize = totalArmyTanks >= 10 ? 3 : 2;
-        if (
-            fieldArmy.isAttacking() &&
-            totalArmyTanks >= 8 &&
-            totalArmyTanks - wingSize >= 6 &&
+        const canLaunchPincer =
+            tick >= this.nextPincerTick &&
             fastHealthyTanks.length >= wingSize &&
-            tick >= this.nextPincerTick
-        ) {
-            const mainTarget = fieldArmy.getAttackArea();
+            ((fieldArmy.isAttacking() && totalArmyTanks >= 8 && totalArmyTanks - wingSize >= 6) ||
+                (enemyMainOutOfPosition && totalArmyTanks >= 7 && totalArmyTanks - 2 >= 5));
+
+        if (canLaunchPincer) {
+            const actualWingSize = fieldArmy.isAttacking() ? wingSize : 2;
+            const mainTarget = fieldArmy.isAttacking() ? fieldArmy.getAttackArea() : enemyBasePt;
             const axis = mainTarget.clone().sub(armyCenter);
             if (axis.length() >= 10) {
                 const dir = axis.clone().multiplyScalar(1 / axis.length());
                 const perpA = new Vector2(-dir.y, dir.x);
                 const perpB = new Vector2(dir.y, -dir.x);
 
-                const flankOptions: { wp: Vector2; obj: Vector2; score: number }[] = [];
+                const flankOptions: { wp: Vector2; obj: Vector2; utility: number }[] = [];
                 for (const perp of [perpA, perpB]) {
                     for (const lateralDist of [19, 13]) {
                         const wpRaw = armyCenter
@@ -421,7 +433,23 @@ export class MultiProngMissionFactory {
                         if (inHeavyKillZone(wpVec) || inHeavyKillZone(objVec)) continue;
                         if (!canTrackReach(game, originTile, wpTile) || !canTrackReach(game, wpTile, objTile)) continue;
 
-                        let score = lateralDist;
+                        // Score corridor over `BattlefieldField`: reward exposed enemy economy & high ground,
+                        // and strongly penalize whichever wing the enemy main army is on or moving toward!
+                        const leg1 = evaluateCorridorPotential(game, player.name, armyCenter, wpVec, 4);
+                        const leg2 = evaluateCorridorPotential(game, player.name, wpVec, objVec, 4);
+                        const objField = sampleBattlefieldAt(game, player.name, objVec.x, objVec.y);
+
+                        let utility =
+                            lateralDist +
+                            (leg1.meanHighGround + leg2.meanHighGround) * 1.6 +
+                            objField.highGroundBonus * 1.5 -
+                            (leg1.totalThreat + leg2.totalThreat) * 1.1 -
+                            (leg1.totalMomentum + leg2.totalMomentum) * 1.6;
+
+                        if (enemyMovement.mainArmy) {
+                            const distFromEnemyArmy = wpVec.distanceTo(enemyMovement.mainArmy.projectedPos);
+                            utility += Math.min(65, distFromEnemyArmy * 1.8);
+                        }
                         if (
                             visibleEnemies.some(
                                 (e) => (e.rules.refinery || e.rules.harvester) && posOf(e).distanceTo(objVec) <= 13,
@@ -430,17 +458,18 @@ export class MultiProngMissionFactory {
                                 (b) => ["GAREFN", "NAREFN"].includes(b.name) && new Vector2(b.tile.rx, b.tile.ry).distanceTo(objVec) <= 13,
                             )
                         ) {
-                            score += 55;
+                            utility += 55;
                         }
-                        flankOptions.push({ wp: wpVec, obj: objVec, score });
+                        flankOptions.push({ wp: wpVec, obj: objVec, utility });
                         break;
                     }
                 }
 
-                flankOptions.sort((a, b) => b.score - a.score);
+                flankOptions.sort((a, b) => b.utility - a.utility);
                 const chosenFlank = flankOptions[0];
                 if (chosenFlank) {
-                    const wingTanks = fastHealthyTanks.slice(0, wingSize);
+                    const wingTanks = fastHealthyTanks.slice(0, actualWingSize);
+                    const launchedAsCounterMove = !fieldArmy.isAttacking() && enemyMainOutOfPosition;
                     const mission = new MultiProngMission(
                         `pincerWing_${tick}`,
                         "pincer",
@@ -449,20 +478,22 @@ export class MultiProngMissionFactory {
                         chosenFlank.wp,
                         chosenFlank.obj,
                         tick,
-                        () => fieldArmy.isAttacking(),
+                        () => fieldArmy.isAttacking() || launchedAsCounterMove,
                         logger,
                     );
                     if (controller.addMission(mission)) {
                         for (const u of wingTanks) fieldArmy.removeUnit(u.id);
                         this.nextPincerTick = tick + 600;
-                        logger(`MultiProng PINCER wing detached ${wingSize} tanks via (${chosenFlank.wp.x},${chosenFlank.wp.y}) -> (${chosenFlank.obj.x},${chosenFlank.obj.y})`);
+                        logger(
+                            `MultiProng ${launchedAsCounterMove ? "COUNTER-MOBILIZATION" : "PINCER"} detached ${actualWingSize} tanks via (${chosenFlank.wp.x},${chosenFlank.wp.y}) -> (${chosenFlank.obj.x},${chosenFlank.obj.y})`,
+                        );
                         return;
                     }
                 }
             }
         }
 
-        // === 3. STANDOFF LURE FEINT (`僵持期诱敌拉扯`: when >= 8 tanks hold at rally waiting for opening!) ===
+        // === 3. STANDOFF LURE FEINT (`僵持期诱敌拉扯`: pull enemy tanks into our high-ground / Grand Cannon umbrella!) ===
         if (!fieldArmy.isAttacking() && totalArmyTanks >= 8 && fastHealthyTanks.length >= 2 && tick >= this.nextFeintTick) {
             const frontVec = armyCenter.clone().add(enemyBasePt.clone().sub(armyCenter).multiplyScalar(0.76));
             const feintTile = findPassableNear(game, clampX(frontVec.x), clampY(frontVec.y), 6);

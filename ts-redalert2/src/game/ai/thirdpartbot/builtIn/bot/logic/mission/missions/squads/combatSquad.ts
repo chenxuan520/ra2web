@@ -24,6 +24,7 @@ import { chooseTacticalTarget, getCombatWeapon, getTacticalRetreatPoint, isFirin
 import { DesolatorTactics } from "./desolatorTactics";
 import { getInfantryCrushPoint } from "./infantryCrushing";
 import { antiAirThreats, getAirEvasionPoint, getAirTransitWaypoint, isAirAttackApproachSafe } from "./airSafety";
+import { selectTerrainAdvantageStagingPoint } from "../../../common/utilityEngine";
 
 const TARGET_UPDATE_INTERVAL_TICKS = 10;
 
@@ -56,6 +57,7 @@ export class CombatSquad implements Squad {
     private marchHolding = new Set<number>();
     private desolatorTactics = new DesolatorTactics();
     private protectAir = true;
+    private cachedStageAnchor?: { tick: number; baseKey: string; anchor: Vector2 };
 
     /**
      *
@@ -304,10 +306,22 @@ export class CombatSquad implements Squad {
                             if (!unit.isIdle) this.submitActionIfNew(actionBatcher, BatchableAction.noTarget(unit.id, OrderType.Stop), unit, tick);
                         } else {
                             this.marchHolding.delete(unit.id);
+                            let stageCenter = targetPoint;
+                            if (brutal && hostiles.length === 0 && this.defendArea) {
+                                const key = `${targetPoint.x},${targetPoint.y}`;
+                                if (!this.cachedStageAnchor || this.cachedStageAnchor.baseKey !== key || tick - this.cachedStageAnchor.tick >= 45) {
+                                    this.cachedStageAnchor = {
+                                        tick,
+                                        baseKey: key,
+                                        anchor: selectTerrainAdvantageStagingPoint(game, playerData, targetPoint),
+                                    };
+                                }
+                                stageCenter = this.cachedStageAnchor.anchor;
+                            }
                             const rallySlot = brutal && hostiles.length === 0 && this.defendArea && spreaders.includes(unit)
-                                ? this.rallyFormationSlot(game, playerData, unit, spreaders, targetPoint)
+                                ? this.rallyFormationSlot(game, playerData, unit, spreaders, stageCenter)
                                 : null;
-                            this.submitMovement(context, unit, rallySlot ?? targetPoint, tick);
+                            this.submitMovement(context, unit, rallySlot ?? stageCenter, tick);
                         }
                         this.debugLastTarget = `@${targetPoint.x},${targetPoint.y}`;
                     }

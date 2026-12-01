@@ -3,6 +3,8 @@ import { GameApi, ObjectType, PlayerData, TechnoRules, UnitData } from "../../..
 import { countCoreTanks, readStrategicSituation } from "../../strategy/nationalComposition";
 import { isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { getKnownEnemyBuildings, updateEnemyIntel } from "../common/enemyIntel";
+import { getVisibleResourcePatches } from "./baseStretchPlacement";
+import { evaluateDefenseMatrixPriority, getRequiredMatrixPowerBuffer } from "../common/utilityEngine";
 
 /**
  * Strictly confirmed passive/idle opponent boom detector:
@@ -40,6 +42,10 @@ export function getProactivePowerPriority(
         if (!(s.own.NAMISL > 0 || s.own.NAIRON > 0)) return 0;
     }
     if (player.power.total < player.power.drain) return 100;
+    const requiredBuffer = getRequiredMatrixPowerBuffer(game, player);
+    if (requiredBuffer > 20 && refineries >= 2 && factories >= 1 && player.credits >= 950 && player.power.total - player.power.drain < requiredBuffer) {
+        return 58;
+    }
     if (refineries >= 2 && factories >= 1 && player.power.total - player.power.drain <= 10) {
         return 64;
     }
@@ -222,8 +228,23 @@ export function getBrutalMidLateRadarPriority(
     }
     const country = player.country?.name ?? "";
     const tick = game.getCurrentTick();
-    // Korea (`Alliance`) Black Eagle (`BEAG`) & France (`French`) Grand Cannon (`GTGCAN`) national superpower unlocks!
-    if (ruleName === "GAAIRC" && (country === "Alliance" || country === "French")) {
+    // Fast 2-Refinery French Airforce Command (`GAAIRC`) & Korean Black Eagle (`BEAG`) national tech unlocks!
+    // Priority 46 (< 50) guarantees Refinery #2 ALWAYS finishes first so France never starves on 1 refinery!
+    if (ruleName === "GAAIRC" && country === "French") {
+        if (count > 0) return 0;
+        if (
+            !player.power?.isLowPower &&
+            tick >= 4800 &&
+            refineries >= 2 &&
+            factories >= 1 &&
+            harvesters >= 2 &&
+            armor >= 3 &&
+            (committed || credits >= 600)
+        ) {
+            return committed ? 48 : 44;
+        }
+    }
+    if (ruleName === "GAAIRC" && country === "Alliance") {
         if (count > 0) return 0;
         if (
             !player.power?.isLowPower &&
@@ -238,23 +259,21 @@ export function getBrutalMidLateRadarPriority(
         }
     }
     if (ruleName === "GTGCAN" && country === "French") {
-        if (count >= 2) return 0;
-        const s = readStrategicSituation(game, player);
-        const powerNeeded = 100;
-        const hasPower = (player.power?.total ?? 0) - (player.power?.drain ?? 0) >= powerNeeded && !player.power?.isLowPower;
-        if (
-            count === 0 &&
-            tick >= 6300 &&
-            refineries >= 2 &&
-            factories >= 1 &&
-            harvesters >= 2 &&
-            armor >= 3 &&
-            s.enemy.vehicles >= 2 &&
-            hasPower &&
-            (committed || credits >= 900)
-        ) {
-            return committed ? 48 : 44;
-        }
+        return evaluateDefenseMatrixPriority(
+            game,
+            player,
+            { name: "GTGCAN", power: -100, cost: 2000 } as TechnoRules,
+            committed,
+        );
+    }
+    if (ruleName === "GAPILL" || ruleName === "NALASR") {
+        const pocketOrScreenPrio = evaluateDefenseMatrixPriority(
+            game,
+            player,
+            { name: ruleName, power: -15, cost: 500 } as TechnoRules,
+            committed,
+        );
+        if (pocketOrScreenPrio !== undefined) return pocketOrScreenPrio;
     }
     return undefined;
 }
@@ -272,7 +291,36 @@ export function getBrutalThirdRefineryBoost(
     armor: number,
     credits: number,
     committed: boolean,
+    player?: PlayerData,
 ): number | undefined {
+    // Immediate Expansion Refinery after MCV Relocation (`拉基地落地秒起分矿场`):
+    // When our ConYard sits within 12 tiles of an unserved safe resource patch with 0 Refineries nearby!
+    if (player && refineries >= 2 && refineries < 4 && factories >= 1 && armor >= 3 && (committed || credits >= 700)) {
+        const conyards = game
+            .getVisibleUnits(player.name, "self", (r) => r.constructionYard)
+            .map((id) => game.getGameObjectData?.(id)?.tile)
+            .filter((t): t is { rx: number; ry: number } => !!t);
+        const ownRefs = game
+            .getVisibleUnits(player.name, "self", (r) => r.refinery)
+            .map((id) => game.getGameObjectData?.(id)?.tile)
+            .filter((t): t is { rx: number; ry: number } => !!t);
+        if (conyards.length > 0) {
+            const patches = getVisibleResourcePatches(game, player);
+            const hasUnservedExpansionAtConYard = conyards.some(
+                (cy) =>
+                    !ownRefs.some((ref) => (ref.rx - cy.rx) ** 2 + (ref.ry - cy.ry) ** 2 <= 144) &&
+                    patches.some(
+                        (p) =>
+                            !p.isServed &&
+                            p.isSafe &&
+                            (p.center.x - cy.rx) ** 2 + (p.center.y - cy.ry) ** 2 <= 169,
+                    ),
+            );
+            if (hasUnservedExpansionAtConYard) {
+                return committed ? 72 : 66;
+            }
+        }
+    }
     if (refineries !== 2 || game.getCurrentTick() < 8400) return undefined;
     if (committed) return 48;
     if (factories >= 2 && harvesters >= 4 && armor >= 5 && credits >= 1200) {
