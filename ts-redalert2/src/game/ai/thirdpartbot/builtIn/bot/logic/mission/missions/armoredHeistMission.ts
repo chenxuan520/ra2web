@@ -99,7 +99,7 @@ export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: D
 
     for (const cyId of conyardIds) {
         const cy = game.getUnitData(cyId);
-        if (!cy?.tile || cy.buildStatus === BuildStatus.BuildDown) continue;
+        if (!cy?.tile || Number(cy.buildStatus) === BuildStatus.BuildDown) continue;
         const cyCenter = new Vector2(cy.tile.rx + 1.5, cy.tile.ry + 1.5);
 
         const closingEngineers = enemyEngineers.filter((eng) => posOf(eng).distanceTo(cyCenter) <= 5.8);

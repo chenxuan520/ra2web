@@ -216,6 +216,7 @@ export class FieldArmyMission extends Mission {
             !hasSiege && !openingInfantry && !massInfantry && !lateCleanup;
         let consideredObjective: ReturnType<typeof chooseObjective> | null = null;
         let localSupportReady = true;
+        let supportedCounter = false;
         if (!assessGroundLaunch) this.heldGroundContact = undefined;
         if (assessGroundLaunch && canUpdateTarget && (canAssault || canLaunchOuterInterception)) {
             if (!nearestApproach && canAssault && !holdingSovietReserve) consideredObjective = chooseObjective();
@@ -230,6 +231,8 @@ export class FieldArmyMission extends Mission {
                 const minFireRatio = !protectedIntent || continuingIntercept ? sp(game, player.name, 'assault.retreatForceRatio') :
                     healthyCore ? sp(game, player.name, 'assault.emptyFieldForceRatio') : sp(game, player.name, 'assault.assaultForceRatio');
                 localSupportReady = engagement.fireRatio >= minFireRatio;
+                supportedCounter = localSupportReady && contact !== undefined && campaign?.homeThreat !== undefined &&
+                    contact.distanceTo(campaign.homeThreat.position) <= sp(game, player.name, 'assault.fieldTargetRadius');
                 this.heldGroundContact = !localSupportReady && contactId !== undefined
                     ? { id: contactId, until: tick + 2 * TARGET_UPDATE_INTERVAL } : undefined;
             } else {
@@ -240,7 +243,9 @@ export class FieldArmyMission extends Mission {
                 if (localSupportReady) this.heldGroundContact = undefined;
             }
         }
-        const commitGroundLaunch = !assessGroundLaunch || (canUpdateTarget && localSupportReady);
+        const protectingObservedAsset = protectedIntent && (campaign?.homeThreat?.ground ?? 0) > 0;
+        const commitGroundLaunch = !assessGroundLaunch || (canUpdateTarget && localSupportReady &&
+            (!protectingObservedAsset || nearestApproach !== undefined || supportedCounter));
         const fieldAssault = holdingSovietReserve
             ? airAssault && air.length === units.length
             : (canAssault && commitGroundLaunch) || airAssault || massInfantry;
