@@ -21,13 +21,13 @@ function unit(id: number, name: string, x: number, y = 0, owner = "bot"): any {
             warheadRules: { verses: new Map([[0, 1]]) } } };
 }
 
-function fixture(enabled = true) {
+function fixture(enabled = true, perimeterDog = false) {
     const objects = [unit(1, "HTNK", 10), unit(2, "HTNK", 10, 2), unit(3, "DOG", 3),
         unit(4, "HARV", 0), unit(5, "HARV", 0, 1)];
     const controller = new MissionController(() => {});
     const army = new FieldArmyMission(null, controller, () => {});
     army.addUnit(1); army.addUnit(2);
-    const mission = new DogEscortMission(army, () => {}, enabled);
+    const mission = new DogEscortMission(army, () => {}, enabled, () => perimeterDog);
     const orders: any[][] = [];
     let tick = 0, credits = 1000;
     const context: any = { difficulty: "brutal", game: {
@@ -47,6 +47,34 @@ function fixture(enabled = true) {
             const result = mission.onAiUpdate({ ...context, actionBatcher: batcher });
             batcher.resolve({ orderUnits: (...args: any[]) => orders.push(args) } as any); return result; },
     };
+}
+
+function captureThreatFixture(perimeterDog = false) {
+    const f = fixture(true, perimeterDog);
+    const yard = unit(90, "NACNST", 0);
+    yard.rules = { name: "NACNST", type: ObjectType.Building, constructionYard: true, capturable: true };
+    const engineer = unit(100, "ENGINEER", -5, 0, "enemy");
+    engineer.type = ObjectType.Infantry;
+    engineer.rules = { name: "ENGINEER", type: ObjectType.Infantry, armor: 0, engineer: true };
+    delete engineer.primaryWeapon;
+    delete engineer.hitPoints;
+    delete engineer.maxHitPoints;
+    f.objects.push(yard, engineer, unit(6, "DOG", 5, 1));
+    f.mission.addUnit(3); f.mission.addUnit(6);
+    f.context.game.mapApi.findPath = (_speed: unknown, from: unknown, to: unknown) => [to, from];
+    return { ...f, engineer, yard };
+}
+
+function factoryCaptureThreatFixture() {
+    const f = captureThreatFixture();
+    f.yard.tile = { rx: 134, ry: 79, z: 0 };
+    f.engineer.tile = { rx: 116, ry: 86, z: 0 };
+    const factory = unit(91, "GAWEAP", 115, 86);
+    factory.rules = { name: "GAWEAP", type: ObjectType.Building, weaponsFactory: true, capturable: true };
+    const nearbyDog = f.objects.find(u => u.id === 3)!;
+    nearbyDog.tile = { rx: 124, ry: 83, z: 0 };
+    f.objects.push(factory);
+    return { ...f, factory, nearbyDog };
 }
 
 function withDogHunt(enabled: number, run: () => void) {
@@ -143,5 +171,61 @@ describe("active dog hunting", () => {
             f.mission.removeUnit(6); // Still two total dogs, but only one belongs to the escort.
             expect(f.step(24)).toEqual({ type: "request", unitNameToPriority: { DOG: 25 } });
         });
+    });
+});
+
+describe("escort fallback for a vacant perimeter scout", () => {
+    test("uses the nearest reachable escort against a visible engineer already near the yard", () => {
+        const f = captureThreatFixture();
+        f.context.game.mapApi.findPath = (_speed: unknown, from: { tile: { rx: number } }, to: unknown) =>
+            from.tile.rx === 3 ? [] : [to, from];
+        expect(f.step().type).toBe("noop");
+        expect(f.orders.filter(order => order[1] === OrderType.Attack)).toEqual([[[6], OrderType.Attack, 100]]);
+        expect(f.orders.some(order => order[0].includes(3) && order[1] === OrderType.Move)).toBe(true);
+        expect(f.mission.getUnitIds()).toEqual([3, 6]);
+
+        f.objects.splice(f.objects.indexOf(f.engineer), 1);
+        f.orders.length = 0;
+        f.step(12);
+        expect(f.orders.some(order => order[0].includes(6) && order[1] === OrderType.Move)).toBe(true);
+    });
+
+    test("leaves normal escort orders in place with a sentinel or with a transport alone", () => {
+        const defended = captureThreatFixture(true);
+        defended.step();
+        expect(defended.orders.every(order => order[1] !== OrderType.Attack)).toBe(true);
+
+        const transport = captureThreatFixture();
+        transport.objects.splice(transport.objects.indexOf(transport.engineer), 1, unit(101, "FV", -5, 0, "enemy"));
+        transport.step();
+        expect(transport.orders.every(order => order[1] !== OrderType.Attack)).toBe(true);
+    });
+
+    test("uses a local escort against a visible engineer at a capturable factory outside the yard guard", () => {
+        const f = factoryCaptureThreatFixture();
+        expect(f.step().type).toBe("noop");
+        expect(f.orders.filter(order => order[1] === OrderType.Attack)).toEqual([[[3], OrderType.Attack, 100]]);
+        expect(f.mission.getUnitIds()).toEqual([3, 6]);
+    });
+
+    test("keeps escort orders for an uncapturable factory or an escort outside its local guard", () => {
+        const f = factoryCaptureThreatFixture();
+        f.factory.rules.capturable = false;
+        f.step();
+        expect(f.orders.every(order => order[1] !== OrderType.Attack)).toBe(true);
+
+        f.factory.rules.capturable = true;
+        f.nearbyDog.tile.rx = 126;
+        f.objects.push({ ...f.factory, id: 92, tile: { rx: 135, ry: 86, z: 0 } });
+        f.orders.length = 0;
+        f.step(12);
+        expect(f.orders.every(order => order[1] !== OrderType.Attack)).toBe(true);
+    });
+
+    test("prioritizes a reachable yard intruder over a closer factory intruder", () => {
+        const f = factoryCaptureThreatFixture();
+        f.objects.push({ ...f.engineer, id: 101, tile: { rx: 134, ry: 79, z: 0 } });
+        f.step();
+        expect(f.orders.filter(order => order[1] === OrderType.Attack)).toEqual([[[3], OrderType.Attack, 101]]);
     });
 });

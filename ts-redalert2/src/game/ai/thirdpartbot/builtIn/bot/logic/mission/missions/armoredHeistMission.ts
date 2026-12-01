@@ -1,5 +1,5 @@
-import { isObservedLivingUnit } from "../../common/observedUnit";
-import { GameApi, ObjectType, OrderType, QueueStatus, QueueType, SpeedType, TechnoRules, Tile, UnitData, Vector2 } from "../../../../game-api";
+import { estimatedCombatWeapons, isObservedLivingUnit } from "../../common/observedUnit";
+import { GameApi, ObjectType, OrderType, QueueStatus, QueueType, SpeedType, TechnoRules, Tile, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
 import { DebugLogger, isOwnedByNeutral } from "../../common/utils";
 import { BatchableAction } from "../actionBatcher";
@@ -7,11 +7,20 @@ import { Mission, MissionAction, disbandMission, noop, releaseUnits, requestSpec
 import { MissionController } from "../missionController";
 import { estimatedDefenseRange, getKnownEnemyBuildings, isArmedEnemyStructure } from "../../common/enemyIntel";
 import { sampleBattlefieldAt } from "../../common/battlefieldField";
-import { findBaseThreat } from "./strategicTargets";
+import { getRadiationGuardWaypoint } from "./radiationGuardMission";
+import { findBaseThreat, visibleEnemies } from "./strategicTargets";
 import { getCombatWeapon } from "./squads/tacticalTargeting";
 import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
+const BOARD_DEADLINE_TICKS = 2100;
+const RECOVERY_TIMEOUT_TICKS = 900;
+const RECOVERY_CHECK_TICKS = 30;
+const POCKET_ENGINEER_WARNING_RADIUS = 18;
+
+function canCarryHeistEngineer(size?: number, capacity?: number, sizeLimit?: number): boolean {
+    return (capacity ?? Infinity) > 0 && (size ?? 0) <= Math.min(capacity ?? Infinity, sizeLimit ?? Infinity);
+}
 
 const activeHeistHoldUntil = new WeakMap<GameApi, Map<string, number>>();
 
@@ -29,11 +38,9 @@ export function clearHoldingHeistBunker(game: GameApi, playerName: string): void
 }
 
 /**
- * Hold a pre-built `GAPILL` / `NALASR` at `QueueStatus.Ready` in pocket (`手里捏地堡` at 0 power drain!):
- * - Immediately releases (`returns false`) the instant ANY enemy Engineer, Transport (`FV`/`HTK`), Spider,
- *   or Raider enters within 20 tiles of our own ConYard / Factory / Refinery so `QueueController` slams it down in 0 ticks!
- * - Holds (`returns true`) during offensive Heist runs OR during peacetime (`owned === 0` placed bunkers)
- *   so we always keep 1 instant-cast anti-heist / offensive-slam bunker ready in hand!
+ * Retain a ready offensive bunker until its hold expires or an intruder
+ * threatens a base anchor. A grounded engineer within placement range also
+ * releases it, even though the engine treats engineers as noncombatants.
  */
 export function isHoldingHeistBunker(game: GameApi, playerName: string, buildingName: string): boolean {
     if (buildingName !== "GAPILL" && buildingName !== "NALASR") return false;
@@ -44,11 +51,13 @@ export function isHoldingHeistBunker(game: GameApi, playerName: string, building
         .filter((u): u is UnitData => !!u && !!u.tile);
 
     const hasHomeIntruder = game
-        .getVisibleUnits(playerName, "enemy", (r) => r.isSelectableCombatant && !r.harvester)
+        .getVisibleUnits(playerName, "enemy", (r) => r.engineer || (r.isSelectableCombatant && !r.harvester))
         .some((id) => {
             const e = game.getUnitData?.(id);
             if (!e?.tile) return false;
-            return anchors.some((a) => (e.tile.rx - a.tile.rx) ** 2 + (e.tile.ry - a.tile.ry) ** 2 <= 26 * 26);
+            if (e.rules.engineer && (!isObservedLivingUnit(e) || e.zone !== ZoneType.Ground || e.onBridge)) return false;
+            const radius = e.rules.engineer ? POCKET_ENGINEER_WARNING_RADIUS : 26;
+            return anchors.some((a) => (e.tile.rx - a.tile.rx) ** 2 + (e.tile.ry - a.tile.ry) ** 2 <= radius ** 2);
         });
 
     // Home base under attack/heist -> release any held Ready bunker immediately for 0-tick body-block / anti-heist slam!
@@ -72,7 +81,8 @@ export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: D
     const enemyEngineers = game
         .getVisibleUnits(player.name, "enemy", (r) => r.name === "ENGINEER" || r.name === "SENGINEER")
         .map((id) => game.getUnitData(id))
-        .filter((e): e is UnitData => isObservedLivingUnit(e) && !!e.tile);
+        .filter((e): e is UnitData => isObservedLivingUnit(e) && !!e.tile &&
+            (e.zone === undefined || e.zone === ZoneType.Ground) && !e.onBridge);
     if (enemyEngineers.length === 0) return;
 
     const ownBunkersAndDogs = game
@@ -412,9 +422,10 @@ export function planArmoredHeist(
  * drops 1 tile behind the enemy Construction Yard / Tech Lab / War Factory, and executes an instant capture!
  */
 export class ArmoredHeistMission extends Mission<string> {
-    private stage: "preparing" | "boarding" | "flanking" | "unloading" | "capturing" = "preparing";
+    private stage: "preparing" | "boarding" | "flanking" | "unloading" | "capturing" | "returning" = "preparing";
     private engineerId?: number;
     private transportId?: number;
+    private recovery?: { reason: string; deadline: number; nextCheck: number };
     private wpIndex = 0;
     private lastOrder = new Map<number, { action: BatchableAction; tick: number }>();
 
@@ -463,6 +474,33 @@ export class ArmoredHeistMission extends Mission<string> {
         }
     }
 
+    private isUsableEmptyTransport(unit: UnitData | undefined, playerName: string, engineerSize?: number): boolean {
+        return !!unit && unit.owner === playerName && unit.name === this.transportName && unit.hitPoints > 0 &&
+            !unit.isWarpedOut && (unit.passengerSlotCount ?? 0) === 0 &&
+            canCarryHeistEngineer(engineerSize, unit.passengerSlotMax ?? unit.rules.passengers, unit.rules.sizeLimit);
+    }
+
+    private waitForCommittedTransport(context: MissionContext, engineer: UnitData): MissionAction {
+        const { game, player } = context;
+        const visibleAir = game.getVisibleUnits(player.name, "enemy", rules =>
+            rules.type === ObjectType.Aircraft || rules.name === "JUMPJET" || rules.name === "ZEP");
+        if (visibleAir.length) return disbandMission("prepare-timeout");
+
+        const assignedIds = new Set(this.controller.getMissions().filter(mission => mission !== this)
+            .flatMap(mission => mission.getUnitIds()));
+        const available = game.getVisibleUnits(player.name, "self", rules => rules.name === this.transportName)
+            .find(id => !assignedIds.has(id) && this.isUsableEmptyTransport(game.getUnitData(id), player.name, engineer.rules.size));
+        if (available !== undefined) return requestSpecificUnits([available], 95);
+
+        // Let the normal production controller finish or replace this existing order.
+        const queue = player.production?.getQueueData?.(QueueType.Vehicles);
+        const head = queue?.items[0];
+        return head?.rules.name === this.transportName && head.quantity === 1 &&
+            canCarryHeistEngineer(engineer.rules.size, head.rules.passengers, head.rules.sizeLimit) &&
+            (queue?.status === QueueStatus.Active || queue?.status === QueueStatus.Ready)
+            ? noop() : disbandMission("prepare-timeout");
+    }
+
     private tryPrechargeOffensiveBunker(context: MissionContext, holdUntilTick: number) {
         const { game, player } = context;
         if (!player.production?.getQueueData || !game.getPlayerData) return;
@@ -487,17 +525,64 @@ export class ArmoredHeistMission extends Mission<string> {
         }
     }
 
+    private finishOrRecover(context: MissionContext, transport: UnitData | undefined, reason: string): MissionAction {
+        const { game, player } = context;
+        if (!isObservedLivingUnit(transport) || transport.owner !== player.name || !(transport.passengerSlotCount ?? 0)) {
+            return disbandMission(reason);
+        }
+        const tick = game.getCurrentTick();
+        if (!this.recovery) {
+            this.recovery = { reason, deadline: tick + RECOVERY_TIMEOUT_TICKS, nextCheck: tick };
+            this.stage = "returning";
+            if (reason !== "captured") clearHoldingHeistBunker(game, player.name);
+        }
+        if (tick >= this.recovery.deadline) return disbandMission(reason);
+        if (tick < this.recovery.nextCheck) return noop();
+        this.recovery.nextCheck = tick + RECOVERY_CHECK_TICKS;
+
+        const map = game.mapApi;
+        const point = posOf(transport);
+        const tile = transport.tile;
+        if (point.distanceTo(this.home) <= 5 && transport.zone === ZoneType.Ground && !transport.onBridge &&
+            map.isVisibleTile(tile, player.name) && !map.hasBridgeOnTile(tile) &&
+            map.isPassableTile(tile, SpeedType.Foot, false, true)) {
+            // The engine picks the exit, so allow room for any of its adjacent steps.
+            const underFire = visibleEnemies(context).some(enemy => {
+                const range = Math.max(isArmedEnemyStructure(enemy) ? estimatedDefenseRange(enemy, game) : 0,
+                    ...estimatedCombatWeapons(enemy, game).filter(weapon => !weapon?.rules?.neverUse && weapon?.projectileRules?.isAntiGround)
+                        .map(weapon => weapon.maxRange ?? 0));
+                return range > 0 && point.distanceTo(posOf(enemy)) <= range + 4;
+            });
+            const hasExit = !underFire && map.getTilesInRect({ x: tile.rx - 1, y: tile.ry - 1, width: 3, height: 3 })
+                .some(exit => (exit.rx !== tile.rx || exit.ry !== tile.ry) && exit.z === tile.z &&
+                    map.isVisibleTile(exit, player.name) && !map.hasBridgeOnTile(exit) &&
+                    map.isPassableTile(exit, SpeedType.Foot, false, true));
+            if (hasExit) {
+                this.submit(context, transport, BatchableAction.noTarget(transport.id, OrderType.DeploySelected));
+                return noop();
+            }
+        }
+
+        const homeTile = transport.canMove && !transport.onBridge && transport.rules.speedType !== undefined
+            ? findNearestPassableTile(game, Math.round(this.home.x), Math.round(this.home.y), transport.rules.speedType, 4)
+            : undefined;
+        const waypoint = homeTile && getRadiationGuardWaypoint(context, transport, new Vector2(homeTile.rx, homeTile.ry));
+        if (waypoint) {
+            this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, waypoint));
+        } else if (!transport.isIdle) {
+            this.submit(context, transport, BatchableAction.noTarget(transport.id, OrderType.Stop));
+        }
+        // A blocked soft unload and an unsafe return both leave the cargo aboard.
+        return noop();
+    }
+
     _onAiUpdate(context: MissionContext): MissionAction {
         if (context.difficulty !== "brutal") return disbandMission("not-brutal");
         const { game, player } = context;
         const tick = game.getCurrentTick();
+        const age = tick - this.createdAt;
 
         const target = game.getUnitData(this.plan.targetId);
-        if (target && target.owner === player.name) {
-            this.onCapturedBuilding(this.plan.targetId, tick);
-            return disbandMission("captured");
-        }
-
         const members = this.getUnits(game);
         const foundEng = members.find((u) => u.name === this.engineerName && u.hitPoints > 0);
         const foundTrans = members.find(
@@ -512,11 +597,23 @@ export class ArmoredHeistMission extends Mission<string> {
         const engineer = this.engineerId !== undefined ? game.getUnitData(this.engineerId) : undefined;
         const transport = this.transportId !== undefined ? game.getUnitData(this.transportId) : undefined;
 
-        if (tick - this.createdAt > 3600) {
-            if (transport && (transport.passengerSlotCount ?? 0) > 0) {
-                this.submit(context, transport, BatchableAction.noTarget(transport.id, OrderType.DeploySelected));
+        if (this.recovery) return this.finishOrRecover(context, transport, this.recovery.reason);
+        if (target && target.owner === player.name) {
+            this.onCapturedBuilding(this.plan.targetId, tick);
+            return this.finishOrRecover(context, transport, "captured");
+        }
+        if (age > 3600) {
+            return this.finishOrRecover(context, transport, "heist-timeout");
+        }
+
+        if (this.stage === "preparing" && age > 1500) {
+            if (age > BOARD_DEADLINE_TICKS || !engineer || engineer.owner !== player.name || !(engineer.hitPoints > 0) ||
+                engineer.isWarpedOut || !this.getUnitIds().includes(engineer.id)) {
+                return disbandMission("prepare-timeout");
             }
-            return disbandMission("heist-timeout");
+            if (this.transportId === undefined) return this.waitForCommittedTransport(context, engineer);
+            if (!this.isUsableEmptyTransport(transport, player.name, engineer.rules.size)) return disbandMission("prepare-timeout");
+            this.stage = "boarding";
         }
 
         // Immediately reclaim our unloaded engineer the frame LeaveTransport unlimbos it!
@@ -525,9 +622,6 @@ export class ArmoredHeistMission extends Mission<string> {
         }
 
         if (this.stage === "preparing") {
-            if (tick - this.createdAt > 1500) {
-                return disbandMission("prepare-timeout");
-            }
             // Out-bid FieldArmyMission (priority 50) in MissionController's step-1 `requestSpecificUnits` phase
             // so newly produced or donated FV/HTK & Engineer are claimed immediately instead of stolen by FieldArmy!
             const assignedIds = new Set(
@@ -546,7 +640,7 @@ export class ArmoredHeistMission extends Mission<string> {
             if (!transport) {
                 if (this.borrowedTransportId !== undefined) {
                     const candidateTrans = game.getUnitData(this.borrowedTransportId);
-                    if (candidateTrans && candidateTrans.owner === player.name && (candidateTrans.passengerSlotCount ?? 0) === 0) {
+                    if (this.isUsableEmptyTransport(candidateTrans, player.name, engineer?.rules.size)) {
                         this.donorArmy?.removeUnit(this.borrowedTransportId);
                         specificClaims.push(this.borrowedTransportId);
                     } else {
@@ -559,7 +653,7 @@ export class ArmoredHeistMission extends Mission<string> {
                         .find((id) => {
                             if (assignedIds.has(id)) return false;
                             const u = game.getUnitData(id);
-                            return !!u && (u.passengerSlotCount ?? 0) === 0 && u.hitPoints > 0;
+                            return this.isUsableEmptyTransport(u, player.name, engineer?.rules.size);
                         });
                     if (freeTrans !== undefined) {
                         specificClaims.push(freeTrans);
@@ -572,7 +666,8 @@ export class ArmoredHeistMission extends Mission<string> {
                         if (enemyAirCount === 0) {
                             const armyTrans = this.donorArmy
                                 .getUnits(game)
-                                .find((u) => u.name === this.transportName && (u.passengerSlotCount ?? 0) === 0 && u.hitPoints >= u.maxHitPoints * 0.8);
+                                .find(u => this.isUsableEmptyTransport(u, player.name, engineer?.rules.size) &&
+                                    u.hitPoints >= u.maxHitPoints * 0.8);
                             if (armyTrans) {
                                 this.donorArmy.removeUnit(armyTrans.id);
                                 specificClaims.push(armyTrans.id);
@@ -590,7 +685,7 @@ export class ArmoredHeistMission extends Mission<string> {
                 if (!transport) req[this.transportName] = 86;
                 return requestUnits(req);
             }
-            if ((transport.passengerSlotCount ?? 0) > 0) {
+            if (!this.isUsableEmptyTransport(transport, player.name, engineer.rules.size)) {
                 this.transportId = undefined;
                 return releaseUnits([transport.id]);
             }
@@ -606,7 +701,8 @@ export class ArmoredHeistMission extends Mission<string> {
             } else if (!engineer || engineer.hitPoints <= 0) {
                 return disbandMission("engineer-lost-before-board");
             } else {
-                if (tick - this.createdAt > 2100) return disbandMission("board-timeout");
+                if (!this.isUsableEmptyTransport(transport, player.name, engineer.rules.size)) return disbandMission("transport-unavailable");
+                if (age > BOARD_DEADLINE_TICKS) return disbandMission("board-timeout");
                 const sep = posOf(engineer).distanceTo(posOf(transport));
                 if (sep > 4) {
                     this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, posOf(engineer)));
@@ -626,8 +722,7 @@ export class ArmoredHeistMission extends Mission<string> {
             const targetCheckTile = game.mapApi.getTile(Math.round(this.plan.targetPos.x), Math.round(this.plan.targetPos.y));
             if (targetCheckTile && game.mapApi.isVisibleTile(targetCheckTile, player.name) && !isObservedLivingUnit(target)) {
                 if (posOf(transport).distanceTo(this.home) <= 5) {
-                    this.submit(context, transport, BatchableAction.noTarget(transport.id, OrderType.DeploySelected));
-                    return disbandMission("target-destroyed-returned");
+                    return this.finishOrRecover(context, transport, "target-destroyed-returned");
                 }
                 this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, this.home));
                 return noop();
@@ -635,11 +730,10 @@ export class ArmoredHeistMission extends Mission<string> {
 
             // Abort back home if transport drops below 35% HP before reaching the drop zone
             if (transport.hitPoints < transport.maxHitPoints * 0.35 && posOf(transport).distanceTo(this.plan.dropTile) > 9) {
-                this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, this.home));
                 if (posOf(transport).distanceTo(this.home) <= 6) {
-                    this.submit(context, transport, BatchableAction.noTarget(transport.id, OrderType.DeploySelected));
-                    return disbandMission("aborted-heavy-fire");
+                    return this.finishOrRecover(context, transport, "aborted-heavy-fire");
                 }
+                this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, this.home));
                 return noop();
             }
 
@@ -664,7 +758,7 @@ export class ArmoredHeistMission extends Mission<string> {
 
             if (atDropZone) {
                 if (!isObservedLivingUnit(target)) {
-                    return disbandMission("target-missing-on-arrival");
+                    return this.finishOrRecover(context, transport, "target-missing-on-arrival");
                 }
                 this.stage = "unloading";
                 this.submit(context, transport, BatchableAction.noTarget(transport.id, OrderType.DeploySelected));
@@ -678,7 +772,7 @@ export class ArmoredHeistMission extends Mission<string> {
         if (this.stage === "unloading" || this.stage === "capturing") {
             if (!isObservedLivingUnit(target)) {
                 clearHoldingHeistBunker(game, player.name);
-                return disbandMission("target-destroyed");
+                return this.finishOrRecover(context, transport, "target-destroyed");
             }
             this.tryPrechargeOffensiveBunker(context, tick + 240);
             if (engineer && engineer.hitPoints > 0) {
@@ -856,7 +950,7 @@ export class ArmoredHeistMissionFactory {
         const availVeh = player.production.getAvailableObjects(QueueType.Vehicles);
         const engRule = availInf.find((r) => r.name === engineerName);
         const transRule = availVeh.find((r) => r.name === transportName);
-        if (!engRule || !transRule) return;
+        if (!engRule || !transRule || !canCarryHeistEngineer(engRule.size, transRule.passengers, transRule.sizeLimit)) return;
 
         const ownUnits = game
             .getVisibleUnits(player.name, "self")
@@ -883,6 +977,7 @@ export class ArmoredHeistMissionFactory {
                       (u) =>
                           u.name === transportName &&
                           (u.passengerSlotCount ?? 0) === 0 &&
+                          canCarryHeistEngineer(engRule.size, u.passengerSlotMax ?? u.rules.passengers, u.rules.sizeLimit) &&
                           u.hitPoints >= u.maxHitPoints * 0.85 &&
                           u.canMove,
                   )

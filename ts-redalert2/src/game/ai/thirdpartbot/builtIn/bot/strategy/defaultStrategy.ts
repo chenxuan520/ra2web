@@ -21,7 +21,7 @@ import { RadiationTransportFactory } from "../logic/mission/missions/radiationTr
 import { FieldArmyMission } from "../logic/mission/missions/fieldArmyMission";
 import { DogEscortMission } from "../logic/mission/missions/dogEscortMission";
 import { HarassmentMissionFactory } from "../logic/mission/missions/harassmentMission";
-import { ensurePerimeterScout } from "../logic/mission/missions/perimeterScoutMission";
+import { ensurePerimeterScout, PerimeterScoutMission } from "../logic/mission/missions/perimeterScoutMission";
 import { ensureAirStrikeWing } from "../logic/mission/missions/airStrikeMission";
 import { ensureTerrorDrone } from "../logic/mission/missions/terrorDroneMission";
 import { ensureVehicleRepair } from "../logic/mission/missions/vehicleRepairMission";
@@ -160,7 +160,9 @@ export class DefaultStrategy implements Strategy {
             }
             this.fieldArmy.setPlan(composition);
             if (!this.dogEscort && context.player.production.getAvailableObjects().some(rule => ["HTNK", "MTNK"].includes(rule.name))) {
-                this.dogEscort = new DogEscortMission(this.fieldArmy, logger);
+                this.dogEscort = new DogEscortMission(this.fieldArmy, logger, true, game =>
+                    missionController.getMissions().some(mission => mission instanceof PerimeterScoutMission &&
+                        mission.getUnitsOfTypes(game, "DOG", "ADOG").some(dog => dog.hitPoints > 0 && !dog.isWarpedOut)));
                 missionController.addMission(this.dogEscort);
             }
             if (!this.minerEscort) {
