@@ -866,3 +866,14 @@ test("a press does not replace an unrelated visible attack already in progress",
     expect(f.army.isPressureCore(f.tanks[0].id)).toBe(false);
     expect(f.army.getAttackArea().x).toBe(65);
 });
+
+
+test("an infected tank remains controllable but cannot fill the press core or suppress home reserve", () => {
+    const f = productionPressure();
+    f.tanks[0].hasActiveParasite = true;
+    f.run();
+    expect(f.army.getUnitIds()).toContain(f.tanks[0].id);
+    expect(f.army.isAttacking()).toBe(false);
+    expect(f.tanks.some(tank => f.army.isPressureCore(tank.id))).toBe(false);
+    expect(f.radius()).toBe(7);
+});

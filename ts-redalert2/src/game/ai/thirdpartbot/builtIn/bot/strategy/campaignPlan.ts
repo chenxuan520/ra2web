@@ -154,7 +154,7 @@ export class BrutalCampaignPlanner {
         const refineries = units.filter(unit => unit.rules.refinery && isReady(unit));
         const factories = units.filter(unit => unit.rules.weaponsFactory && isReady(unit));
         const miners = units.filter(unit => unit.rules.harvester);
-        const core = units.filter(isCore);
+        const core = units.filter(unit => isCore(unit) && unit.hasActiveParasite !== true);
         const incomePerTick = this.readIncome(game, tick, units, miners, refineries);
         this.operated ||= factories.length > 0 && refineries.length > 0 && miners.length > 0;
         this.peakArmor = Math.max(this.peakArmor, core.length);

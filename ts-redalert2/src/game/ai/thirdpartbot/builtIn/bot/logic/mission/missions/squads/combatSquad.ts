@@ -31,6 +31,7 @@ import { antiAirThreats, getAirEvasionPoint, getAirTransitWaypoint, isAirAttackA
 import { selectTerrainAdvantageStagingPoint } from "../../../common/utilityEngine";
 import { canShootPressureStructure, hasPressureArmorContact, type PressureApproach } from "../pressureObjective";
 import { planAntiParasiteVolley } from "./antiParasiteVolley";
+import { InfectionResponse } from "./infectionResponse";
 
 const TARGET_UPDATE_INTERVAL_TICKS = 10;
 const BRUTAL_UPDATE_INTERVAL_TICKS = 6;
@@ -84,6 +85,7 @@ export class CombatSquad implements Squad {
     private marchHolding = new Set<number>();
     private desolatorTactics = new DesolatorTactics();
     private protectAir = true;
+    private readonly infectionResponse = new InfectionResponse();
     private cachedStageAnchor?: { tick: number; baseKey: string; anchor: Vector2 };
 
     /**
@@ -210,12 +212,14 @@ export class CombatSquad implements Squad {
 
                 const committedDamage = new Map<number, number>();
                 const unitDataCache = new Map<number, UnitData | undefined>(nearbyHostiles.map(unit => [unit.id, unit]));
+                const ownField = brutal && !!context.campaign && mission.getUniqueName() === "fieldArmy";
+                const availableToForm = (unit: UnitData) => !ownField || unit.hasActiveParasite !== true;
                 // F1 march cohesion: on the way to a distant objective the leading vanguard units wait for the vanguard body,
                 // never freezing the front line for newly spawned reinforcements far back at base.
                 const marchDistance = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(targetPoint);
                 const marchCohesion = brutal && sp(game, context.player.name, 'assault.marchCohesion') === 1;
                 const groundMarchers = marchCohesion && !this.defendArea
-                    ? units.filter(unit => unit.zone !== ZoneType.Air) : [];
+                    ? units.filter(unit => unit.zone !== ZoneType.Air && availableToForm(unit)) : [];
                 const minMarchDist = groundMarchers.length >= 3 ? Math.min(...groundMarchers.map(marchDistance)) : 0;
                 const marchers = groundMarchers.filter(unit => marchDistance(unit) <= minMarchDist + 28);
                 const marchMedian = marchers.length >= 3
@@ -238,20 +242,31 @@ export class CombatSquad implements Squad {
                 });
                 // Spread on approach. Once the front has a shot, let the rear engage without reordering firing positions.
                 const spreaders = brutal && sp(game, context.player.name, 'assault.engageSpread') === 1
-                    ? units.filter(unit => (unit.type as any) === ObjectType.Vehicle && unit.zone !== ZoneType.Air && !!unit.primaryWeapon && !isMissileArtillery(unit)) : [];
+                    ? units.filter(unit => (unit.type as any) === ObjectType.Vehicle && unit.zone !== ZoneType.Air &&
+                        availableToForm(unit) && !!unit.primaryWeapon && !isMissileArtillery(unit)) : [];
                 const spreadBeforeContact = spreaders.length >= 3 && !observations.some(({ unit, hostiles }) =>
                     unit.zone === ZoneType.Ground && CORE_TANK_NAMES.has(unit.name) && spreaders.includes(unit) &&
                     hasTankContact(unit, hostiles, game));
                 const spreadCenter = spreadBeforeContact ? new Vector2(
                     spreaders.reduce((sum, unit) => sum + unit.tile.rx, 0) / spreaders.length,
                     spreaders.reduce((sum, unit) => sum + unit.tile.ry, 0) / spreaders.length) : undefined;
-                const parasiteVolley = brutal && context.campaign && mission.getUniqueName() === "fieldArmy"
+                const infection = ownField ? this.infectionResponse.plan(game, playerData, observations, targetPoint, this.lastOrderGiven,
+                    (unit, point) => this.desolatorTactics.isSafeMove(unit, point)) : undefined;
+                const parasiteVolley = ownField
                     ? planAntiParasiteVolley(game, context.player.name, observations.filter(({ unit }) =>
-                        CORE_TANK_NAMES.has(unit.name) && !isFiringBurst(unit) && unit.canMove &&
+                        CORE_TANK_NAMES.has(unit.name) && unit.hasActiveParasite !== true && !isFiringBurst(unit) && unit.canMove &&
                         unit.hitPoints >= unit.maxHitPoints * 0.3 && tick >= (this.maneuverUntil.get(unit.id) ?? 0) &&
                         this.desolatorTactics.isSafeMove(unit, new Vector2(unit.tile.rx, unit.tile.ry))))
                     : undefined;
                 for (const { unit, hostiles, localHostiles } of observations) {
+                    const reaction = infection?.get(unit.id);
+                    const previous = this.lastOrderGiven[unit.id];
+                    if (ownField && previous?.orderType === OrderType.ForceAttack &&
+                        (reaction?.orderType !== OrderType.ForceAttack || reaction.targetId !== previous.targetId)) {
+                        // A cured or reassigned host is no longer a friendly attack target.
+                        this.submitActionIfNew(actionBatcher, reaction ?? BatchableAction.noTarget(unit.id, OrderType.Stop), unit, tick);
+                        continue;
+                    }
                     if (brutal && canSidestepCrusher(unit)) {
                         const crushers = localHostiles.filter(isObservedGroundCrusher);
                         for (const { id, tile: { rx, ry, z } } of crushers) {
@@ -303,6 +318,10 @@ export class CombatSquad implements Squad {
                     if (parasiteVolley?.shooters.has(unit.id)) {
                         this.submitActionIfNew(actionBatcher,
                             BatchableAction.toTargetId(unit.id, OrderType.Attack, parasiteVolley.target.id), unit, tick);
+                        continue;
+                    }
+                    if (reaction) {
+                        this.submitActionIfNew(actionBatcher, reaction, unit, tick);
                         continue;
                     }
                     const retreat = brutal ? getTacticalRetreatPoint(unit, hostiles, game.mapApi,

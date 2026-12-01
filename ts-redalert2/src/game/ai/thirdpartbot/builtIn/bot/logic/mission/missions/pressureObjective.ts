@@ -19,7 +19,7 @@ export function isPressureStructure(unit: UnitData): boolean {
 }
 
 export function isPressureCoreReady(game: GameApi, player: string, unit: UnitData, target: UnitData): boolean {
-    return isObservedLivingUnit(unit) && unit.zone === ZoneType.Ground && !unit.onBridge && unit.canMove === true &&
+    return isObservedLivingUnit(unit) && unit.hasActiveParasite !== true && unit.zone === ZoneType.Ground && !unit.onBridge && unit.canMove === true &&
         unit.maxHitPoints! > 0 && unit.hitPoints! >= unit.maxHitPoints! * sp(game, player, 'assault.lateAdvantageMinHpFraction') &&
         !!directWeapon(game, unit, target);
 }

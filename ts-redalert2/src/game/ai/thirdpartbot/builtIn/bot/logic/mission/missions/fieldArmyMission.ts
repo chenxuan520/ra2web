@@ -76,7 +76,9 @@ export class FieldArmyMission extends Mission {
             !!(this.plan.composition.E1 || this.plan.composition.E2);
         const misplaced = mobileRoles && !openingInfantry ? units.filter(unit => unit.name === "E2").map(unit => unit.id) : [];
         if (misplaced.length) return releaseUnits(misplaced);
-        const armor = units.filter(unit => ["MTNK", "HTNK", "MGTK", "APOC", "SREF"].includes(unit.name));
+        const fighting = context.difficulty === "brutal" && context.campaign
+            ? units.filter(unit => unit.hasActiveParasite !== true) : units;
+        const armor = fighting.filter(unit => ["MTNK", "HTNK", "MGTK", "APOC", "SREF"].includes(unit.name));
         const air = units.filter(unit => unit.zone === ZoneType.Air);
         const infantry = units.filter(unit => (unit.type as any) === ObjectType.Infantry);
         const enemies = game.getVisibleUnits(player.name, "enemy").map(id => game.getUnitData(id))
@@ -119,7 +121,7 @@ export class FieldArmyMission extends Mission {
 
         // Dynamic combat strength evaluation across both armies and defensive structures
         let ourPower = 0;
-        for (const unit of units) {
+        for (const unit of fighting) {
             if (["HTNK", "MTNK"].includes(unit.name)) ourPower += sp(game, player.name, 'assault.coreArmorPower');
             else if (["APOC", "SREF", "MGTK"].includes(unit.name)) ourPower += sp(game, player.name, 'assault.heavyArmorPower');
             else if (["HTK", "FV"].includes(unit.name)) ourPower += sp(game, player.name, 'assault.counterArmorPower');
@@ -170,7 +172,8 @@ export class FieldArmyMission extends Mission {
         const lateCleanup = context.difficulty === "brutal" &&
             canCleanupCrippledEnemy(tick, armor.length, enemyArmor, enemyDefences, enemyAircraft, enemies);
         const airAssault = air.length >= sp(game, player.name, 'assault.airAssaultCount') || kirovCount >= 1;
-        const center = this.getCenterOfMass() ?? rally;
+        const center = fighting.length === units.length ? this.getCenterOfMass() ?? rally : fighting.length
+            ? fighting.reduce((sum, unit) => sum.add(location(unit)), new Vector2()).multiplyScalar(1 / fighting.length) : rally;
         const nearestHomeThreat = homeThreats.length
             ? [...homeThreats].sort((a, b) => location(a).distanceTo(center) - location(b).distanceTo(center) || a.id - b.id)[0]
             : undefined;
@@ -239,7 +242,7 @@ export class FieldArmyMission extends Mission {
             if (!nearestApproach && canAssault && !holdingSovietReserve) consideredObjective = chooseObjective();
             const contactId = nearestApproach?.id ?? consideredObjective?.targetId;
             const contact = nearestApproach ? location(nearestApproach) : consideredObjective?.location;
-            const engagement = contact && estimateLocalEngagement(game, player.name, units, armor, enemies, contact,
+            const engagement = contact && estimateLocalEngagement(game, player.name, fighting, armor, enemies, contact,
                 sp(game, player.name, 'assault.marchArrive'), sp(game, player.name, 'assault.fieldTargetRadius'));
             if (engagement) {
                 // A selected counterattack uses the lower retreat bound to avoid reversing course at parity.
