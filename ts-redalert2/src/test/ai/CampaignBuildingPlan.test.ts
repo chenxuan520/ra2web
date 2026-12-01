@@ -25,6 +25,7 @@ function fixture(existingRefineries = 2, existingFactories = 1) {
         ...Array.from({ length: 4 }, () => building({ name: "MTNK", type: ObjectType.Vehicle }, 19, 18))];
     const enemies: typeof own = [];
     const hidden = new Set<string>();
+    const invalid = new Set<string>();
     const player = { name: "bot", country: { name: "Americans" }, startLocation: new Vector2(20, 10),
         credits: 8000, power: { total: 400, drain: 120, isLowPower: false } };
     let tick = 9000;
@@ -39,7 +40,7 @@ function fixture(existingRefineries = 2, existingFactories = 1) {
         getUnitData: (id: number) => id < 1000 ? own[id] : enemies[id - 1000],
         getBuildingPlacementData: () => ({ foundation: { width: 4, height: 3 } }),
         canPlaceBuilding: (_player: string, _name: string, position: { rx: number; ry: number }) =>
-            places.some(place => place.rx === position.rx && place.ry === position.ry),
+            places.some(place => place.rx === position.rx && place.ry === position.ry && !invalid.has(place.id)),
         mapApi: {
             getRealMapSize: () => ({ width: 64, height: 64 }), getTile: tile,
             getAllTilesResourceData: () => [ore], isVisibleTile: (t: { id: string }) => !hidden.has(t.id),
@@ -52,7 +53,7 @@ function fixture(existingRefineries = 2, existingFactories = 1) {
             },
         },
     };
-    return { player, hidden, ore, pathCalls: () => pathCalls,
+    return { player, hidden, invalid, ore, pathCalls: () => pathCalls,
         threaten() { enemies.push(building({ name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true }, 23, 10)); },
         buildRadar() { own.push(building({ name: "GAAIRC", type: ObjectType.Building }, 50, 50)); },
         propose(options: object[], campaign?: BrutalCampaignPlan,
@@ -150,4 +151,14 @@ test("the opening grid waits for load during development and keeps established p
     f.player.power.drain = 210;
     f.player.power.isLowPower = true;
     expect(f.propose([power], development("miner"))).toMatchObject({ rulesName: power.name, priority: 100 });
+});
+
+test("the funded resource transition requests its exact verified site without substituting an unrelated dock", () => {
+    const f = fixture();
+    const plan = { ...development("refinery", 700), developmentForecastTicks: 900, resourceTransition: {
+        id: 9000, patch: new Vector2(29, 11), site: { name: refinery.name, tile: { rx: 12, ry: 10, z: 0 } as any },
+    } };
+    expect(f.propose([refinery], plan)).toMatchObject({ rulesName: refinery.name, rx: 12, ry: 10 });
+    f.invalid.add("12,10");
+    expect(f.propose([refinery], plan)).toEqual({ type: "noop" });
 });

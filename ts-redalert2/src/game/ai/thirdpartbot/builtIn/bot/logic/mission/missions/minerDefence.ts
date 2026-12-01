@@ -91,7 +91,7 @@ export class MinerDefence {
 
             // Active Gem Prioritization & Multi-Patch Harvester Balancing
             distributeBrutalMiners(game, player.name, player.actions, allMiners.filter(miner => miner.canMove && !threatened.has(miner.id)),
-                enemies, this.gemOrderMemory, this.active?.id);
+                enemies, this.gemOrderMemory, this.active?.id, context.campaign?.resourceTransition);
         }
     }
 }

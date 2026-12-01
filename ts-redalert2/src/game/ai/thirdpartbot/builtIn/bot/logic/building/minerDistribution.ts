@@ -3,11 +3,13 @@ import { sp } from "../../strategy/params";
 import { GameApi, OrderType, Tile, UnitData, Vector2 } from "../../../game-api";
 import { getVisibleResourcePatches, getVisibleResourceTilesNear, scoreResourcePatchUtility } from "./baseStretchPlacement";
 import { getKnownEnemyBuildings } from "../common/enemyIntel";
+import type { ResourceTransitionPlan } from "./resourceTransition";
 
 export type MinerOrderMemory = Map<number, {
     tick: number;
     activeSwitch: boolean;
     localOre?: { tile: Tile; refineryId: number };
+    transitionId?: number;
 }>;
 
 const ORE_MIGRATION_TICK = 6000;
@@ -29,6 +31,7 @@ export function distributeBrutalMiners(
     enemies: UnitData[],
     orderMemory: MinerOrderMemory,
     excludedMinerId?: number,
+    transition?: ResourceTransitionPlan,
 ): void {
     if (!allMiners.length || !game.mapApi?.getAllTilesResourceData || !game.mapApi?.isVisibleTile) {
         return;
@@ -63,6 +66,18 @@ export function distributeBrutalMiners(
         !enemyCombatants.some(e => (e.tile.rx - tile.rx) ** 2 + (e.tile.ry - tile.ry) ** 2 <= gemThreatRadius ** 2) &&
         !knownEnemyBuildings.some(b => (b.tile.rx - tile.rx) ** 2 + (b.tile.ry - tile.ry) ** 2 <= 22 * 22);
     const isSafeVisibleTile = (tile: Tile): boolean => game.mapApi.isVisibleTile(tile, playerName) && isSafeResourceTile(tile);
+
+    const order = transition?.gather;
+    const transitionMiner = order && allMiners.find(miner => miner.id === order.minerId && miner.id !== excludedMinerId &&
+        miner.canMove && !miner.onBridge && miner.hitPoints >= miner.maxHitPoints * minHpRatio && isSafeVisibleTile(miner.tile));
+    if (order && transition && transitionMiner?.isIdle && transitionMiner.harvestedOre === 0 && transitionMiner.harvestedGems === 0 &&
+        orderMemory.get(transitionMiner.id)?.transitionId !== transition.id && isSafeVisibleTile(order.tile)) {
+        const resource = game.mapApi.getTileResourceData?.(order.tile);
+        if (resource && resource.ore + resource.gems > 0) {
+            actions.orderUnits([transitionMiner.id], OrderType.Gather, order.tile.rx, order.tile.ry);
+            orderMemory.set(transitionMiner.id, { tick, activeSwitch: false, transitionId: transition.id });
+        }
+    }
 
     const patches = getVisibleResourcePatches(game, playerData);
     const bestHomeOreUtility = patches
@@ -122,7 +137,7 @@ export function distributeBrutalMiners(
 
     const reserveLocalWarMiner = (): number | undefined => {
         if (tick < ORE_MIGRATION_TICK || allMiners.length < 3 || !game.mapApi.findPath || !game.mapApi.getTile) return;
-        const miners = allMiners.filter(m => m.name === "HARV" && m.id !== excludedMinerId &&
+        const miners = allMiners.filter(m => m.name === "HARV" && m.id !== excludedMinerId && m.id !== transitionMiner?.id &&
             !m.onBridge && m.hitPoints >= m.maxHitPoints * minHpRatio && m.rules.storage > 0 &&
             m.rules.speedType !== undefined).sort((a, b) => a.id - b.id);
         if (miners.length < 3) return;
@@ -204,7 +219,7 @@ export function distributeBrutalMiners(
         }
     };
     const localWarMiner = reserveLocalWarMiner();
-    const retainMiner = (m: UnitData) => m.id === excludedMinerId || m.id === localWarMiner;
+    const retainMiner = (m: UnitData) => m.id === excludedMinerId || m.id === localWarMiner || m.id === transitionMiner?.id;
 
     // Utility-filtered gem allocation preserves a dedicated local miner's route.
     if (gemResources.length > 0) {

@@ -2,6 +2,7 @@ import { Coords } from "@/game/Coords";
 import { BuildStatus } from "@/game/gameobject/Building";
 import { GameApi, ObjectType, PlayerData, QueueStatus, QueueType, UnitData, Vector2, ZoneType } from "../../game-api";
 import { getVisibleResourcePatches } from "../logic/building/baseStretchPlacement";
+import { ResourceTransitionPlanner, type ResourceTransitionPlan } from "../logic/building/resourceTransition";
 import { CAMPAIGN_QUEUES, CASH_FORECAST_TICKS, campaignBuildTicks, canFundCampaignDevelopment,
     remainingQueueCost, type OwnQueueSnapshot } from "../logic/building/campaignProductionBudget";
 import type { SupabotContext } from "../logic/common/context";
@@ -28,6 +29,7 @@ export interface BrutalCampaignPlan {
     readonly incomePerTick: number;
     readonly development?: CampaignDevelopment;
     readonly developmentForecastTicks?: number;
+    readonly resourceTransition?: ResourceTransitionPlan;
 }
 
 const ASSESS_INTERVAL = 24;
@@ -123,6 +125,7 @@ export class BrutalCampaignPlanner {
     private operated = false;
     private peakArmor = 0;
     private pendingDevelopment?: PendingDevelopment;
+    private readonly resources = new ResourceTransitionPlanner();
     private previousAssets = "";
     private readonly deferred = new Map<CampaignDevelopment, number>();
     private incomeValues?: readonly [number, number];
@@ -196,17 +199,27 @@ export class BrutalCampaignPlanner {
                 unit.hitPoints! >= unit.maxHitPoints! * sp(game, data.name, 'assault.lateAdvantageMinHpFraction') &&
                 pointOf(unit).distanceTo(pointOf(factory)) <= sp(game, data.name, 'pressure.armyHomeThreatRadius')).length >=
                     sp(game, data.name, 'economy.safeExpansionCoreCount'));
+        let resourceTransition = this.resources.update({
+            game, player: data, miners, enemies, refineries: units.filter(unit => unit.rules.refinery),
+            refineryRule: rules.find(unit => unit.refinery),
+        }, intent === "develop" && !homeThreat);
+        const transitionSite = !resourceTransition && this.resources.candidateSite();
         const choice = intent === "develop" ? this.chooseDevelopment(game, data, player.production, {
             refineries: refineries.length, factories: factories.length,
             yards: assets.filter(({ unit }) => unit.rules.constructionYard).length,
             miners: miners.length, armor: core.length, incomePerTick, reserveCredits, guardedIncome, rules, enemies, hasLab,
+            transitionSite: !!transitionSite,
         }) : undefined;
         const development = choice?.operation;
 
+        if (transitionSite && development === "refinery" && choice?.forecastTicks !== undefined &&
+            !player.production.getQueueData(QueueType.Structures).items.some(item => item.rules.refinery)) {
+            resourceTransition = this.resources.fund(tick, choice.forecastTicks);
+        }
         const pressureReady = !development && core.length >= 4 && miners.length >= 2 &&
             (enemies.some(isCore) || core.length >= 6);
         this.previous = { intent: intent === "develop" && pressureReady ? "press" : intent,
-            homeThreat, reserveCredits, incomePerTick, development, developmentForecastTicks: choice?.forecastTicks };
+            homeThreat, reserveCredits, incomePerTick, development, developmentForecastTicks: choice?.forecastTicks, resourceTransition };
         return this.previous;
     }
 
@@ -236,6 +249,7 @@ export class BrutalCampaignPlanner {
     private chooseDevelopment(game: GameApi, data: PlayerData, production: SupabotContext["player"]["production"], limits: {
         refineries: number; factories: number; yards: number; miners: number; armor: number; incomePerTick: number;
         reserveCredits: number; guardedIncome: boolean; rules: UnitData["rules"][]; enemies: UnitData[]; hasLab: boolean;
+        transitionSite: boolean;
     }): DevelopmentChoice | undefined {
         const { refineries, factories, yards, miners, armor, incomePerTick, reserveCredits, guardedIncome, rules, enemies, hasLab } = limits;
         if (!factories || !refineries || !miners || armor < 2) return undefined;
@@ -288,7 +302,8 @@ export class BrutalCampaignPlanner {
         const reachableExpansion = patches.some(patch => !patch.isServed && patch.distToRefinery <= 18 &&
             patch.oreValue + patch.gemValue >= (refinery?.cost ?? Infinity));
         if (refinery && refineries < 3 &&
-            (refineries === 1 && servedValue >= refinery.cost || reachableExpansion && servedValue < refinery.cost * 2)) {
+            (limits.transitionSite || refineries === 1 && servedValue >= refinery.cost ||
+                reachableExpansion && servedValue < refinery.cost * 2)) {
             const choice = offer("refinery", refinery);
             if (choice) return choice;
         }

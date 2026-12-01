@@ -410,11 +410,12 @@ export function getBrutalRefineryPlacement(
     game: GameApi,
     playerData: PlayerData,
     technoRules: TechnoRules,
+    requiredPatch?: VisibleResourcePatch,
 ): { rx: number; ry: number } | undefined {
     const placementData = game.getBuildingPlacementData(technoRules.name) as any;
     const fw = placementData?.foundation?.width ?? 4;
     const fh = placementData?.foundation?.height ?? 3;
-    const patches = getVisibleResourcePatches(game, playerData).filter((p) => p.isSafe);
+    const patches = (requiredPatch ? [requiredPatch] : getVisibleResourcePatches(game, playerData)).filter(p => p.isSafe);
     if (patches.length === 0) return undefined;
 
     const existingRefineries = game

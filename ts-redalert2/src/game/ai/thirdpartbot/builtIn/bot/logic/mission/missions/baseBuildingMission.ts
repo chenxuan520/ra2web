@@ -16,6 +16,7 @@ import { getBrutalRefineryPlacement } from "../../building/baseStretchPlacement"
 import { isDemandManagedPowerPlant } from "../../building/powerPlant";
 import { selectAntiHeistBunkerSlamTile, selectOptimalDefenseMatrixTile } from "../../common/utilityEngine";
 import { readStrategicSituation } from "../../../strategy/nationalComposition";
+import { sp } from "../../../strategy/params";
 
 const LATE_TECH_BUILDINGS = new Set(["GATECH", "NATECH", "GASPYSAT", "NAMISL", "NAIRON", "GAWEAT", "GACHRO"]);
 
@@ -62,11 +63,11 @@ export class BaseBuildingMission extends Mission {
                 const crossesReserve = !usesLedger && campaign.reserveCredits > 0 && playerData.credits - option.cost < campaign.reserveCredits;
                 if (defer || crossesReserve) return { option, priority: 0, development };
             }
-            return {
-                option,
-                priority: this.getPriorityForBuildingOption(option, game, playerData, threatCache, context.difficulty, committed, budgetPower),
-                development,
-            };
+            const ordinaryPriority = this.getPriorityForBuildingOption(option, game, playerData, threatCache,
+                context.difficulty, committed, budgetPower);
+            const fundedTransition = campaign?.development === "refinery" && campaign.resourceTransition?.site?.name === option.name;
+            return { option, priority: fundedTransition ? Math.max(ordinaryPriority, sp(game, playerData.name, 'economy.extraRefineryPriority')) : ordinaryPriority,
+                development };
         });
 
         if (context.difficulty === "brutal") {
@@ -83,9 +84,14 @@ export class BaseBuildingMission extends Mission {
             }
             for (const candidate of candidates) {
                 // New expansion should have a known safe resource site before spending on it.
-                const location = campaign?.development === "refinery" && candidate.development === "refinery"
-                    ? getBrutalRefineryPlacement(game, playerData, candidate.option)
-                    : this.getBestLocationForStructure(game, playerData, candidate.option, context.difficulty);
+                const site = campaign?.development === "refinery" &&
+                    campaign.resourceTransition?.site?.name === candidate.option.name
+                    ? campaign.resourceTransition.site : undefined;
+                const location = site
+                    ? (game.canPlaceBuilding(playerData.name, site.name, site.tile) ? site.tile : undefined)
+                    : campaign?.development === "refinery" && candidate.development === "refinery"
+                        ? getBrutalRefineryPlacement(game, playerData, candidate.option)
+                        : this.getBestLocationForStructure(game, playerData, candidate.option, context.difficulty);
                 if (location) {
                     return buildStructureAtLocation(candidate.option.name, candidate.priority, location.rx, location.ry);
                 }
