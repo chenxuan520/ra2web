@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
-import { ObjectType, OrderType, QueueStatus, SpeedType, Vector2, ZoneType } from "../../game/ai/thirdpartbot/builtIn/game-api";
+import { BuildStatus } from "@/game/gameobject/Building";
+import { AttackState, ObjectType, OrderType, QueueStatus, SpeedType, Vector2, ZoneType } from "../../game/ai/thirdpartbot/builtIn/game-api";
 import { ActionBatcher } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher";
 import { MissionController } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
 import { ArmoredHeistMission, defendOwnConYardAgainstHeist, isHoldingHeistBunker, markHoldingHeistBunker } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/armoredHeistMission";
 import { selectAntiHeistBunkerSlamTile } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/utilityEngine";
+import { runAssetMicroDirector } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/assetMicroDirector";
 import { FieldArmyMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/fieldArmyMission";
 
 function fixture() {
@@ -296,4 +298,76 @@ test.each(["ENGINEER", "SENGINEER"])("V6 pocket defense recognizes a visible gro
     expect(selectAntiHeistBunkerSlamTile(game, { name: "bot" } as any, rules)).toBeDefined();
     defendOwnConYardAgainstHeist(context);
     expect(orders[0]?.slice(0, 2)).toEqual([[yard.id], OrderType.Move]);
+});
+
+function yardDefenseFixture(rx = 55, ry = 98) {
+    const yard = {
+        id: 1, name: "GACNST", owner: "bot", tile: { rx: 56, ry: 97, z: 4 }, hitPoints: 927,
+        buildStatus: BuildStatus.Ready, foundation: { width: 4, height: 4 },
+        rules: { name: "GACNST", type: ObjectType.Building, constructionYard: true, capturable: true },
+    };
+    const bunker = {
+        id: 2, name: "GAPILL", owner: "bot", tile: { rx: 53, ry: 97, z: 4 }, hitPoints: 400,
+        buildStatus: BuildStatus.Ready, attackState: AttackState.PrepareToFire,
+        primaryWeapon: { cooldownTicks: 24 }, rules: { name: "GAPILL", type: ObjectType.Building },
+    };
+    const factory = {
+        id: 3, name: "GAWEAP", owner: "bot", tile: { rx: 62, ry: 103, z: 4 }, hitPoints: 1000,
+        rules: { name: "GAWEAP", type: ObjectType.Building, weaponsFactory: true },
+    };
+    const engineer = {
+        id: 4, name: "SENGINEER", owner: "enemy", tile: { rx, ry, z: 4 }, zone: ZoneType.Ground, onBridge: false,
+        rules: { name: "SENGINEER", type: ObjectType.Infantry, engineer: true, isSelectableCombatant: false },
+    };
+    let visible = true;
+    let tick = 8280;
+    const own = [yard, bunker, factory];
+    const game = {
+        getCurrentTick: () => tick,
+        getPlayerData: () => ({ credits: 424 }),
+        getVisibleUnits: (_name: string, side: string, filter: (rules: unknown) => boolean) =>
+            (side === "self" ? own : visible ? [engineer] : []).filter(unit => filter(unit.rules)).map(unit => unit.id),
+        getUnitData: (id: number) => [...own, engineer].find(unit => unit.id === id),
+    };
+    const orders: unknown[][] = [];
+    const context = { difficulty: "brutal", game, player: { name: "bot", actions: {
+        orderUnits: (...args: unknown[]) => orders.push(args),
+    } } } as any;
+    return { yard, factory, engineer, orders, hide() { visible = false; }, step(at = 8280) {
+        tick = at;
+        runAssetMicroDirector(context, () => {});
+    } };
+}
+
+test("the yard packs when a visible engineer is adjacent even with a nearby bunker on cooldown", () => {
+    const f = yardDefenseFixture();
+    f.step();
+    expect(f.orders).toEqual([[[f.yard.id], OrderType.Move, f.factory.tile.rx, f.factory.tile.ry]]);
+
+    f.yard.buildStatus = BuildStatus.BuildDown;
+    f.step(8286);
+    expect(f.orders).toHaveLength(1);
+});
+
+test("a covered yard still stands with an engineer outside footprint adjacency", () => {
+    const f = yardDefenseFixture(54, 98);
+    f.step();
+    expect(f.orders).toEqual([]);
+});
+
+test("the proximity override requires a visible ground approach on the yard's level", () => {
+    const hidden = yardDefenseFixture();
+    hidden.hide();
+    hidden.step();
+    expect(hidden.orders).toEqual([]);
+
+    const bridge = yardDefenseFixture();
+    bridge.engineer.onBridge = true;
+    bridge.step();
+    expect(bridge.orders).toEqual([]);
+
+    const cliff = yardDefenseFixture();
+    cliff.engineer.tile.z++;
+    cliff.step();
+    expect(cliff.orders).toEqual([]);
 });

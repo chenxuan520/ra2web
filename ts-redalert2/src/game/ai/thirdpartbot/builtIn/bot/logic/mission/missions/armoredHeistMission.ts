@@ -1,3 +1,4 @@
+import { BuildStatus } from "@/game/gameobject/Building";
 import { estimatedCombatWeapons, isObservedLivingUnit } from "../../common/observedUnit";
 import { GameApi, ObjectType, OrderType, QueueStatus, QueueType, SpeedType, TechnoRules, Tile, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
@@ -69,9 +70,7 @@ export function isHoldingHeistBunker(game: GameApi, playerName: string, building
 
 /**
  * Pro Anti-Heist Reflex (`秒拍口袋地堡 + 工程师贴脸秒收基地车防偷`):
- * If an enemy Engineer (`ENGINEER` / `SENGINEER`) gets within 5.5 tiles of our Construction Yard
- * without a friendly Pillbox/Sentry Gun or Dog right on top of it, pack the ConYard (`OrderType.Move`)
- * into an un-capturable MCV and order nearby units to eliminate the Engineer!
+ * Pack the Construction Yard when a visible engineer reaches its footprint or approaches an uncovered yard.
  */
 export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: DebugLogger): void {
     const { game, player } = context;
@@ -82,7 +81,8 @@ export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: D
         .getVisibleUnits(player.name, "enemy", (r) => r.name === "ENGINEER" || r.name === "SENGINEER")
         .map((id) => game.getUnitData(id))
         .filter((e): e is UnitData => isObservedLivingUnit(e) && !!e.tile &&
-            (e.zone === undefined || e.zone === ZoneType.Ground) && !e.onBridge);
+            (e.zone === undefined || e.zone === ZoneType.Ground) && !e.onBridge)
+        .sort((a, b) => a.id - b.id);
     if (enemyEngineers.length === 0) return;
 
     const ownBunkersAndDogs = game
@@ -99,18 +99,24 @@ export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: D
 
     for (const cyId of conyardIds) {
         const cy = game.getUnitData(cyId);
-        if (!cy?.tile) continue;
+        if (!cy?.tile || cy.buildStatus === BuildStatus.BuildDown) continue;
         const cyCenter = new Vector2(cy.tile.rx + 1.5, cy.tile.ry + 1.5);
 
-        const closingEngineer = enemyEngineers.find((eng) => posOf(eng).distanceTo(cyCenter) <= 5.8);
+        const closingEngineers = enemyEngineers.filter((eng) => posOf(eng).distanceTo(cyCenter) <= 5.8);
+        const adjacentEngineer = cy.rules.capturable && cy.foundation ? closingEngineers.find(eng => {
+            if (eng.tile.z !== cy.tile.z) return false;
+            const dx = Math.max(cy.tile.rx - eng.tile.rx, eng.tile.rx - (cy.tile.rx + cy.foundation.width - 1), 0);
+            const dy = Math.max(cy.tile.ry - eng.tile.ry, eng.tile.ry - (cy.tile.ry + cy.foundation.height - 1), 0);
+            return dx * dx + dy * dy <= 2;
+        }) : undefined;
+        const closingEngineer = adjacentEngineer ?? closingEngineers[0];
         if (!closingEngineer) continue;
 
-        // Check if an already-placed Pillbox/Sentry Gun or adjacent Dog has this Engineer covered
-        const coveredByDefense = ownBunkersAndDogs.some((g) => {
+        // Nearby defenses may be firing at other targets when an engineer reaches the yard.
+        if (!adjacentEngineer && ownBunkersAndDogs.some((g) => {
             const maxR = g.name === "DOG" || g.name === "ADOG" ? 3.5 : 6.0;
             return posOf(g).distanceTo(posOf(closingEngineer)) <= maxR;
-        });
-        if (coveredByDefense) continue;
+        })) continue;
 
         // Pack the ConYard (`OrderType.Move` -> `UndeployIntoTask`) toward our War Factory so the Engineer cannot capture it!
         const retreatTarget = factories[0]
