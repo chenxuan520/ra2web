@@ -19,7 +19,9 @@ import {
 } from "./brutalAssaultBrain";
 import { isArmedEnemyStructure } from "../../common/enemyIntel";
 import { findHarvesterRaidThreat } from "./minerEscortMission";
+import { estimateLocalEngagement, getProtectedRally } from "./localEngagement";
 
+const TARGET_UPDATE_INTERVAL = 30;
 const location = (unit: { tile: { rx: number; ry: number } }) => new Vector2(unit.tile.rx, unit.tile.ry);
 const isCashOutpost = (rules: TechnoRules) => rules.capturable && rules.produceCashAmount > 0;
 
@@ -31,6 +33,7 @@ export class FieldArmyMission extends Mission {
     private nextTargetCheck = 0;
     private targetId?: number;
     private interceptionTargetId?: number;
+    private heldGroundContact?: { id: number; until: number };
     private searchArea?: Vector2;
     private searchProgressAt = 0;
     private searchDistance = Infinity;
@@ -160,23 +163,6 @@ export class FieldArmyMission extends Mission {
         const lateCleanup = context.difficulty === "brutal" &&
             canCleanupCrippledEnemy(tick, armor.length, enemyArmor, enemyDefences, enemyAircraft, enemies);
         const airAssault = air.length >= sp(game, player.name, 'assault.airAssaultCount') || kirovCount >= 1;
-        const fieldAssault = holdingSovietReserve
-            ? airAssault && air.length === units.length
-            : canAssault || airAssault || infantry.length >= sp(game, player.name, 'assault.infantryAssaultCount');
-        if (fieldAssault || lateCleanup || infantryPush) {
-            this.attacking = true;
-        }
-        const outnumbered = enemyArmor > 0 && armor.length < Math.min(enemyArmor, sp(game, player.name, 'assault.retreatArmorCap'));
-        const powerDeficit = enemyPower > sp(game, player.name, 'assault.retreatPowerFloor') && forceRatio < sp(game, player.name, 'assault.retreatForceRatio');
-        const decimated = !lateCleanup && armor.length < (isLateGame ? sp(game, player.name, 'assault.decimatedLate') : (hasHeavyDefences ? sp(game, player.name, 'assault.decimatedVsHeavyDefence') : sp(game, player.name, 'assault.decimatedEarly')));
-        if (!infantryPush && !earlyRookiePressure && !lateCleanup && (decimated || outnumbered || powerDeficit || (units.length < sp(game, player.name, 'assault.exhaustedArmyCount') && !air.length))) {
-            const keepAirAssault = context.difficulty === "brutal"
-                ? shouldKeepBrutalAirAssaultWhenDecimated(air.length, kirovCount, enemyArmor)
-                : (air.length > 0 || kirovCount > 0);
-            if (!keepAirAssault) {
-                this.attacking = false;
-            }
-        }
         const center = this.getCenterOfMass() ?? rally;
         const nearestHomeThreat = homeThreats.length
             ? [...homeThreats].sort((a, b) => location(a).distanceTo(center) - location(b).distanceTo(center) || a.id - b.id)[0]
@@ -193,8 +179,87 @@ export class FieldArmyMission extends Mission {
         const canLaunchOuterInterception = !holdingSovietReserve && isArmorFormed && canIntercept &&
             !(holdTrickle && !mobileRoles && shouldHoldGrizzlyAssaultAgainstRhinos(armor, approachThreats, air.length, hasSiege));
 
-        if (tick >= this.nextTargetCheck) {
-            this.nextTargetCheck = tick + 30;
+        const canUpdateTarget = tick >= this.nextTargetCheck;
+        const nearestApproach = canUpdateTarget && canIntercept
+            ? [...approachThreats].sort((a, b) => location(a).distanceTo(center) - location(b).distanceTo(center) || a.id - b.id)[0]
+            : undefined;
+        // Keep the armored army on the main front while smaller missions can raid distant derricks.
+        const avoidRemoteOil = mobileRoles && armor.length > 0 && !lateCleanup;
+        const chooseObjective = () => {
+            const retargetFarRadius = sp(game, player.name, 'assault.retargetFarRadius');
+            const isMainObjective = (unit: { rules: TechnoRules; tile: { rx: number; ry: number } }) =>
+                !isCashOutpost(unit.rules) || center.distanceTo(location(unit)) <= retargetFarRadius;
+            const objectives = avoidRemoteOil ? enemies.filter(isMainObjective) : enemies;
+            const previous = objectives.find(enemy => enemy.id === this.targetId);
+            const prevDist = previous ? center.distanceTo(location(previous)) : Infinity;
+            const prevIsArmedDefense = previous && isArmedEnemyStructure(previous);
+            const nearbyArmedDefense = enemies.find(enemy =>
+                isArmedEnemyStructure(enemy) &&
+                center.distanceTo(location(enemy)) <= sp(game, player.name, 'assault.nearbyDefenseRadius')
+            );
+            const shouldRetarget = !previous ||
+                (!prevIsArmedDefense && !!nearbyArmedDefense) ||
+                (prevDist > retargetFarRadius && objectives.some(e => center.distanceTo(location(e)) <= sp(game, player.name, 'assault.retargetNearRadius'))) ||
+                ((previous.rules.type === ObjectType.Vehicle || (previous.type as any) === ObjectType.Vehicle) && !previous.rules.harvester && prevDist > sp(game, player.name, 'assault.chasingVehicleRadius') &&
+                    enemies.some(e => (e.type as any) === ObjectType.Building && center.distanceTo(location(e)) <= sp(game, player.name, 'assault.nearbyDefenseRadius')));
+
+            return (!shouldRetarget && previous)
+                ? { targetId: previous.id, location: location(previous), rules: previous.rules,
+                    isStructure: (previous.type as any) === ObjectType.Building || Boolean(previous.rules.constructionYard || previous.rules.refinery || previous.rules.weaponsFactory) }
+                : chooseBrutalStrategicObjective(game, player.name, center, objectives, hasSiege, forceRatio,
+                    avoidRemoteOil ? isMainObjective : undefined);
+        };
+        const campaign = context.difficulty === "brutal" ? context.campaign : undefined;
+        const protectedIntent = campaign?.intent === "defend" || campaign?.intent === "recover";
+        const massInfantry = infantry.length >= sp(game, player.name, 'assault.infantryAssaultCount');
+        const assessGroundLaunch = !!campaign && !this.attacking && !shouldDefendHomeThreat && !air.length &&
+            !hasSiege && !openingInfantry && !massInfantry && !lateCleanup;
+        let consideredObjective: ReturnType<typeof chooseObjective> | null = null;
+        let localSupportReady = true;
+        if (!assessGroundLaunch) this.heldGroundContact = undefined;
+        if (assessGroundLaunch && canUpdateTarget && (canAssault || canLaunchOuterInterception)) {
+            if (!nearestApproach && canAssault && !holdingSovietReserve) consideredObjective = chooseObjective();
+            const contactId = nearestApproach?.id ?? consideredObjective?.targetId;
+            const contact = nearestApproach ? location(nearestApproach) : consideredObjective?.location;
+            const engagement = contact && estimateLocalEngagement(game, player.name, units, armor, enemies, contact,
+                sp(game, player.name, 'assault.marchArrive'), sp(game, player.name, 'assault.fieldTargetRadius'));
+            if (engagement) {
+                // A selected counterattack uses the lower retreat bound to avoid reversing course at parity.
+                const continuingIntercept = nearestApproach && nearestApproach.id === this.interceptionTargetId;
+                const healthyCore = engagement.coreHpRatio >= sp(game, player.name, 'assault.lateAdvantageMinHpFraction');
+                const minFireRatio = !protectedIntent || continuingIntercept ? sp(game, player.name, 'assault.retreatForceRatio') :
+                    healthyCore ? sp(game, player.name, 'assault.emptyFieldForceRatio') : sp(game, player.name, 'assault.assaultForceRatio');
+                localSupportReady = engagement.fireRatio >= minFireRatio;
+                this.heldGroundContact = !localSupportReady && contactId !== undefined
+                    ? { id: contactId, until: tick + 2 * TARGET_UPDATE_INTERVAL } : undefined;
+            } else {
+                // Pulling back can put the same contact outside our short forecast.
+                // Briefly finish regrouping, then return to the ordinary unknown policy.
+                const hold = this.heldGroundContact;
+                localSupportReady = !hold || hold.id !== contactId || tick >= hold.until;
+                if (localSupportReady) this.heldGroundContact = undefined;
+            }
+        }
+        const commitGroundLaunch = !assessGroundLaunch || (canUpdateTarget && localSupportReady);
+        const fieldAssault = holdingSovietReserve
+            ? airAssault && air.length === units.length
+            : (canAssault && commitGroundLaunch) || airAssault || massInfantry;
+        if (fieldAssault || lateCleanup || infantryPush) {
+            this.attacking = true;
+        }
+        const outnumbered = enemyArmor > 0 && armor.length < Math.min(enemyArmor, sp(game, player.name, 'assault.retreatArmorCap'));
+        const powerDeficit = enemyPower > sp(game, player.name, 'assault.retreatPowerFloor') && forceRatio < sp(game, player.name, 'assault.retreatForceRatio');
+        const decimated = !lateCleanup && armor.length < (isLateGame ? sp(game, player.name, 'assault.decimatedLate') : (hasHeavyDefences ? sp(game, player.name, 'assault.decimatedVsHeavyDefence') : sp(game, player.name, 'assault.decimatedEarly')));
+        if (!infantryPush && !earlyRookiePressure && !lateCleanup && (decimated || outnumbered || powerDeficit || (units.length < sp(game, player.name, 'assault.exhaustedArmyCount') && !air.length))) {
+            const keepAirAssault = context.difficulty === "brutal"
+                ? shouldKeepBrutalAirAssaultWhenDecimated(air.length, kirovCount, enemyArmor)
+                : (air.length > 0 || kirovCount > 0);
+            if (!keepAirAssault) {
+                this.attacking = false;
+            }
+        }
+        if (canUpdateTarget) {
+            this.nextTargetCheck = tick + TARGET_UPDATE_INTERVAL;
             this.interceptionTargetId = undefined;
             let onUnexploredStartMarch = false;
             if (!this.attacking) {
@@ -202,15 +267,18 @@ export class FieldArmyMission extends Mission {
                     this.attackArea = location(nearestHomeThreat);
                     this.targetId = undefined;
                     this.interceptionTargetId = nearestHomeThreat.id;
-                } else if (canLaunchOuterInterception) {
-                    const intercept = [...approachThreats].sort((a, b) => location(a).distanceTo(center) - location(b).distanceTo(center) || a.id - b.id)[0];
-                    this.attackArea = location(intercept);
+                } else if (canLaunchOuterInterception && localSupportReady && nearestApproach) {
+                    this.attackArea = location(nearestApproach);
                     this.targetId = undefined;
-                    this.interceptionTargetId = intercept.id;
+                    this.interceptionTargetId = nearestApproach.id;
                 } else {
                     const forward = rally.clone().sub(playerData.startLocation);
                     if (forward.length() > 4) forward.multiplyScalar(4 / forward.length());
-                    this.attackArea = playerData.startLocation.clone().add(forward);
+                    const threat = assessGroundLaunch && protectedIntent ? campaign?.homeThreat : undefined;
+                    const asset = threat && anchors.find(base => location(base).equals(threat.asset));
+                    const protectedRally = asset && threat ? getProtectedRally(game, player.name, asset, threat.position,
+                        playerData.startLocation, sp(game, player.name, 'defense.reserveArmyRadius'), anchors) : undefined;
+                    this.attackArea = protectedRally ?? playerData.startLocation.clone().add(forward);
                     this.targetId = undefined;
                 }
             } else if ((homeThreats.length && (center.distanceTo(rally) < sp(game, player.name, 'defense.attackingHomeResponseRadius') || homeThreats.length >= sp(game, player.name, 'defense.attackingHomeResponseCount') || isDirectBaseAssault ||
@@ -220,36 +288,12 @@ export class FieldArmyMission extends Mission {
                 this.attackArea = location(nearestHomeThreat);
                 this.targetId = undefined;
                 this.interceptionTargetId = nearestHomeThreat.id;
-            } else if (canIntercept) {
-                const intercept = [...approachThreats].sort((a, b) => location(a).distanceTo(center) - location(b).distanceTo(center) || a.id - b.id)[0];
-                this.attackArea = location(intercept);
-                this.targetId = intercept.id;
-                this.interceptionTargetId = intercept.id;
+            } else if (nearestApproach) {
+                this.attackArea = location(nearestApproach);
+                this.targetId = nearestApproach.id;
+                this.interceptionTargetId = nearestApproach.id;
             } else {
-                // Keep the armored army on the main front while smaller missions can raid distant derricks.
-                const avoidRemoteOil = mobileRoles && armor.length > 0 && !lateCleanup;
-                const retargetFarRadius = sp(game, player.name, 'assault.retargetFarRadius');
-                const isMainObjective = (unit: { rules: TechnoRules; tile: { rx: number; ry: number } }) =>
-                    !isCashOutpost(unit.rules) || center.distanceTo(location(unit)) <= retargetFarRadius;
-                const objectives = avoidRemoteOil ? enemies.filter(isMainObjective) : enemies;
-                const previous = objectives.find(enemy => enemy.id === this.targetId);
-                const prevDist = previous ? center.distanceTo(location(previous)) : Infinity;
-                const prevIsArmedDefense = previous && isArmedEnemyStructure(previous);
-                const nearbyArmedDefense = enemies.find(enemy =>
-                    isArmedEnemyStructure(enemy) &&
-                    center.distanceTo(location(enemy)) <= sp(game, player.name, 'assault.nearbyDefenseRadius')
-                );
-                const shouldRetarget = !previous ||
-                    (!prevIsArmedDefense && !!nearbyArmedDefense) ||
-                    (prevDist > retargetFarRadius && objectives.some(e => center.distanceTo(location(e)) <= sp(game, player.name, 'assault.retargetNearRadius'))) ||
-                    ((previous.rules.type === ObjectType.Vehicle || (previous.type as any) === ObjectType.Vehicle) && !previous.rules.harvester && prevDist > sp(game, player.name, 'assault.chasingVehicleRadius') &&
-                        enemies.some(e => (e.type as any) === ObjectType.Building && center.distanceTo(location(e)) <= sp(game, player.name, 'assault.nearbyDefenseRadius')));
-
-                const chosen = (!shouldRetarget && previous)
-                    ? { targetId: previous.id, location: location(previous), rules: previous.rules,
-                        isStructure: (previous.type as any) === ObjectType.Building || Boolean(previous.rules.constructionYard || previous.rules.refinery || previous.rules.weaponsFactory) }
-                    : chooseBrutalStrategicObjective(game, player.name, center, objectives, hasSiege, forceRatio,
-                        avoidRemoteOil ? isMainObjective : undefined);
+                const chosen = consideredObjective === null ? chooseObjective() : consideredObjective;
 
                 if (chosen) {
                     this.targetId = chosen.targetId;
@@ -289,7 +333,8 @@ export class FieldArmyMission extends Mission {
                 this.stuckDirSince = tick;
             }
         }
-        const isIntercepting = !this.attacking && canLaunchOuterInterception;
+        const isIntercepting = !this.attacking && canLaunchOuterInterception && (!assessGroundLaunch ||
+            approachThreats.some(threat => threat.id === this.interceptionTargetId));
         this.squad.setDefensiveRadius(this.attacking ? undefined : (shouldDefendHomeThreat || isIntercepting ? sp(game, player.name, 'defense.activeArmyRadius') : sp(game, player.name, 'defense.reserveArmyRadius')));
         this.squad.setAttackArea(this.attackArea);
         const giInterceptionTarget = context.difficulty === "brutal" && !mobileRoles && !isLateGame && !hasSiege &&

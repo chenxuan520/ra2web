@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
-import { MovementZone, ObjectType, Vector2, ZoneType } from "../../game/ai/thirdpartbot/builtIn/game-api";
+import { ArmorType } from "../../game/type/ArmorType";
+import { MovementZone, ObjectType, SpeedType, Vector2, ZoneType } from "../../game/ai/thirdpartbot/builtIn/game-api";
 import { MissionController } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
 import { FieldArmyMission } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/fieldArmyMission";
+import { estimateLocalEngagement } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/localEngagement";
 import { shouldHoldTrickleAssault } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/brutalAssaultBrain";
 
 function scenario(tankCount: number, threatX: number, country = "Russians") {
@@ -59,6 +61,7 @@ function scenario(tankCount: number, threatX: number, country = "Russians") {
     const context: any = { game, difficulty: "brutal", player: { name: "bot", production: { getAvailableObjects: () => [] } },
         matchAwareness: { getMainRallyPoint: () => new Vector2(10, 0), getThreatCache: () => null } };
     return { army, own, enemies, game, at(value: number) { tick = value; },
+        useCampaign(plan: unknown) { context.campaign = plan; },
         run(difficulty: "normal" | "brutal" = "brutal") { context.difficulty = difficulty; army.onAiUpdate(context); },
         radius: () => defensiveRadius, giTarget: () => giInterceptionTarget };
 }
@@ -597,4 +600,138 @@ test("normal difficulty and late cleanup keep the available derrick objective", 
     cleanup.at(16000);
     cleanup.run();
     expect(cleanup.army.getAttackArea()).toEqual(new Vector2(80, 0));
+});
+
+
+function localContact(threatX = 39) {
+    const f = scenario(4, threatX, "Americans");
+    const tanks = f.own.filter(unit => unit.name === "MTNK");
+    const gun = { damage: 50, rof: 50, range: 6, projectile: "shot", warhead: "shell", cellRangefinding: true };
+    const projectile = { isAntiGround: true };
+    const warhead = { verses: new Map([[ArmorType.Heavy, 1]]) };
+    for (const tank of tanks) {
+        tank.canMove = true;
+        tank.tileElevation = tank.tile.z = tank.tile.ry = 0;
+        Object.assign(tank.rules, { armor: ArmorType.Heavy, speedType: SpeedType.Track, primary: "105mm" });
+        tank.primaryWeapon = { rules: gun, minRange: 0, maxRange: gun.range, cooldownTicks: 0,
+            projectileRules: projectile, warheadRules: warhead };
+    }
+    for (const enemy of f.enemies) {
+        enemy.tileElevation = enemy.tile.z = 0;
+        enemy.veteranLevel = 0;
+        Object.assign(enemy.rules, { armor: ArmorType.Heavy, speedType: SpeedType.Track });
+    }
+    f.game.rulesApi = { getWeapon: (name: string) => name === "120mm" ? { ...gun, damage: 75 } : undefined,
+        getProjectile: () => projectile, getWarhead: () => warhead };
+    const factory = f.own.find(unit => unit.name === "GAWEAP");
+    factory.tile = { rx: 12, ry: 0, z: 0 };
+    factory.foundation = { width: 4, height: 3 };
+    f.game.mapApi.getTile = (rx: number, ry: number) => ({ rx, ry, z: 0 });
+    f.game.mapApi.isVisibleTile = () => true;
+    f.game.mapApi.isPassableTile = () => true;
+    f.useCampaign({ intent: "defend", homeThreat: { asset: new Vector2(12, 0), position: new Vector2(threatX, 0),
+        eta: 75, ground: 2, air: 0 }, incomePerTick: 0, reserveCredits: 700 });
+    return { ...f, tanks, factory, assemble() {
+        for (const tank of tanks) tank.tile.rx = threatX - 7;
+    } };
+}
+
+test("a separated tank line covers a threatened factory before making a supported outer intercept", () => {
+    const f = localContact();
+    f.tanks[0].tile.rx = 31;
+    f.run();
+    expect(f.army.getInterceptionTargetId()).toBeUndefined();
+    expect(f.radius()).toBe(7);
+    const staging = f.army.getAttackArea();
+    expect(staging.x).toBeGreaterThan(4);
+    expect(staging.x).toBeLessThan(f.factory.tile.rx);
+    expect(staging.distanceTo(new Vector2(12, 0))).toBeLessThanOrEqual(7);
+
+    f.assemble();
+    f.at(7006);
+    f.run();
+    expect(f.army.getInterceptionTargetId()).toBeUndefined();
+    f.at(7030);
+    f.run();
+    expect(f.army.getInterceptionTargetId()).toBe(30);
+    expect(f.radius()).toBe(25);
+
+    // Fresh launch conservatism does not reverse an already selected
+    // intercept solely because some barrels are reloading.
+    for (const tank of f.tanks) tank.primaryWeapon.cooldownTicks = 36;
+    f.at(7060);
+    f.run();
+    expect(f.army.getInterceptionTargetId()).toBe(30);
+    expect(f.radius()).toBe(25);
+});
+
+test("the next fresh assault waits when only its lead tank can engage, but an active assault continues", () => {
+    const f = localContact(65);
+    f.tanks[0].tile.rx = 57;
+    f.run();
+    expect(f.army.isAttacking()).toBe(false);
+    f.assemble();
+    f.at(7030);
+    f.run();
+    expect(f.army.isAttacking()).toBe(true);
+    for (const tank of f.tanks.slice(1)) tank.tile.rx = 0;
+    f.at(7060);
+    f.run();
+    expect(f.army.isAttacking()).toBe(true);
+});
+
+test("local-power uncertainty, Normal and real base defense preserve their original responses", () => {
+    const inside = localContact(19);
+    inside.tanks[0].tile.rx = 11;
+    inside.run();
+    expect(inside.army.getInterceptionTargetId()).toBe(30);
+    expect(inside.radius()).toBe(25);
+
+    const absentWeaponData = localContact();
+    absentWeaponData.tanks[0].tile.rx = 31;
+    absentWeaponData.game.rulesApi = undefined;
+    absentWeaponData.run();
+    expect(absentWeaponData.army.getInterceptionTargetId()).toBe(30);
+
+    const normal = localContact();
+    normal.tanks[0].tile.rx = 31;
+    normal.run("normal");
+    expect(normal.army.getInterceptionTargetId()).toBe(30);
+});
+
+test("visible local anti-armor power is separate from HP and excludes a blocked reserve", () => {
+    const f = localContact();
+    f.assemble();
+    const estimate = () => estimateLocalEngagement(f.game, "bot", f.tanks, f.tanks, f.enemies,
+        new Vector2(39, 0), 10, 15);
+    const intact = estimate()!;
+    expect(intact.fireRatio).toBeGreaterThan(1);
+    expect(intact.coreHpRatio).toBe(1);
+    f.tanks[0].hitPoints /= 2;
+    const damaged = estimate()!;
+    expect(damaged.fireRatio).toBe(intact.fireRatio);
+    expect(damaged.coreHpRatio).toBeLessThan(intact.coreHpRatio);
+
+    f.tanks[0].tile.rx = 27;
+    f.game.mapApi.isPassableTile = (tile: { rx: number }) => tile.rx !== 29;
+    const blocked = estimate()!;
+    expect(blocked.fireRatio).toBeLessThan(intact.fireRatio);
+    expect(blocked.coreHpRatio).toBe(1);
+    f.game.mapApi.isVisibleTile = (tile: { rx: number }) => tile.rx !== 29;
+    expect(estimate()).toBeUndefined();
+});
+
+
+test("a temporarily distant contact keeps one regroup interval and then returns to the ordinary decision", () => {
+    const f = localContact();
+    f.tanks[0].tile.rx = 31;
+    f.run();
+    expect(f.army.getInterceptionTargetId()).toBeUndefined();
+    f.tanks[0].tile.rx = f.army.getAttackArea().x;
+    f.at(7030);
+    f.run();
+    expect(f.army.getInterceptionTargetId()).toBeUndefined();
+    f.at(7060);
+    f.run();
+    expect(f.army.getInterceptionTargetId()).toBe(30);
 });
