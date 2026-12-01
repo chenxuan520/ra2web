@@ -21,6 +21,7 @@ import {
 import { isArmedEnemyStructure } from "../../common/enemyIntel";
 import { findHarvesterRaidThreat } from "./minerEscortMission";
 import { estimateLocalEngagement, getProtectedRally } from "./localEngagement";
+import { getCriticalFactoryCaptureThreats } from "./captureDefense";
 import { findPressureApproach, hasPressureArmorContact, isPressureCoreReady, isPressureStructure, type PressureApproach } from "./pressureObjective";
 
 const TARGET_UPDATE_INTERVAL = 30;
@@ -382,8 +383,11 @@ export class FieldArmyMission extends Mission {
         const medicTarget = campaign && fighting.length < units.length
             ? this.controller.getMissions().find((mission): mission is VehicleRepairMission => mission instanceof VehicleRepairMission)
                 ?.getPendingParasiteRepairTarget(context) : undefined;
+        const captureDefense = context.difficulty === "brutal" && infantry.some(unit => unit.name === "E1")
+            ? { threats: getCriticalFactoryCaptureThreats(enemies, anchors), deployedGiOnly: true }
+            : undefined;
         this.squad.onAiUpdate(context, this, this.logger,
-            giInterceptionTarget ? { target: giInterceptionTarget, enemies } : undefined, undefined, this.pressure, medicTarget);
+            giInterceptionTarget ? { target: giInterceptionTarget, enemies } : undefined, captureDefense, this.pressure, medicTarget);
 
         const available = new Set(player.production.getAvailableObjects().map(option => option.name));
         const requests: Record<string, number> = {};

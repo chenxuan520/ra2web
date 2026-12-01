@@ -1,13 +1,11 @@
-import { UnitData, Vector2, ZoneType } from "../../../../game-api";
+import { UnitData, Vector2 } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
-import { isObservedLivingUnit } from "../../common/observedUnit";
 import { DebugLogger } from "../../common/utils";
 import { BASE_RESERVE_CONSCRIPT_PRIORITY, getBasicInfantryBudget } from "../../../strategy/basicInfantryBudget";
 import { Mission, noop, requestUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
-
-const CAPTURE_WARNING_DISTANCE = 4; // Tiles from the building's footprint.
+import { getCaptureThreats } from "./captureDefense";
 
 /** A small standing infantry reserve buys time for the first miners and tanks. */
 export class BaseReserveMission extends Mission {
@@ -41,18 +39,10 @@ export class BaseReserveMission extends Mission {
             this.squad.setAttackArea(rally);
             this.squad.setDefensiveRadius(8);
         }
-        const captureThreats = context.difficulty === "brutal" && this.getUnitIds().length > 0
-            ? visibleEnemies.filter(isObservedLivingUnit).filter(unit =>
-                unit.rules.engineer && unit.zone === ZoneType.Ground && !unit.onBridge &&
-                anchors.some(anchor => {
-                    if (!isObservedLivingUnit(anchor) || !anchor.rules.capturable ||
-                        !(anchor.rules.constructionYard || anchor.rules.weaponsFactory)) return false;
-                    const dx = Math.max(anchor.tile.rx - unit.tile.rx, unit.tile.rx - anchor.tile.rx - anchor.foundation.width + 1, 0);
-                    const dy = Math.max(anchor.tile.ry - unit.tile.ry, unit.tile.ry - anchor.tile.ry - anchor.foundation.height + 1, 0);
-                    return dx * dx + dy * dy <= CAPTURE_WARNING_DISTANCE ** 2;
-                })).sort((a, b) => a.id - b.id)
+        const captureDefense = context.difficulty === "brutal" && this.getUnitIds().length > 0
+            ? { threats: getCaptureThreats(visibleEnemies, anchors) }
             : undefined;
-        this.squad.onAiUpdate(context, this, this.logger, undefined, captureThreats);
+        this.squad.onAiUpdate(context, this, this.logger, undefined, captureDefense);
         const factories = game.getVisibleUnits(player.name, "self", rules => rules.weaponsFactory).length;
         const core = game.getVisibleUnits(player.name, "self", rules => ["HTNK", "MTNK", "MGTK", "APOC", "SREF"].includes(rules.name)).length;
         if (context.difficulty === "brutal" && (factories === 0 || core < 1) && homeThreats.length === 0) {

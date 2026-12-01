@@ -11,6 +11,7 @@ import {
     ObjectType,
     OrderType,
     PlayerData,
+    StanceType,
     UnitData,
     Vector2,
     ZoneType,
@@ -47,6 +48,7 @@ const GATHER_RATIO = 10;
 
 const ATTACK_SCAN_AREA = 15;
 const CORE_TANK_NAMES = new Set(["HTNK", "MTNK", "APOC", "MGTK", "SREF"]);
+type CaptureDefense = { threats: readonly UnitData[]; deployedGiOnly?: boolean };
 
 function isInWeaponRange(attacker: UnitData, target: UnitData, game: GameApi): boolean {
     const shot = getCombatWeapon(attacker, target, true, game);
@@ -81,7 +83,7 @@ export class CombatSquad implements Squad {
     private lastOrderTick = new Map<number, number>();
     private maneuverUntil = new Map<number, number>();
     private injuredReserveUntil = new Map<number, number>();
-    private reserveCaptureTargetIds = new Map<number, number>();
+    private captureTargetIds = new Map<number, number>();
     private marchHolding = new Set<number>();
     private desolatorTactics = new DesolatorTactics();
     private protectAir = true;
@@ -117,7 +119,7 @@ export class CombatSquad implements Squad {
     }
 
     public onAiUpdate(context: MissionContext, mission: Mission<any>, logger: DebugLogger,
-        giInterception?: { target: UnitData; enemies: UnitData[] }, captureThreats?: UnitData[],
+        giInterception?: { target: UnitData; enemies: UnitData[] }, captureDefense?: CaptureDefense,
         pressure?: PressureApproach, medicTarget?: number): MissionAction {
         const { game, actionBatcher, matchAwareness } = context;
         const brutal = context.difficulty === "brutal";
@@ -145,7 +147,7 @@ export class CombatSquad implements Squad {
                     this.lastOrderTick.delete(id);
                     this.maneuverUntil.delete(id);
                     this.injuredReserveUntil.delete(id);
-                    this.reserveCaptureTargetIds.delete(id);
+                    this.captureTargetIds.delete(id);
                 }
             }
 
@@ -297,7 +299,12 @@ export class CombatSquad implements Squad {
                         this.maneuverUntil.set(unit.id, tick + 12);
                         continue;
                     }
-                    if (brutal && isFiringBurst(unit)) continue;
+                    if (brutal && isFiringBurst(unit)) {
+                        if (captureDefense?.deployedGiOnly && captureDefense.threats.length) {
+                            this.handleCaptureThreat(context, unit, captureDefense, tick, true);
+                        }
+                        continue;
+                    }
                     if (brutal) {
                         const deployment = this.desolatorTactics.decide(context, unit, hostiles, units, targetPoint);
                         if (deployment.handled) {
@@ -342,7 +349,7 @@ export class CombatSquad implements Squad {
                         if (!unit.isIdle) this.submitActionIfNew(actionBatcher, BatchableAction.noTarget(unit.id, OrderType.Stop), unit, tick);
                         continue;
                     }
-                    if (captureThreats && this.handleReserveCaptureThreat(context, unit, captureThreats, tick)) continue;
+                    if (captureDefense && this.handleCaptureThreat(context, unit, captureDefense, tick)) continue;
                     if (pressure?.coreIds.has(unit.id) && !holdingReserve &&
                         (unit.attackState as any) !== AttackState.JustFired && !hasPressureArmorContact(game, unit, hostiles)) {
                         if (canShootPressureStructure(game, context.player.name, unit, pressure.target)) {
@@ -435,16 +442,23 @@ export class CombatSquad implements Squad {
         return noop();
     }
 
-    private handleReserveCaptureThreat(context: MissionContext, defender: UnitData, threats: UnitData[], tick: number): boolean {
+    private handleCaptureThreat(context: MissionContext, defender: UnitData, defense: CaptureDefense, tick: number,
+        coolingShotOnly = false): boolean {
         if ((defender.name !== "E1" && defender.name !== "E2") || defender.owner !== context.player.name ||
             !isObservedLivingUnit(defender)) return false;
         const { game, player, actionBatcher } = context;
         const elevation = defender.tile.z + defender.tileElevation;
-        const target = threats.find(engineer => {
+        const canRespond = defender.ammo !== 0 && (!defense.deployedGiOnly ||
+            (defender.name === "E1" && defender.stance === StanceType.Deployed));
+        const target = canRespond ? defense.threats.find(engineer => {
             if (defender.zone !== engineer.zone || !!defender.onBridge !== !!engineer.onBridge ||
                 elevation !== engineer.tile.z + engineer.tileElevation) return false;
             const shot = getCombatWeapon(defender, engineer, true, game);
             if (!shot) return false;
+            // A deployed GI can aim at the engineer while its previous single shot cools down.
+            // A first aim, burst in progress, or zero/unknown cooldown stays uninterrupted.
+            if (coolingShotOnly && (defender.isFiring !== false || defender.attackState !== AttackState.PrepareToFire ||
+                !(shot.weapon.cooldownTicks > 0) || (shot.weapon.rules.burst ?? 1) !== 1)) return false;
             const distance = shot.weapon.rules.cellRangefinding ? getDistanceBetweenUnits(defender, engineer) :
                 defender.worldPosition.distanceTo(engineer.worldPosition) / Coords.LEPTONS_PER_TILE;
             if (distance < (shot.weapon.minRange ?? 0) || distance > shot.range) return false;
@@ -456,15 +470,16 @@ export class CombatSquad implements Squad {
             }, { getBridgeOnTile: () => undefined });
             return lineOfSight.hasLineOfSight({ ...defender.tile, z: elevation }, engineer.tile,
                 { ...shot.weapon, warhead: { rules: shot.weapon.warheadRules } });
-        });
+        }) : undefined;
         if (target) {
             this.submitActionIfNew(actionBatcher, BatchableAction.toTargetId(defender.id, OrderType.Attack, target.id), defender, tick);
-            this.reserveCaptureTargetIds.set(defender.id, target.id);
+            this.captureTargetIds.set(defender.id, target.id);
             return true;
         }
-        const previousTarget = this.reserveCaptureTargetIds.get(defender.id);
+        if (coolingShotOnly) return false;
+        const previousTarget = this.captureTargetIds.get(defender.id);
         if (previousTarget === undefined) return false;
-        this.reserveCaptureTargetIds.delete(defender.id);
+        this.captureTargetIds.delete(defender.id);
         const order = this.lastOrderGiven[defender.id];
         if (defender.isIdle || order?.orderType !== OrderType.Attack || order.targetId !== previousTarget) return false;
         // An ordinary Attack can start moving when its target leaves weapon range.
