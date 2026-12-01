@@ -136,3 +136,31 @@ test("reserved press armor approaches its verified firing tile, shoots its build
     tick = 18;
     expect(run()).toEqual([[[1], OrderType.Attack, 91]]);
 });
+
+test("Grizzlies keep a direct attack on the visible Terror Drone in the opening engagement", () => withSpread(1, () => {
+    const units = [[1400, 68, 103], [1405, 66, 101], [1414, 62, 103], [1422, 57, 105]].map(([id, x, y]) => {
+        const unit = tank(id, x, y);
+        return { ...unit, name: "MTNK", hitPoints: 300, maxHitPoints: 300, tile: { ...unit.tile, z: 4 },
+            rules: { ...unit.rules, name: "MTNK" },
+            primaryWeapon: { ...unit.primaryWeapon, maxRange: 5, rules: { ...unit.primaryWeapon.rules, damage: 65 },
+                warheadRules: { verses: new Map([[9, 0.6]]) } } };
+    });
+    const droneModel = tank(1402, 58, 113);
+    const drone = { ...droneModel, name: "DRON", owner: "enemy", hitPoints: undefined, maxHitPoints: undefined,
+        tile: { ...droneModel.tile, z: 4 }, primaryWeapon: undefined,
+        rules: { ...droneModel.rules, name: "DRON", primary: "DroneJump", armor: 9, strength: 100 } };
+    const game: any = { getCurrentTick: () => 5220, getPlayerData: () => ({ startLocation: new Vector2(57, 98) }),
+        getUnitData: (id: number) => [...units, drone].find(unit => unit.id === id),
+        getVisibleUnits: (_player: string, relation: string, filter = (_rules: any) => true) =>
+            (relation === "enemy" ? [drone] : units).filter(unit => filter(unit.rules)).map(unit => unit.id),
+        mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry, z: 4 }), isVisibleTile: () => true, isPassableTile: () => true } };
+    const unitIds = units.map(unit => unit.id);
+    const mission: any = { getUnitIds: () => unitIds, getUnitsMatchingByRule: () => unitIds,
+        getCenterOfMass: () => new Vector2(63, 103), getMaxDistanceToCenterOfMass: () => 7, getUniqueName: () => "fieldArmy" };
+    const actionBatcher = new ActionBatcher(), commands: any[][] = [];
+    const squad = new CombatSquad(new Vector2(57, 98), new Vector2(61, 116), 25);
+    squad.onAiUpdate({ game, actionBatcher, difficulty: "brutal", player: { name: "bot" },
+        matchAwareness: { getHostilesNearPoint: () => [{ unitId: drone.id }] } } as any, mission, () => {});
+    actionBatcher.resolve({ orderUnits: (...args: any[]) => { commands.push(args); } } as any, game.mapApi);
+    expect(commands).toEqual([[unitIds, OrderType.Attack, drone.id]]);
+}));

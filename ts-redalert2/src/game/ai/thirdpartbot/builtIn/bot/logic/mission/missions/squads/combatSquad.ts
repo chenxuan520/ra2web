@@ -339,7 +339,9 @@ export class CombatSquad implements Squad {
                             this.submitMovement(context, unit, targetLocation, tick);
                             continue;
                         }
-                        if (spreadCenter && weapon && spreaders.includes(unit) && ownPoint.distanceTo(targetLocation) > weapon.range + 0.5 &&
+                        // Keep tracking a fast Terror Drone until it jumps out of the world.
+                        if (bestUnit.name !== "DRON" && spreadCenter && weapon && spreaders.includes(unit) &&
+                            ownPoint.distanceTo(targetLocation) > weapon.range + 0.5 &&
                             tick >= (this.maneuverUntil.get(unit.id) ?? 0)) {
                             const slot = this.spreadSlot(game, unit, spreaders, spreadCenter, targetLocation, weapon.range, weapon.weapon.minRange ?? 0);
                             if (slot && ownPoint.distanceTo(slot) > 1.5) {
