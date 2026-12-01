@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { MapApi, ObjectType, UnitData, Vector2, ZoneType } from "../../game/ai/thirdpartbot/builtIn/game-api";
+import { AttackState, MapApi, ObjectType, OrderType, SpeedType, StanceType, UnitData, Vector2, ZoneType } from "../../game/ai/thirdpartbot/builtIn/game-api";
+import { ActionBatcher } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher";
+import { CombatSquad } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/combatSquad";
 import { getInfantryCrushEscapePoint, isObservedGroundCrusher } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/infantryCrushing";
 
 const at = (rx: number, ry: number, z = 4) => ({ rx, ry, z });
@@ -58,4 +60,84 @@ test("the GI requires a visible same-level path to the exact lateral tile", () =
     expect(tryMap({ isPassableTile: () => false })).toBeNull();
     expect(tryMap({ findPath: () => [] })).toBeNull();
     expect(getInfantryCrushEscapePoint(soldier, [rhino], before, map, "bot", () => false)).toBeNull();
+});
+
+function deployedGiInRhinoLane() {
+    const weapon = { maxRange: 6, minRange: 0, cooldownTicks: 10, rules: { damage: 15, rof: 18, burst: 1 },
+        projectileRules: { isAntiGround: true }, warheadRules: { verses: new Map([[0, 1]]) } };
+    const gi = { id: 1245, owner: "bot", name: "E1", type: ObjectType.Infantry, tile: at(85, 109),
+        zone: ZoneType.Ground, stance: StanceType.Deployed, canMove: false, isIdle: false, isFiring: false,
+        attackState: AttackState.PrepareToFire, hitPoints: 125, maxHitPoints: 125, secondaryWeapon: weapon,
+        rules: { name: "E1", type: ObjectType.Infantry, isSelectableCombatant: true, crushable: true,
+            speedType: SpeedType.Foot, speed: 10.24 } };
+    const tank = { ...crusher(1256, 89, 106), owner: "other",
+        rules: { ...rhino.rules, type: ObjectType.Vehicle, isSelectableCombatant: true, armor: 0 } };
+    const safety = { visible: true, path: true };
+    let tick = 0;
+    const commands: unknown[][] = [];
+    const actions = { orderUnits: (...args: unknown[]) => commands.push(args) };
+    const game = { getCurrentTick: () => tick, getPlayerData: () => ({ startLocation: new Vector2(71, 118) }),
+        getVisibleUnits: (_: string, relation: string, predicate = (_rules: unknown) => true) =>
+            (relation === "self" ? [gi] : safety.visible ? [tank] : []).filter(u => predicate(u.rules)).map(u => u.id),
+        getUnitData: (id: number) => id === gi.id ? gi : safety.visible && id === tank.id ? tank : undefined,
+        mapApi: { ...map, findPath: (_speed: unknown, from: unknown, to: unknown) => safety.path ? [to, from] : [] } };
+    const mission = { getUnitIds: () => [gi.id], getUnitsMatchingByRule: () => [gi.id],
+        getCenterOfMass: () => new Vector2(85, 109), getMaxDistanceToCenterOfMass: () => 0,
+        getUniqueName: () => "fieldArmy" };
+    const squad = new CombatSquad(new Vector2(71, 118), new Vector2(87, 110), 15);
+    return { gi, tank, safety, step(next: number) {
+        tick = next;
+        commands.length = 0;
+        const actionBatcher = new ActionBatcher();
+        squad.onAiUpdate({ game, actionBatcher, difficulty: "brutal", player: { name: "bot", actions },
+            matchAwareness: { getHostilesNearPoint: () => safety.visible ? [{ unitId: tank.id }] : [] } } as any,
+        mission as any, () => {});
+        actionBatcher.resolve(actions as any, game.mapApi as any);
+        return [...commands];
+    } };
+}
+
+test("a deployed GI stands up first, verifies mobility and exits before ordinary commands resume", () => {
+    const f = deployedGiInRhinoLane();
+    f.step(0);
+    f.tank.tile = at(88, 107);
+    expect(f.step(6)).toEqual([[[1245], OrderType.Deploy, 1245]]);
+    expect(f.step(8)).toEqual([]);
+
+    f.gi.stance = StanceType.None;
+    f.gi.canMove = true;
+    expect(f.step(10)).toEqual([[[1245], OrderType.Move, 84, 108]]);
+    expect(f.step(12)).toEqual([]);
+    expect(f.step(18)).toEqual([]);
+
+    f.gi.tile = at(84, 108);
+    f.gi.isIdle = true;
+    expect(f.step(20)).toEqual([]);
+    expect(f.step(24)).toEqual([]);
+});
+
+test("a live firing burst or unproved egress does not toggle a deployed GI", () => {
+    const firing = deployedGiInRhinoLane();
+    firing.step(0);
+    firing.tank.tile = at(88, 107);
+    firing.gi.isFiring = true;
+    expect(firing.step(6)).toEqual([]);
+
+    const blocked = deployedGiInRhinoLane();
+    blocked.step(0);
+    blocked.tank.tile = at(88, 107);
+    blocked.safety.path = false;
+    expect(blocked.step(6).some(command => command[1] === OrderType.Deploy)).toBe(false);
+});
+
+test.each(["lost visibility", "lost path"] as const)("standing up does not spend a Move after %s", reason => {
+    const f = deployedGiInRhinoLane();
+    f.step(0);
+    f.tank.tile = at(88, 107);
+    expect(f.step(6)).toEqual([[[1245], OrderType.Deploy, 1245]]);
+    f.gi.stance = StanceType.None;
+    f.gi.canMove = true;
+    if (reason === "lost visibility") f.safety.visible = false;
+    else f.safety.path = false;
+    expect(f.step(8)).toEqual([]);
 });

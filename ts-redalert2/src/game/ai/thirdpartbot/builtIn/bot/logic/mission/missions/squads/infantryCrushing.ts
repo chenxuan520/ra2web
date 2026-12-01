@@ -8,9 +8,13 @@ export type VisibleCrusherTile = Pick<UnitData["tile"], "rx" | "ry" | "z">;
 const CRUSH_LOOKAHEAD = 4;
 const LATERAL_STEPS = [[0, -1], [-1, 0], [1, 0], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]];
 
+export function isCrushableGroundGi(unit: UnitData): boolean {
+    return unit.name === "E1" && unit.rules.crushable && unit.zone === ZoneType.Ground &&
+        !unit.onBridge && isObservedLivingUnit(unit);
+}
+
 export function canSidestepCrusher(unit: UnitData): boolean {
-    return unit.name === "E1" && unit.canMove && unit.rules.crushable && unit.zone === ZoneType.Ground &&
-        !unit.onBridge && isObservedLivingUnit(unit) && !isFiringBurst(unit) &&
+    return isCrushableGroundGi(unit) && unit.canMove && !isFiringBurst(unit) &&
         [StanceType.None, StanceType.Guard].includes(unit.stance as any);
 }
 

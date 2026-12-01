@@ -27,7 +27,7 @@ import { Mission, MissionAction, grabCombatants, noop } from "../../mission";
 import { MissionContext } from "../../../common/context";
 import { chooseTacticalTarget, getCombatWeapon, getTacticalRetreatPoint, isFiringBurst, isMissileArtillery } from "./tacticalTargeting";
 import { DesolatorTactics } from "./desolatorTactics";
-import { canSidestepCrusher, getInfantryCrushEscapePoint, getInfantryCrushPoint, isObservedGroundCrusher, type VisibleCrusherTile } from "./infantryCrushing";
+import { canSidestepCrusher, getInfantryCrushEscapePoint, getInfantryCrushPoint, isCrushableGroundGi, isObservedGroundCrusher, type VisibleCrusherTile } from "./infantryCrushing";
 import { antiAirThreats, getAirEvasionPoint, getAirTransitWaypoint, isAirAttackApproachSafe } from "./airSafety";
 import { selectTerrainAdvantageStagingPoint } from "../../../common/utilityEngine";
 import { canShootPressureStructure, hasPressureArmorContact, type PressureApproach } from "../pressureObjective";
@@ -72,9 +72,16 @@ enum SquadState {
     Attacking,
 }
 
+type CrushEgress = {
+    previousCrushers: ReadonlyMap<number, VisibleCrusherTile>;
+    until: number;
+    destination?: Vector2;
+};
+
 export class CombatSquad implements Squad {
     private lastCommand: number | null = null;
     private visibleCrusherTiles?: Map<number, VisibleCrusherTile>;
+    private crushEgress = new Map<number, CrushEgress>();
     private state = SquadState.Gathering;
 
     private debugLastTarget: string | undefined;
@@ -125,6 +132,7 @@ export class CombatSquad implements Squad {
         const brutal = context.difficulty === "brutal";
         const tick = game.getCurrentTick();
         const playerData = game.getPlayerData(context.player.name);
+        if (brutal && this.crushEgress.size) this.continueCrushEgress(context, mission, tick);
         // Preparation is handled by the mission. Reinforcements must join the
         // battle without repeatedly pulling an established army back to its centroid.
         if (brutal) this.state = SquadState.Attacking;
@@ -269,17 +277,27 @@ export class CombatSquad implements Squad {
                         this.submitActionIfNew(actionBatcher, reaction ?? BatchableAction.noTarget(unit.id, OrderType.Stop), unit, tick);
                         continue;
                     }
-                    if (brutal && canSidestepCrusher(unit)) {
+                    if (brutal && isCrushableGroundGi(unit)) {
                         const crushers = localHostiles.filter(isObservedGroundCrusher);
                         for (const { id, tile: { rx, ry, z } } of crushers) {
                             (this.visibleCrusherTiles ??= new Map()).set(id, { rx, ry, z });
                         }
-                        const sidestep = crushers.length && previousCrushers && tick >= (this.maneuverUntil.get(unit.id) ?? 0)
+                        if (this.crushEgress.has(unit.id)) continue;
+                        const deployed = (unit.stance as any) === StanceType.Deployed;
+                        const canUndeploy = deployed && Number.isFinite(unit.rules.speed) && unit.rules.speed > 0 && !isFiringBurst(unit);
+                        const sidestep = (canUndeploy || canSidestepCrusher(unit)) && crushers.length && previousCrushers &&
+                            tick >= (this.maneuverUntil.get(unit.id) ?? 0)
                             ? getInfantryCrushEscapePoint(unit, crushers, previousCrushers, game.mapApi, context.player.name,
                                 point => this.desolatorTactics.isSafeMove(unit, point)) : null;
                         if (sidestep) {
-                            this.submitActionIfNew(actionBatcher, BatchableAction.toPoint(unit.id, OrderType.Move, sidestep), unit, tick);
-                            this.maneuverUntil.set(unit.id, tick + 12);
+                            if (deployed && previousCrushers) {
+                                // Targeted self-deploy is a single-unit toggle. A mixed DeploySelected group skips undeploys.
+                                this.submitActionIfNew(actionBatcher, BatchableAction.toTargetId(unit.id, OrderType.Deploy, unit.id), unit, tick);
+                                this.crushEgress.set(unit.id, { previousCrushers, until: tick + 2 * BRUTAL_UPDATE_INTERVAL_TICKS });
+                            } else {
+                                this.submitActionIfNew(actionBatcher, BatchableAction.toPoint(unit.id, OrderType.Move, sidestep), unit, tick);
+                                this.maneuverUntil.set(unit.id, tick + 12);
+                            }
                             continue;
                         }
                     }
@@ -440,6 +458,40 @@ export class CombatSquad implements Squad {
             }
         }
         return noop();
+    }
+
+    private continueCrushEgress(context: MissionContext, mission: Mission<any>, tick: number): void {
+        const { game, player, matchAwareness } = context;
+        const members = mission.getUnitIds();
+        for (const [id, egress] of this.crushEgress) {
+            const unit = game.getUnitData(id);
+            if (!unit || unit.owner !== player.name || !members.includes(id) || !isCrushableGroundGi(unit)) {
+                this.crushEgress.delete(id);
+                continue;
+            }
+            const origin = new Vector2(unit.tile.rx, unit.tile.ry);
+            if (tick >= egress.until || (egress.destination?.equals(origin) && unit.isIdle)) {
+                this.crushEgress.delete(id);
+                this.maneuverUntil.set(id, tick + BRUTAL_UPDATE_INTERVAL_TICKS);
+                continue;
+            }
+            if (egress.destination || !canSidestepCrusher(unit)) continue;
+            const crushers = matchAwareness.getHostilesNearPoint(origin.x, origin.y, ATTACK_SCAN_AREA)
+                .map(({ unitId }) => game.getUnitData(unitId)).filter((enemy): enemy is UnitData => !!enemy && isObservedGroundCrusher(enemy));
+            const destination = getInfantryCrushEscapePoint(unit, crushers, egress.previousCrushers, game.mapApi, player.name,
+                point => this.desolatorTactics.isSafeMove(unit, point));
+            if (!destination) {
+                this.crushEgress.delete(id);
+                continue;
+            }
+
+            // A grouped Move can spread infantry off the proved tile, so dispatch this one step alone.
+            const singleMove = new ActionBatcher();
+            this.submitActionIfNew(singleMove, BatchableAction.toPoint(id, OrderType.Move, destination), unit, tick);
+            singleMove.resolve(player.actions, game.mapApi);
+            egress.destination = destination;
+            egress.until = tick + Math.ceil(origin.distanceTo(destination) * Coords.LEPTONS_PER_TILE / unit.rules.speed) + 2 * BRUTAL_UPDATE_INTERVAL_TICKS;
+        }
     }
 
     private handleCaptureThreat(context: MissionContext, defender: UnitData, defense: CaptureDefense, tick: number,
