@@ -3,6 +3,7 @@ import { MovementZone, ObjectType, OrderType, Vector2, ZoneType } from '../../ga
 import { Mission, noop } from '../../game/ai/thirdpartbot/builtIn/bot/logic/mission/mission';
 import { MissionController } from '../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController';
 import { ActionBatcher } from '../../game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher';
+import { updateEnemyIntel } from '../../game/ai/thirdpartbot/builtIn/bot/logic/common/enemyIntel';
 import { DefenceMission } from '../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/defenceMission';
 import { HarassmentMission, HarassmentMissionFactory } from '../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/harassmentMission';
 
@@ -14,11 +15,11 @@ class MainForce extends Mission {
     getAttackArea() { return this.target; }
 }
 
-function fixture(mainCount = 6, freeCount = 3, difficulty: 'brutal' | 'normal' = 'brutal') {
+function fixture(mainCount = 6, freeCount = 3, difficulty: 'brutal' | 'normal' = 'brutal', country = 'Americans') {
     let tick = 0;
     const weapon = { maxRange: 5, rules: { damage: 65, rof: 60 },
         warheadRules: { verses: new Map([[0, 1]]) }, projectileRules: { isAntiGround: true, isAntiAir: false } };
-    const tankRules = { name: 'MTNK', type: ObjectType.Vehicle, armor: 0, isSelectableCombatant: true, movementZone: MovementZone.Normal };
+    const tankRules = { name: country === 'Russians' ? 'HTNK' : 'MTNK', type: ObjectType.Vehicle, armor: 0, isSelectableCombatant: true, movementZone: MovementZone.Normal };
     const objects = new Map<number, any>();
     function unit(id: number, name: string, owner: string, x: number, y: number, rules: any = tankRules) {
         const data = { id, name, owner, tile: { rx: x, ry: y }, type: rules.type, rules, zone: ZoneType.Ground,
@@ -30,7 +31,7 @@ function fixture(mainCount = 6, freeCount = 3, difficulty: 'brutal' | 'normal' =
     base.primaryWeapon = undefined as any;
     const main = new MainForce(new Vector2(70, 0));
     for (let i = 1; i <= mainCount + freeCount; i++) {
-        unit(i, 'MTNK', 'bot', 40, 0);
+        unit(i, tankRules.name, 'bot', 40, 0);
         if (i <= mainCount) main.addUnit(i);
     }
     const target = unit(2000, 'HARV', 'enemy', 80, 30, { ...tankRules, name: 'HARV', harvester: true });
@@ -45,7 +46,7 @@ function fixture(mainCount = 6, freeCount = 3, difficulty: 'brutal' | 'normal' =
                 .filter(object => (side === 'self' ? object.owner === 'bot' : object.owner === 'enemy') && (!predicate || predicate(object.rules)))
                 .map(object => object.id),
             getGameObjectData: (id: number) => objects.get(id), getUnitData: (id: number) => objects.get(id),
-            getPlayerData: () => ({ name: 'bot', startLocation: new Vector2(), isCombatant: true }),
+            getPlayerData: () => ({ name: 'bot', country: { name: country }, startLocation: new Vector2(), isCombatant: true }),
             mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry }) },
             rulesApi: { vehicleRules: new Map([['MTNK', tankRules]]), infantryRules: new Map(), aircraftRules: new Map(), buildingRules: new Map() },
         },
@@ -64,6 +65,17 @@ function fixture(mainCount = 6, freeCount = 3, difficulty: 'brutal' | 'normal' =
         step(nextTick: number) { tick = nextTick; controller.onAiUpdate(context); },
         raids: () => controller.getMissions().filter((mission): mission is HarassmentMission => mission instanceof HarassmentMission),
     };
+}
+
+function addInfantryToMain(f: ReturnType<typeof fixture>, name = 'E1') {
+    for (const id of [101, 102, 103]) {
+        f.unit(id, name, 'bot', 40, 0, { name, type: ObjectType.Infantry, isSelectableCombatant: true });
+        f.main.addUnit(id);
+    }
+}
+
+function addEnemyTanks(f: ReturnType<typeof fixture>, count: number, name = 'HTNK') {
+    for (let i = 0; i < count; i++) f.unit(2100 + i, name, 'enemy', 59 + i, 0);
 }
 
 describe('surplus armor harassment', () => {
@@ -88,6 +100,57 @@ describe('surplus armor harassment', () => {
         const allIds = f.controller.getMissions().flatMap(mission => mission.getUnitIds());
         expect(new Set(allIds).size).toBe(allIds.length);
         expect(f.controller.getRequestedUnitTypes().size).toBe(0);
+    });
+
+    test('keeps Allied field tanks together when donors would leave them outnumbered', () => {
+        const f = fixture(6, 0);
+        addInfantryToMain(f);
+        addEnemyTanks(f, 5);
+        f.launch();
+        expect(f.raids()).toHaveLength(0);
+        expect(f.main.getUnitIds()).toHaveLength(9);
+    });
+
+    test('protects the Allied field against recently seen tank strength until it expires', () => {
+        const f = fixture(6, 0);
+        addInfantryToMain(f);
+        addEnemyTanks(f, 5);
+        updateEnemyIntel(f.context.game, 'bot');
+        for (const id of [2102, 2103, 2104]) f.objects.delete(id);
+        f.context.game.mapApi.isVisibleTile = () => false;
+        f.launch(30);
+        expect(f.raids()).toHaveLength(0);
+        f.launch(780);
+        expect(f.raids()).toHaveLength(1);
+        expect(f.main.getUnitIds()).toHaveLength(6);
+    });
+
+    test('allows an Allied raid that keeps tank parity after splitting', () => {
+        const f = fixture(9, 0);
+        addEnemyTanks(f, 6);
+        f.launch();
+        expect(f.raids()).toHaveLength(1);
+        expect(f.main.getUnitIds()).toHaveLength(6);
+    });
+
+    test('allows free Allied tanks to raid exposed oil while the field tanks stay together', () => {
+        const f = fixture(6, 3);
+        addEnemyTanks(f, 6);
+        f.objects.delete(f.target.id);
+        const oil = f.unit(2001, 'CAOILD', 'enemy', 80, 30, { type: ObjectType.Building, armor: 0, produceCashAmount: 20 });
+        oil.primaryWeapon = undefined as any;
+        f.launch();
+        expect(f.raids()).toHaveLength(1);
+        expect(f.main.getUnitIds()).toHaveLength(6);
+    });
+
+    test('preserves Soviet donor raids during armor parity', () => {
+        const f = fixture(6, 0, 'brutal', 'Russians');
+        addInfantryToMain(f, 'E2');
+        addEnemyTanks(f, 6, 'MTNK');
+        f.launch();
+        expect(f.raids()).toHaveLength(1);
+        expect(f.main.getUnitIds()).toHaveLength(6);
     });
 
     test('pools surplus from two smaller attacking waves without emptying either wave', () => {

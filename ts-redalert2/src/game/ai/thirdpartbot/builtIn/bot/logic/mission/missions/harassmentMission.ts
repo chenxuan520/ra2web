@@ -1,3 +1,5 @@
+import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
+import { readStrategicSituation } from "../../../strategy/nationalComposition";
 import { sp } from "../../../strategy/params";
 import { OrderType, UnitData, Vector2 } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
@@ -5,6 +7,7 @@ import { DebugLogger } from "../../common/utils";
 import { BatchableAction } from "../actionBatcher";
 import { Mission, MissionAction, disbandMission, noop, requestSpecificUnits } from "../mission";
 import { MissionController } from "../missionController";
+import { getMemoryAdjustedEnemyCounts } from "./brutalAssaultBrain";
 import { CombatSquad } from "./squads/combatSquad";
 import { isFiringBurst } from "./squads/tacticalTargeting";
 import { findBaseThreat, isLivingUnit, isRaidTank, RAID_SIZE, RAID_TARGET_SEPARATION, raidTargetIsSafe, raidUnderPressure, selectRaidTarget, visibleEnemies } from "./strategicTargets";
@@ -98,18 +101,24 @@ export class HarassmentMissionFactory {
         });
         let mainCombatants = main.reduce((sum, entry) => sum + entry.combatants.length, 0);
         let mainTanks = main.reduce((sum, entry) => sum + entry.tanks.length, 0);
-        if (mainCombatants < sp(context.game, context.player.name, 'harass.mainCombatantFloor') || mainTanks < sp(context.game, context.player.name, 'harass.mainTankFloor')) return;
+        let mainTankFloor = sp(context.game, context.player.name, 'harass.mainTankFloor');
+        if (mainCombatants < sp(context.game, context.player.name, 'harass.mainCombatantFloor') || mainTanks < mainTankFloor) return;
         const assigned = new Set(controller.getMissions().flatMap(mission => mission.getUnitIds()));
         const owned = context.game.getVisibleUnits(context.player.name, "self")
             .map(id => context.game.getUnitData(id)).filter((unit): unit is UnitData => isLivingUnit(unit));
         const donations = new Map<MainForce, UnitData[]>();
         let raiders = owned.filter(unit => !assigned.has(unit.id) && isRaidTank(unit)).sort((a, b) => a.id - b.id).slice(0, RAID_SIZE);
         if (raiders.length < RAID_SIZE) {
-            // Pool only surplus from already attacking waves. Preparing waves
-            // retain every reservation, so a raid cannot create replacement demand.
+            const { game, player } = context;
+            const playerData = game.getPlayerData(player.name);
+            if (!isSovietCountry(playerData.country?.name)) {
+                const { enemy } = readStrategicSituation(game, playerData);
+                const knownEnemy = getMemoryAdjustedEnemyCounts(game, player.name, enemy.vehicles, enemy.defences, enemy.aircraft);
+                mainTankFloor = Math.max(mainTankFloor, knownEnemy.vehicles);
+            }
             for (const donor of main) {
                 const count = Math.min(RAID_SIZE - raiders.length, donor.combatants.length - sp(context.game, context.player.name, 'harass.donorCombatantFloor'),
-                    donor.tanks.length - sp(context.game, context.player.name, 'harass.donorTankFloor'), mainCombatants - sp(context.game, context.player.name, 'harass.mainCombatantFloor'), mainTanks - sp(context.game, context.player.name, 'harass.mainTankFloor'));
+                    donor.tanks.length - sp(context.game, context.player.name, 'harass.donorTankFloor'), mainCombatants - sp(context.game, context.player.name, 'harass.mainCombatantFloor'), mainTanks - mainTankFloor);
                 if (count <= 0) continue;
                 const tanks = donor.tanks.slice(-count);
                 donations.set(donor.force, tanks);

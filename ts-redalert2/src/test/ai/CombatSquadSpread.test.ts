@@ -25,23 +25,50 @@ function tank(id: number, x: number, y: number) {
         primaryWeapon: { maxRange: 6, minRange: 0, cooldownTicks: 0, rules: { damage: 90, rof: 60, burst: 1 },
             projectileRules: { isAntiGround: true }, warheadRules: { verses: new Map([[1, 1]]) } } };
 }
-function geometry() {
-    const units = [10, 11, 12, 13, 14].map((y, index) => tank(index + 1, 10, y));
+function geometry(rows = [10, 11, 12, 13, 14]) {
+    const units = rows.map((y, index) => tank(index + 1, 10, y));
     const game: any = { mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }), isPassableTile: () => true } };
     const squad = new CombatSquad(new Vector2(), new Vector2(30, 12), 15);
     return { game, units, squad,
-        slot(unit = units[0], target = new Vector2(30, 12)) {
+        slot(unit = units[0], target = new Vector2(30, 12), range = 6, minRange = 0) {
             expect(typeof (squad as any).spreadSlot).toBe("function");
-            return (squad as any).spreadSlot(game, unit, units, new Vector2(10, 12), target, 6) as Vector2 | null;
+            return (squad as any).spreadSlot(game, unit, units, new Vector2(10, 12), target, range, minRange) as Vector2 | null;
         } };
 }
 
-test("F2 firing positions preserve lateral rank at the documented spacing", () => withSpread(1, () => {
+test("F2 firing positions preserve lateral rank within maximum weapon range", () => withSpread(1, () => {
     const f = geometry();
-    expect(f.units.map(unit => f.slot(unit))).toEqual([8, 10, 12, 14, 16].map(y => new Vector2(25, y)));
+    const target = new Vector2(30, 12);
+    const slots = f.units.map(unit => f.slot(unit, target));
+    expect(slots).toEqual([9, 10, 12, 14, 15].map(y => new Vector2(25, y)));
+    expect(slots.every(slot => slot !== null && slot.distanceTo(target) <= 6)).toBe(true);
+}));
+test("F2 wide formation curves both wings forward within weapon range", () => withSpread(1, () => {
+    const f = geometry([8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    const target = new Vector2(30, 12);
+    const slots = f.units.map(unit => f.slot(unit, target));
+    expect(slots.every(slot => slot !== null && slot.distanceTo(target) <= 6)).toBe(true);
+    const leftWing = slots[0]!, center = slots[4]!, rightWing = slots[8]!;
+    expect(leftWing.x).toBeGreaterThan(center.x);
+    expect(rightWing.x).toBe(leftWing.x);
+    expect(center.y - leftWing.y).toBeGreaterThan(0);
+    expect(rightWing.y - center.y).toBe(center.y - leftWing.y);
+}));
+test("F2 diagonal firing positions remain inside both weapon ranges after rounding", () => withSpread(1, () => {
+    const f = geometry(), target = new Vector2(27, 25);
+    for (const unit of f.units) {
+        const slot = f.slot(unit, target, 6.5, 5.5);
+        expect(slot).not.toBeNull();
+        expect(slot!.distanceTo(target)).toBeGreaterThanOrEqual(5.5);
+        expect(slot!.distanceTo(target)).toBeLessThanOrEqual(6.5);
+    }
 }));
 test("F2 blocked firing position falls back to the original attack", () => withSpread(1, () => {
-    const f = geometry(); f.game.mapApi.isPassableTile = (tile: any) => tile.rx !== 25 || tile.ry !== 8;
+    const f = geometry(); f.game.mapApi.isPassableTile = (tile: any) => tile.rx !== 25;
+    expect(f.slot()).toBeNull();
+}));
+test("F2 passable but unreachable firing positions fall back to the original attack", () => withSpread(1, () => {
+    const f = geometry(); f.game.mapApi.findPath = (_speed: unknown, start: unknown) => [start];
     expect(f.slot()).toBeNull();
 }));
 test("F2 target at the center has no approach direction", () => withSpread(1, () => {

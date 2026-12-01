@@ -1,11 +1,28 @@
 import { sp } from "../../../strategy/params";
-import { GameApi, ObjectType, SpeedType, UnitData, Vector2, ZoneType } from "../../../../game-api";
+import { GameApi, ObjectType, SpeedType, TechnoRules, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { estimatedDefenseRange, getEnemyMovementSummary, getRememberedUnseenEnemyCounts, isArmedEnemyStructure, isVectorHeadingToward, updateEnemyIntel } from "../../common/enemyIntel";
+import type { RememberedEnemyBuilding } from "../../common/enemyIntel";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
 const HEAVY_OR_SPECIALIST_VEHICLES = new Set(["APOC", "MGTK", "SREF", "TTNK", "TNKD", "V3", "DTRUCK"]);
 const POWERED_HEAVY_TOWERS = new Set(["TESLA", "ATESLA", "GTGCAN"]);
+
+export const SOVIET_RECOVERY_ARMOR_COUNT = 8;
+const SOVIET_RECOVERY_END_TICK = 10000;
+const SOVIET_GEM_RECOVERY_END_TICK = 12000;
+const SOVIET_OPENING_GEM_RADIUS = 32;
+
+export function observedSovietRecoveryEndTick(game: GameApi, playerName: string, start: Vector2): number {
+    const { mapApi } = game;
+    const radius = SOVIET_OPENING_GEM_RADIUS;
+    const tiles = mapApi.getTilesInRect?.({ x: start.x - radius, y: start.y - radius,
+        width: radius * 2 + 1, height: radius * 2 + 1 }) ?? [];
+    const hasVisibleHomeGems = tiles.some(tile =>
+        (tile.rx - start.x) ** 2 + (tile.ry - start.y) ** 2 <= radius ** 2 &&
+        mapApi.isVisibleTile(tile, playerName) && (mapApi.getTileResourceData?.(tile)?.gems ?? 0) > 0);
+    return hasVisibleHomeGems ? SOVIET_GEM_RECOVERY_END_TICK : SOVIET_RECOVERY_END_TICK;
+}
 
 /**
  * Early 4+ fresh-tank pressure opportunity:
@@ -61,7 +78,8 @@ export function canEarlyRookiePressure(
  * Prevent trickling < 6 tanks across the map into massed anti-tank infantry (>= 8 GIs/Conscripts),
  * marching 4-5 Allied Grizzly tanks into equal-count heavier Soviet Rhino tanks without air/siege support,
  * or marching < 6 tanks blindly across the map during the opening clash window (tick 3600..9000)
- * when the enemy's base/army is still completely unscouted.
+ * when the enemy's base/army is still completely unscouted. A fresh launch of
+ * four or five tanks also waits if the only contacts are miners or scout dogs.
  */
 export function shouldHoldTrickleAssault(
     tick: number,
@@ -71,27 +89,25 @@ export function shouldHoldTrickleAssault(
     enemyInfantry: number,
     airCount: number,
     hasSiege: boolean,
-    _game?: GameApi,
-    _playerName?: string,
+    game?: GameApi,
+    playerName?: string,
+    freshAssault = false,
 ): boolean {
     const armorCount = armor.length;
     if (enemyInfantry >= 8 && armorCount < 6 && !hasSiege) return true;
-    if (tick >= 3600 && tick < 9000 && harvesters >= 1 && enemies.length === 0 && armorCount < 6 && !hasSiege) {
-        return true;
+    if (tick >= 3600 && tick < 9000 && harvesters >= 1 && armorCount < 6 && !hasSiege) {
+        if (enemies.length === 0) return true;
+        if (freshAssault && armorCount >= 4 &&
+            enemies.every(enemy => enemy.rules.harvester || enemy.name === "DOG" || enemy.name === "ADOG")) return true;
     }
-    // Grizzly (MTNK: 300HP, 65dmg) loses 1v1 to Rhino (HTNK: 400HP, 90dmg). Require numerical/air/siege lead!
-    const grizzlies = armor.filter((u) => u.name === "MTNK").length;
-    const enemyRhinos = enemies.filter((e) => e.name === "HTNK" || e.name === "APOC").length;
-    if (grizzlies > 0 && grizzlies === armorCount && enemyRhinos >= 3 && !hasSiege && airCount < 2 && armorCount < 6 && armorCount < enemyRhinos + 3) {
-        return true;
-    }
+    if (shouldHoldGrizzlyAssaultAgainstRhinos(armor, enemies, airCount, hasSiege)) return true;
     // Dynamic Vector Ambush: ONLY when outnumbered (`armorCount < mainArmy.count`) AND backed by own static defense
     // (`GTGCAN` / `TESLA` / `GAPILL` / `NALASR`), brace under our defensive umbrella as the enemy column approaches!
-    if (_game && _playerName && _game.getPlayers) {
-        const home = _game.getPlayerData(_playerName)?.startLocation;
-        const move = getEnemyMovementSummary(_game, _playerName);
+    if (game && playerName && game.getPlayers) {
+        const home = game.getPlayerData(playerName)?.startLocation;
+        const move = getEnemyMovementSummary(game, playerName);
         if (home && move.mainArmy && move.mainArmy.count >= 4 && armorCount < move.mainArmy.count) {
-            const ownDefenses = _game.getVisibleUnits(_playerName, "self", (r) =>
+            const ownDefenses = game.getVisibleUnits(playerName, "self", (r) =>
                 ["GTGCAN", "TESLA", "ATESLA", "GAPILL", "NALASR"].includes(r.name),
             ).length;
             if (ownDefenses > 0) {
@@ -111,6 +127,13 @@ export function shouldHoldTrickleAssault(
         }
     }
     return false;
+}
+
+export function shouldHoldGrizzlyAssaultAgainstRhinos(armor: UnitData[], enemies: UnitData[], airCount: number, hasSiege: boolean): boolean {
+    // Grizzly (MTNK: 300HP, 65dmg) loses 1v1 to Rhino (HTNK: 400HP, 90dmg). Require numerical/air/siege lead!
+    const grizzlies = armor.filter((u) => u.name === "MTNK").length;
+    const enemyRhinos = enemies.filter((e) => e.name === "HTNK" || e.name === "APOC").length;
+    return grizzlies > 0 && grizzlies === armor.length && enemyRhinos >= 3 && !hasSiege && airCount < 2 && armor.length < 6 && armor.length < enemyRhinos + 3;
 }
 
 export function shouldKeepBrutalAirAssaultWhenDecimated(
@@ -230,7 +253,8 @@ export function chooseBrutalStrategicObjective(
     enemies: UnitData[],
     hasSiege: boolean,
     forceRatio: number,
-): { targetId?: number; location: Vector2; isStructure: boolean } | undefined {
+    acceptRememberedBuilding?: (building: RememberedEnemyBuilding) => boolean,
+): { targetId?: number; location: Vector2; isStructure: boolean; rules: TechnoRules } | undefined {
     const armedDefenses = enemies.filter((e) => isArmedEnemyStructure(e));
     const grandCannons = armedDefenses.filter((d) => d.name === "GTGCAN");
     const hasPoweredTowers = armedDefenses.some((d) => POWERED_HEAVY_TOWERS.has(d.name));
@@ -335,12 +359,14 @@ export function chooseBrutalStrategicObjective(
                 targetId: winner.id,
                 location: posOf(winner),
                 isStructure,
+                rules: winner.rules,
             };
         }
     }
 
     // Fallback to remembered enemy structures (under shroud/gap) before wandering randomly
-    const remembered = getRememberedUnseenEnemyCounts(game, playerName).buildings;
+    const buildings = getRememberedUnseenEnemyCounts(game, playerName).buildings;
+    const remembered = acceptRememberedBuilding ? buildings.filter(acceptRememberedBuilding) : buildings;
     if (remembered.length > 0) {
         const bestMem = [...remembered].sort(
             (a, b) =>
@@ -351,6 +377,7 @@ export function chooseBrutalStrategicObjective(
             targetId: undefined,
             location: posOf(bestMem),
             isStructure: true,
+            rules: bestMem.rules,
         };
     }
 

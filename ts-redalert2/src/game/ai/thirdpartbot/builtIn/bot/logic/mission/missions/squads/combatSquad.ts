@@ -1,3 +1,5 @@
+import { Coords } from "@/game/Coords";
+import { LosHelper } from "@/game/gameobject/unit/LosHelper";
 import { sp } from "../../../../strategy/params";
 import {
     ActionsApi,
@@ -15,18 +17,21 @@ import {
 } from "../../../../../game-api";
 import { MatchAwareness } from "../../../awareness";
 import { getAttackWeight, manageAttackMicro, manageMoveMicro } from "./common";
+import { isObservedLivingUnit } from "../../../common/observedUnit";
 import { DebugLogger, isOwnedByNeutral, maxBy, minBy } from "../../../common/utils";
+import { getDistanceBetweenUnits } from "../../../map/map";
 import { ActionBatcher, BatchableAction } from "../../actionBatcher";
 import { Squad } from "./squad";
 import { Mission, MissionAction, grabCombatants, noop } from "../../mission";
 import { MissionContext } from "../../../common/context";
 import { chooseTacticalTarget, getCombatWeapon, getTacticalRetreatPoint, isFiringBurst, isMissileArtillery } from "./tacticalTargeting";
 import { DesolatorTactics } from "./desolatorTactics";
-import { getInfantryCrushPoint } from "./infantryCrushing";
+import { canSidestepCrusher, getInfantryCrushEscapePoint, getInfantryCrushPoint, isObservedGroundCrusher, type VisibleCrusherTile } from "./infantryCrushing";
 import { antiAirThreats, getAirEvasionPoint, getAirTransitWaypoint, isAirAttackApproachSafe } from "./airSafety";
 import { selectTerrainAdvantageStagingPoint } from "../../../common/utilityEngine";
 
 const TARGET_UPDATE_INTERVAL_TICKS = 10;
+const BRUTAL_UPDATE_INTERVAL_TICKS = 6;
 
 // Units must be in a certain radius of the center of mass before attacking.
 // This scales for number of units in the squad though.
@@ -38,6 +43,24 @@ const MAX_GATHER_RADIUS = 15;
 const GATHER_RATIO = 10;
 
 const ATTACK_SCAN_AREA = 15;
+const CORE_TANK_NAMES = new Set(["HTNK", "MTNK", "APOC", "MGTK", "SREF"]);
+
+function isInWeaponRange(attacker: UnitData, target: UnitData, game: GameApi): boolean {
+    const shot = getCombatWeapon(attacker, target, true, game);
+    if (!shot) return false;
+    const distance = getDistanceBetweenUnits(attacker, target);
+    return distance <= shot.range && distance >= (shot.weapon.minRange ?? 0);
+}
+
+function hasTankContact(unit: UnitData, hostiles: UnitData[], game: GameApi): boolean {
+    if (!isObservedLivingUnit(unit)) return false;
+    if (isFiringBurst(unit) || (unit.attackState as any) === AttackState.JustFired) return true;
+    return hostiles.some(target => {
+        if (target.zone === ZoneType.Air || target.rules.harvester ||
+            !(target.rules.isSelectableCombatant || target.rules.primary || target.rules.secondary)) return false;
+        return isInWeaponRange(unit, target, game);
+    });
+}
 
 enum SquadState {
     Gathering,
@@ -46,6 +69,7 @@ enum SquadState {
 
 export class CombatSquad implements Squad {
     private lastCommand: number | null = null;
+    private visibleCrusherTiles?: Map<number, VisibleCrusherTile>;
     private state = SquadState.Gathering;
 
     private debugLastTarget: string | undefined;
@@ -54,6 +78,7 @@ export class CombatSquad implements Squad {
     private lastOrderTick = new Map<number, number>();
     private maneuverUntil = new Map<number, number>();
     private injuredReserveUntil = new Map<number, number>();
+    private reserveCaptureTargetIds = new Map<number, number>();
     private marchHolding = new Set<number>();
     private desolatorTactics = new DesolatorTactics();
     private protectAir = true;
@@ -87,7 +112,8 @@ export class CombatSquad implements Squad {
         if (radius !== undefined) this.radius = radius;
     }
 
-    public onAiUpdate(context: MissionContext, mission: Mission<any>, logger: DebugLogger): MissionAction {
+    public onAiUpdate(context: MissionContext, mission: Mission<any>, logger: DebugLogger,
+        giInterception?: { target: UnitData; enemies: UnitData[] }, captureThreats?: UnitData[]): MissionAction {
         const { game, actionBatcher, matchAwareness } = context;
         const brutal = context.difficulty === "brutal";
         const tick = game.getCurrentTick();
@@ -97,8 +123,10 @@ export class CombatSquad implements Squad {
         if (brutal) this.state = SquadState.Attacking;
         if (
             mission.getUnitIds().length > 0 &&
-            (this.lastCommand === null || tick >= this.lastCommand + (brutal ? 6 : TARGET_UPDATE_INTERVAL_TICKS))
+            (this.lastCommand === null || tick >= this.lastCommand + (brutal ? BRUTAL_UPDATE_INTERVAL_TICKS : TARGET_UPDATE_INTERVAL_TICKS))
         ) {
+            const previousCrushers = this.lastCommand === tick - BRUTAL_UPDATE_INTERVAL_TICKS ? this.visibleCrusherTiles : undefined;
+            this.visibleCrusherTiles = undefined;
             this.lastCommand = game.getCurrentTick();
             const centerOfMass = mission.getCenterOfMass();
             const maxDistance = mission.getMaxDistanceToCenterOfMass();
@@ -112,6 +140,7 @@ export class CombatSquad implements Squad {
                     this.lastOrderTick.delete(id);
                     this.maneuverUntil.delete(id);
                     this.injuredReserveUntil.delete(id);
+                    this.reserveCaptureTargetIds.delete(id);
                 }
             }
 
@@ -181,31 +210,54 @@ export class CombatSquad implements Squad {
                 // F1 march cohesion: on the way to a distant objective the leading vanguard units wait for the vanguard body,
                 // never freezing the front line for newly spawned reinforcements far back at base.
                 const marchDistance = (unit: UnitData) => new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(targetPoint);
-                const groundMarchers = brutal && !this.defendArea && sp(game, context.player.name, 'assault.marchCohesion') === 1
+                const marchCohesion = brutal && sp(game, context.player.name, 'assault.marchCohesion') === 1;
+                const groundMarchers = marchCohesion && !this.defendArea
                     ? units.filter(unit => unit.zone !== ZoneType.Air) : [];
                 const minMarchDist = groundMarchers.length >= 3 ? Math.min(...groundMarchers.map(marchDistance)) : 0;
                 const marchers = groundMarchers.filter(unit => marchDistance(unit) <= minMarchDist + 28);
                 const marchMedian = marchers.length >= 3
                     ? marchers.map(marchDistance).sort((a, b) => a - b)[Math.floor(marchers.length / 2)] : undefined;
-                // F2 engagement spread: ground vehicles close on their targets abreast instead of in a column.
-                const spreaders = brutal && sp(game, context.player.name, 'assault.engageSpread') === 1
-                    ? units.filter(unit => (unit.type as any) === ObjectType.Vehicle && unit.zone !== ZoneType.Air && !!unit.primaryWeapon && !isMissileArtillery(unit)) : [];
-                const spreadCenter = spreaders.length >= 3 ? new Vector2(
-                    spreaders.reduce((sum, unit) => sum + unit.tile.rx, 0) / spreaders.length,
-                    spreaders.reduce((sum, unit) => sum + unit.tile.ry, 0) / spreaders.length) : undefined;
-                for (const unit of brutal ? [...units].sort((a, b) => a.id - b.id) : units) {
-                    // AttackMove may have acquired a target autonomously. The API does
-                    // not expose it, so preserve the live firing sequence before retargeting.
+                const giCoverDistance = marchCohesion && giInterception
+                    ? this.getGiSupportDistance(context, units, giInterception.target, giInterception.enemies) : undefined;
+                const observations = (brutal ? [...units].sort((a, b) => a.id - b.id) : units).map(unit => {
                     // Each unit scans its own flank; a distant short-range leader must not blind artillery or AA.
-                    const hostiles = brutal ? matchAwareness.getHostilesNearPoint(unit.tile.rx, unit.tile.ry,
+                    const localHostiles = brutal ? matchAwareness.getHostilesNearPoint(unit.tile.rx, unit.tile.ry,
                         Math.max(ATTACK_SCAN_AREA, unit.primaryWeapon?.maxRange ?? 0, unit.secondaryWeapon?.maxRange ?? 0))
                         .map(({ unitId }) => {
                             if (!unitDataCache.has(unitId)) unitDataCache.set(unitId, game.getUnitData(unitId));
                             return unitDataCache.get(unitId);
-                        }).filter((target): target is UnitData => !!target && !isOwnedByNeutral(target) &&
-                            (!this.defendArea || targetPoint.distanceTo(new Vector2(target.tile.rx, target.tile.ry)) <= this.radius ||
-                             (new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(new Vector2(target.tile.rx, target.tile.ry)) <= (unit.primaryWeapon?.maxRange ?? 5) + 1 &&
-                              (!!target.rules.primary || !!target.rules.secondary || !!target.rules.isSelectableCombatant)))) : nearbyHostiles;
+                        }).filter((target): target is UnitData => !!target && !isOwnedByNeutral(target)) : nearbyHostiles;
+                    const hostiles = brutal && this.defendArea ? localHostiles.filter(target =>
+                        targetPoint.distanceTo(new Vector2(target.tile.rx, target.tile.ry)) <= this.radius ||
+                        (new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(new Vector2(target.tile.rx, target.tile.ry)) <= (unit.primaryWeapon?.maxRange ?? 5) + 1 &&
+                         (!!target.rules.primary || !!target.rules.secondary || !!target.rules.isSelectableCombatant))) : localHostiles;
+                    return { unit, hostiles, localHostiles };
+                });
+                // Spread on approach. Once the front has a shot, let the rear engage without reordering firing positions.
+                const spreaders = brutal && sp(game, context.player.name, 'assault.engageSpread') === 1
+                    ? units.filter(unit => (unit.type as any) === ObjectType.Vehicle && unit.zone !== ZoneType.Air && !!unit.primaryWeapon && !isMissileArtillery(unit)) : [];
+                const spreadBeforeContact = spreaders.length >= 3 && !observations.some(({ unit, hostiles }) =>
+                    unit.zone === ZoneType.Ground && CORE_TANK_NAMES.has(unit.name) && spreaders.includes(unit) &&
+                    hasTankContact(unit, hostiles, game));
+                const spreadCenter = spreadBeforeContact ? new Vector2(
+                    spreaders.reduce((sum, unit) => sum + unit.tile.rx, 0) / spreaders.length,
+                    spreaders.reduce((sum, unit) => sum + unit.tile.ry, 0) / spreaders.length) : undefined;
+                for (const { unit, hostiles, localHostiles } of observations) {
+                    if (brutal && canSidestepCrusher(unit)) {
+                        const crushers = localHostiles.filter(isObservedGroundCrusher);
+                        for (const { id, tile: { rx, ry, z } } of crushers) {
+                            (this.visibleCrusherTiles ??= new Map()).set(id, { rx, ry, z });
+                        }
+                        const sidestep = crushers.length && previousCrushers && tick >= (this.maneuverUntil.get(unit.id) ?? 0)
+                            ? getInfantryCrushEscapePoint(unit, crushers, previousCrushers, game.mapApi, context.player.name,
+                                point => this.desolatorTactics.isSafeMove(unit, point)) : null;
+                        if (sidestep) {
+                            this.submitActionIfNew(actionBatcher, BatchableAction.toPoint(unit.id, OrderType.Move, sidestep), unit, tick);
+                            this.maneuverUntil.set(unit.id, tick + 12);
+                            continue;
+                        }
+                    }
+                    // AttackMove may have acquired a target autonomously. Preserve its live firing sequence before retargeting.
                     const crush = brutal && !unit.isFiring &&
                         ![AttackState.FireUp, AttackState.Firing].includes(unit.attackState as any)
                         ? getInfantryCrushPoint(unit, hostiles, game.mapApi, game) : null;
@@ -251,6 +303,13 @@ export class CombatSquad implements Squad {
                     }
                     const holdingReserve = brutal && (unit.hitPoints ?? Infinity) < (unit.maxHitPoints ?? 0) * 0.3 &&
                         tick < (this.injuredReserveUntil.get(unit.id) ?? 0);
+                    if (giInterception && giCoverDistance !== undefined && unit.name === "MTNK" && unit.canMove &&
+                        unit.hitPoints >= unit.maxHitPoints * sp(game, context.player.name, 'assault.lateAdvantageMinHpFraction') &&
+                        getDistanceBetweenUnits(unit, giInterception.target) < giCoverDistance - sp(game, context.player.name, 'assault.marchResume')) {
+                        if (!unit.isIdle) this.submitActionIfNew(actionBatcher, BatchableAction.noTarget(unit.id, OrderType.Stop), unit, tick);
+                        continue;
+                    }
+                    if (captureThreats && this.handleReserveCaptureThreat(context, unit, captureThreats, tick)) continue;
                     const availableTargets = holdingReserve ? hostiles.filter(target => {
                         const weapon = getCombatWeapon(unit, target, true, game);
                         const distance = ownPoint.distanceTo(new Vector2(target.tile.rx, target.tile.ry));
@@ -270,7 +329,7 @@ export class CombatSquad implements Squad {
                         }
                         if (spreadCenter && weapon && spreaders.includes(unit) && ownPoint.distanceTo(targetLocation) > weapon.range + 0.5 &&
                             tick >= (this.maneuverUntil.get(unit.id) ?? 0)) {
-                            const slot = this.spreadSlot(game, unit, spreaders, spreadCenter, targetLocation, weapon.range);
+                            const slot = this.spreadSlot(game, unit, spreaders, spreadCenter, targetLocation, weapon.range, weapon.weapon.minRange ?? 0);
                             if (slot && ownPoint.distanceTo(slot) > 1.5) {
                                 this.submitMovement(context, unit, slot, tick);
                                 continue;
@@ -284,9 +343,9 @@ export class CombatSquad implements Squad {
                         }
                         this.debugLastTarget = `Unit ${bestUnit.id.toString()}`;
                     } else {
-                        if (brutal && (isMissileArtillery(unit) || ((unit.name === "HTK" || unit.name === "FV") &&
-                            units.some(other => ["HTNK", "MTNK", "APOC", "MGTK", "SREF"].includes(other.name))))) {
-                            this.followTankEscort(context, unit, units, targetPoint, tick);
+                        const mobileAntiAir = unit.name === "HTK" || unit.name === "FV";
+                        if (brutal && (isMissileArtillery(unit) || (mobileAntiAir && units.some(other => CORE_TANK_NAMES.has(other.name))))) {
+                            this.followTankEscort(context, unit, units, targetPoint, tick, mobileAntiAir);
                         } else if (holdingReserve) {
                             const depots = game.getVisibleUnits(context.player.name, "self", rules =>
                                 rules.name === "GADEPT" || rules.name === "NADEPT");
@@ -331,25 +390,109 @@ export class CombatSquad implements Squad {
         return noop();
     }
 
-    /** A firing position at weapon range from the target, curving outer wings into a concave arc for large armies. */
-    private spreadSlot(game: GameApi, unit: UnitData, spreaders: UnitData[], center: Vector2, target: Vector2, range: number): Vector2 | null {
+    private handleReserveCaptureThreat(context: MissionContext, defender: UnitData, threats: UnitData[], tick: number): boolean {
+        if ((defender.name !== "E1" && defender.name !== "E2") || defender.owner !== context.player.name ||
+            !isObservedLivingUnit(defender)) return false;
+        const { game, player, actionBatcher } = context;
+        const elevation = defender.tile.z + defender.tileElevation;
+        const target = threats.find(engineer => {
+            if (defender.zone !== engineer.zone || !!defender.onBridge !== !!engineer.onBridge ||
+                elevation !== engineer.tile.z + engineer.tileElevation) return false;
+            const shot = getCombatWeapon(defender, engineer, true, game);
+            if (!shot) return false;
+            const distance = shot.weapon.rules.cellRangefinding ? getDistanceBetweenUnits(defender, engineer) :
+                defender.worldPosition.distanceTo(engineer.worldPosition) / Coords.LEPTONS_PER_TILE;
+            if (distance < (shot.weapon.minRange ?? 0) || distance > shot.range) return false;
+            const lineOfSight = new LosHelper({
+                getByMapCoords(x, y) {
+                    const tile = game.mapApi.getTile(x, y);
+                    return tile && game.mapApi.isVisibleTile(tile, player.name, defender.tileElevation) ? tile : undefined;
+                },
+            }, { getBridgeOnTile: () => undefined });
+            return lineOfSight.hasLineOfSight({ ...defender.tile, z: elevation }, engineer.tile,
+                { ...shot.weapon, warhead: { rules: shot.weapon.warheadRules } });
+        });
+        if (target) {
+            this.submitActionIfNew(actionBatcher, BatchableAction.toTargetId(defender.id, OrderType.Attack, target.id), defender, tick);
+            this.reserveCaptureTargetIds.set(defender.id, target.id);
+            return true;
+        }
+        const previousTarget = this.reserveCaptureTargetIds.get(defender.id);
+        if (previousTarget === undefined) return false;
+        this.reserveCaptureTargetIds.delete(defender.id);
+        const order = this.lastOrderGiven[defender.id];
+        if (defender.isIdle || order?.orderType !== OrderType.Attack || order.targetId !== previousTarget) return false;
+        // An ordinary Attack can start moving when its target leaves weapon range.
+        this.submitActionIfNew(actionBatcher, BatchableAction.noTarget(defender.id, OrderType.Stop), defender, tick);
+        return true;
+    }
+
+    private getGiSupportDistance(context: MissionContext, units: UnitData[], target: UnitData, enemies: UnitData[]): number | undefined {
+        const { game, player } = context;
+        const distance = (unit: UnitData) => getDistanceBetweenUnits(unit, target);
+        const tanks = units.filter(unit => unit.name === "MTNK" && isObservedLivingUnit(unit));
+        const lead = minBy(tanks, distance);
+        if (!lead) return undefined;
+        const localLimit = distance(lead) + sp(game, player.name, 'assault.marchArrive');
+        const giDistances = units.filter(gi => gi.name === "E1" && isObservedLivingUnit(gi) && gi.canMove && gi.velocity &&
+            gi.zone === ZoneType.Ground && gi.tile.z === lead.tile.z && Boolean(gi.onBridge) === Boolean(lead.onBridge) &&
+            distance(gi) <= localLimit &&
+            // Horizontal world velocity uses x/z, in the same directions as map rx/ry.
+            gi.velocity.x * (target.tile.rx - gi.tile.rx) + gi.velocity.z * (target.tile.ry - gi.tile.ry) > 0)
+            .map(distance).sort((a, b) => a - b);
+        if (giDistances.length < 2) return undefined;
+        const hostiles = enemies.filter(enemy => !isOwnedByNeutral(enemy));
+        if (tanks.some(tank => hasTankContact(tank, hostiles, game) || hostiles.some(enemy => isInWeaponRange(enemy, tank, game)))) {
+            return undefined;
+        }
+        return giDistances[Math.floor(giDistances.length / 2)];
+    }
+
+    /** A firing position at weapon range from the target, with the outer wings curving forward. */
+    private spreadSlot(game: GameApi, unit: UnitData, spreaders: UnitData[], center: Vector2, target: Vector2, range: number, minRange = 0): Vector2 | null {
         const approach = target.clone().sub(center);
-        if (approach.length() < 1) return null;
+        if (approach.length() < 1 || range <= 0 || minRange > range) return null;
         approach.multiplyScalar(1 / approach.length());
         const lateral = (other: UnitData) => (other.tile.rx - center.x) * -approach.y + (other.tile.ry - center.y) * approach.x;
         const own = lateral(unit);
         const rank = spreaders.filter(other => lateral(other) < own || (lateral(other) === own && other.id < unit.id)).length;
-        const offset = Math.max(-sp(game, unit.owner, 'assault.spreadMaxOffset'), Math.min(sp(game, unit.owner, 'assault.spreadMaxOffset'),
-            (rank - (spreaders.length - 1) / 2) * sp(game, unit.owner, 'assault.spreadSpacing')));
-        const baseReach = Math.max(1, range - 1);
-        // For outer flanks (|offset| > 4 in 6+ tank armies), curve wings forward onto the concave circle so every wing barrel stays in range!
-        const reach = Math.abs(offset) > 4
-            ? Math.max(1.5, GameMath.sqrt(Math.max(2.25, range * range - Math.min(range * range - 2.25, offset * offset * 0.65))))
-            : baseReach;
-        const slot = new Vector2(Math.round(target.x - approach.x * reach - approach.y * offset),
-            Math.round(target.y - approach.y * reach + approach.x * offset));
-        const tile = game.mapApi.getTile(slot.x, slot.y);
-        return tile && tile.z === unit.tile.z && game.mapApi.isPassableTile(tile, unit.rules.speedType, false, false) ? slot : null;
+        const halfCount = (spreaders.length - 1) / 2;
+        const spacing = sp(game, unit.owner, 'assault.spreadSpacing');
+        const cap = sp(game, unit.owner, 'assault.spreadMaxOffset');
+        const offset = Math.max(-cap, Math.min(cap, (rank - halfCount) * spacing));
+        const flatDepth = Math.max(Math.min(1, range), range - 1);
+        const wingDepth = Math.abs(offset) > 4
+            ? Math.min(flatDepth, GameMath.sqrt(Math.max(2.25, range * range - offset * offset * 0.65)))
+            : flatDepth;
+        const depth = Math.max(minRange, wingDepth);
+        const halfWidth = Math.min(cap, halfCount * spacing);
+        const reachableWidth = GameMath.sqrt(Math.max(0, range * range - depth * depth));
+        // Keep the line and its lateral rank while fitting all positions inside weapon range.
+        const spread = halfWidth > reachableWidth ? offset * reachableWidth / halfWidth : offset;
+        const preferred = new Vector2(target.x - approach.x * depth - approach.y * spread,
+            target.y - approach.y * depth + approach.x * spread);
+        const { mapApi } = game;
+        const onBridge = Boolean(unit.onBridge);
+        const xs = [...new Set([Math.floor(preferred.x), Math.ceil(preferred.x)])];
+        const ys = [...new Set([Math.floor(preferred.y), Math.ceil(preferred.y)])];
+        const slots = xs.flatMap(x => ys.map(y => new Vector2(x, y)))
+            .sort((a, b) => a.distanceToSquared(preferred) - b.distanceToSquared(preferred) || a.x - b.x || a.y - b.y);
+        for (const slot of slots) {
+            const distance = slot.distanceToSquared(target);
+            if (distance > range * range || distance < minRange * minRange) continue;
+            const tile = mapApi.getTile(slot.x, slot.y);
+            if (!tile || (mapApi.isVisibleTile && !mapApi.isVisibleTile(tile, unit.owner))) continue;
+            if (tile.z !== unit.tile.z || !mapApi.isPassableTile(tile, unit.rules.speedType, onBridge, false)) continue;
+            if (mapApi.findPath) {
+                const path = mapApi.findPath(unit.rules.speedType, { tile: unit.tile, onBridge }, { tile, onBridge }, {
+                    maxExpandedNodes: 128, bestEffort: false,
+                    excludeNodes: node => !!mapApi.isVisibleTile && !mapApi.isVisibleTile(node.tile, unit.owner),
+                });
+                if (!path.some(node => node.tile.rx === slot.x && node.tile.ry === slot.y && node.onBridge === onBridge)) continue;
+            }
+            return slot;
+        }
+        return null;
     }
 
     /**
@@ -394,12 +537,15 @@ export class CombatSquad implements Squad {
         return slot;
     }
 
-    private followTankEscort(context: MissionContext, unit: UnitData, units: UnitData[], target: Vector2, tick: number) {
+    private followTankEscort(context: MissionContext, unit: UnitData, units: UnitData[], target: Vector2, tick: number, preferCoreTanks: boolean) {
         const origin = new Vector2(unit.tile.rx, unit.tile.ry);
-        const escort = units.filter(other => other.id !== unit.id && (other.type as any) === ObjectType.Vehicle &&
-            !isMissileArtillery(other) && other.zone !== ZoneType.Air && other.primaryWeapon && !other.rules.harvester)
-            .sort((a, b) => origin.distanceTo(new Vector2(a.tile.rx, a.tile.ry)) -
-                origin.distanceTo(new Vector2(b.tile.rx, b.tile.ry)) || a.id - b.id)[0];
+        const eligible = units.filter(other => other.id !== unit.id && (other.type as any) === ObjectType.Vehicle &&
+            !isMissileArtillery(other) && other.zone !== ZoneType.Air && other.primaryWeapon && !other.rules.harvester);
+        // Keep mobile AA with the armor instead of letting nearby AA vehicles escort each other.
+        const coreTanks = preferCoreTanks ? eligible.filter(other => CORE_TANK_NAMES.has(other.name)) : [];
+        const escort = (coreTanks.length ? coreTanks : eligible).sort((a, b) =>
+            origin.distanceTo(new Vector2(a.tile.rx, a.tile.ry)) -
+            origin.distanceTo(new Vector2(b.tile.rx, b.tile.ry)) || a.id - b.id)[0];
         if (escort) {
             const escortPoint = new Vector2(escort.tile.rx, escort.tile.ry);
             const away = escortPoint.clone().sub(target);
