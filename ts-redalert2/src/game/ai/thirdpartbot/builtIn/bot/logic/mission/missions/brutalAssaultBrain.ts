@@ -5,7 +5,7 @@ import type { RememberedEnemyBuilding } from "../../common/enemyIntel";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
-const HEAVY_OR_SPECIALIST_VEHICLES = new Set(["APOC", "MGTK", "SREF", "TTNK", "TNKD", "V3", "DTRUCK"]);
+const HEAVY_OR_SPECIALIST_VEHICLES = new Set(["APOC", "MGTK", "SREF", "TTNK", "TNKD", "V3", "DTRUCK", "DRON"]);
 const POWERED_HEAVY_TOWERS = new Set(["TESLA", "ATESLA", "GTGCAN"]);
 
 export const SOVIET_RECOVERY_ARMOR_COUNT = 8;

@@ -78,6 +78,35 @@ test("four fresh basic tanks can pressure two fully observed rookie tanks before
     expect(f.army.isAttacking()).toBe(true);
 });
 
+function loneRookieVehicle(name: "HTNK" | "DRON", threatX: number) {
+    const f = scenario(4, threatX, "Americans");
+    f.game.mapApi.getStartingLocations = () => [new Vector2(), new Vector2(80, 0)];
+    f.enemies.pop();
+    const [enemy] = f.enemies;
+    enemy.name = enemy.rules.name = name;
+    enemy.veteranLevel = 0;
+    if (name === "DRON") {
+        enemy.rules.primary = "DroneJump";
+        enemy.rules.trainable = false;
+        enemy.rules.strength = 100;
+    }
+    return f;
+}
+
+test.each([["HTNK", true], ["DRON", false]] as const)("a distant rookie %s gives the correct small tank launch decision", (name, shouldAttack) => {
+    const f = loneRookieVehicle(name, 80);
+    f.run();
+    expect(f.army.isAttacking()).toBe(shouldAttack);
+});
+
+test("a visible Terror Drone at home still triggers immediate field defense", () => {
+    const f = loneRookieVehicle("DRON", 8);
+    f.run();
+    expect(f.army.getInterceptionTargetId()).toBe(f.enemies[0].id);
+    expect(f.army.getAttackArea().x).toBe(8);
+    expect(f.radius()).toBe(25);
+});
+
 test.each(["damaged", "unknown-hp", "elite", "unknown-veterancy", "heavy", "tower", "garrison", "air"])("early pressure is vetoed by %s", reason => {
     const f = earlyPressureScenario();
     if (reason === "damaged") f.own[0].hitPoints--;
