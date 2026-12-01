@@ -341,6 +341,7 @@ export class ExpansionMissionFactory {
             });
         }
 
+        if (context.campaign?.intent === "defend" || context.campaign?.intent === "recover" || context.campaign?.development) return;
         const threatCache = matchAwareness.getThreatCache();
         if (!expandToCandidates[0] || !threatCache) {
             return;

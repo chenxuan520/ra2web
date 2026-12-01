@@ -134,6 +134,7 @@ export class DefaultStrategy implements Strategy {
     private radiationTransport = new RadiationTransportFactory();
 
     onAiUpdate(context: SupabotContext, missionController: MissionController, logger: DebugLogger) {
+        const protectHome = context.campaign?.intent === "defend" || context.campaign?.intent === "recover";
         if (context.difficulty === "brutal") {
             updateEnemyIntel(context.game, context.player.name);
             runAssetMicroDirector(context, logger);
@@ -148,7 +149,7 @@ export class DefaultStrategy implements Strategy {
         ensureTerrorDrone(context, missionController, logger);
         ensureVehicleRepair(context, missionController, logger);
         ensureRadiationGuard(context, missionController, logger);
-        this.radiationTransport.maybeCreateMissions(context, missionController, logger);
+        if (!protectHome) this.radiationTransport.maybeCreateMissions(context, missionController, logger);
         this.expansionFactory.maybeCreateMissions(context, missionController, logger);
         this.scoutingFactory.maybeCreateMissions(context, missionController, logger);
 
@@ -169,9 +170,11 @@ export class DefaultStrategy implements Strategy {
                 this.minerEscort = new MinerEscortMission(missionController, () => this.fieldArmy, logger);
                 missionController.addMission(this.minerEscort);
             }
-            this.multiProngFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
-            this.fieldHarassment.maybeCreateMissions(context, missionController, logger, [this.fieldArmy]);
-            this.mcvRelocateFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
+            if (!protectHome) {
+                this.multiProngFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
+                this.fieldHarassment.maybeCreateMissions(context, missionController, logger, [this.fieldArmy]);
+                if (!context.campaign?.development) this.mcvRelocateFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
+            }
         } else if (composition) {
             this.attackFactory.maybeCreateMissions(context, missionController, logger, composition);
         }
@@ -209,9 +212,11 @@ export class DefaultStrategy implements Strategy {
 
         if (context.difficulty === "brutal") {
             const situation = readStrategicSituation(context.game, playerData);
-            if (sp(context.game, playerData.name, 'assault.tankOpening') === 1 && situation.tick < sp(context.game, playerData.name, 'assault.tankOpeningUntil') && situation.harvesters > 0) {
+            const securingHome = context.campaign?.intent === "defend" || context.campaign?.intent === "recover";
+            if (securingHome || (sp(context.game, playerData.name, 'assault.tankOpening') === 1 &&
+                situation.tick < sp(context.game, playerData.name, 'assault.tankOpeningUntil') && situation.harvesters > 0)) {
                 const tankCore = validCompositions.find(name => name === "sovietTanks" || name === "alliedTanks");
-                return tankCore ? compositions[tankCore] : null;
+                if (tankCore || !securingHome) return tankCore ? compositions[tankCore] : null;
             }
             const infantryOpening = validCompositions.includes("conscripts") ? compositions.conscripts :
                 validCompositions.includes("gis") ? compositions.gis : undefined;

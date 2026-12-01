@@ -937,6 +937,7 @@ export class ArmoredHeistMissionFactory {
             }
         }
 
+        if (context.campaign?.intent === "defend" || context.campaign?.intent === "recover") return;
         if (tick < this.lastCheck + 90 || tick < this.nextAllowedTick || this.paidAttempts >= 2) return;
         this.lastCheck = tick;
 
