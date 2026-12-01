@@ -4,13 +4,14 @@ import { ObjectType, OrderType, UnitData, Vector2 } from "../../../../game-api";
 import { SupabotContext } from "../../common/context";
 import { getInfantryCrushPoint } from "./squads/infantryCrushing";
 import { distributeBrutalMiners, type MinerOrderMemory } from "../../building/minerDistribution";
-import { evacuateLiveDamagedMiners } from "./minerEscortMission";
+import { evacuateLiveDamagedMiners, type MinerRetreatOrders } from "./minerEscortMission";
 
 /** Briefly use one nearby armored miner to break an infantry rush, then resume income. */
 export class MinerDefence {
     private active?: { id: number; until: number; lastOrder: number; destination?: Vector2 };
     private nextDefenceAt = 0;
     private gemOrderMemory: MinerOrderMemory = new Map();
+    private retreatOrders: MinerRetreatOrders = new Map();
 
     onAiUpdate(context: SupabotContext) {
         if (context.difficulty !== "brutal") return;
@@ -75,8 +76,8 @@ export class MinerDefence {
         // Harvester safety & Gem Balancing
         if (tick % 30 === 0) {
             const allMiners = game.getVisibleUnits(player.name, "self", rules => rules.harvester)
-                .map(id => game.getUnitData(id)).filter((unit): unit is UnitData => !!unit && unit.canMove && !unit.isWarpedOut);
-            evacuateLiveDamagedMiners(
+                .map(id => game.getUnitData(id)).filter((unit): unit is UnitData => !!unit && unit.hitPoints > 0 && !unit.isWarpedOut);
+            const threatened = evacuateLiveDamagedMiners(
                 game,
                 player.name,
                 player.actions,
@@ -85,10 +86,12 @@ export class MinerDefence {
                 sp(game, player.name, 'defense.minerRetreatHpRatio'),
                 sp(game, player.name, 'defense.minerRetreatThreatRadius'),
                 sp(game, player.name, 'defense.safeRefineryThreatRadius'),
+                this.retreatOrders,
             );
 
             // Active Gem Prioritization & Multi-Patch Harvester Balancing
-            distributeBrutalMiners(game, player.name, player.actions, allMiners, enemies, this.gemOrderMemory, this.active?.id);
+            distributeBrutalMiners(game, player.name, player.actions, allMiners.filter(miner => miner.canMove && !threatened.has(miner.id)),
+                enemies, this.gemOrderMemory, this.active?.id);
         }
     }
 }

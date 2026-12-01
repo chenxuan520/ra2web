@@ -1,14 +1,20 @@
+import { BuildStatus } from "@/game/gameobject/Building";
 import { isObservedLivingUnit } from "../../common/observedUnit";
 import { GameApi, ObjectType, OrderType, SpeedType, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { MissionContext } from "../../common/context";
+import { sp } from "../../../strategy/params";
 import { DebugLogger, isOwnedByNeutral } from "../../common/utils";
 import { BatchableAction } from "../actionBatcher";
 import { Mission, MissionAction, noop, releaseUnits, requestSpecificUnits } from "../mission";
 import { MissionController } from "../missionController";
+import type { FieldArmyMission } from "./fieldArmyMission";
 import { chooseTacticalTarget, getCombatWeapon, isFiringBurst } from "./squads/tacticalTargeting";
 import { predictIncomingThreatsToPoint } from "../../common/enemyIntel";
 
 const ESCORT_VEHICLE_NAMES = new Set(["HTNK", "MTNK", "FV", "HTK", "MGTK"]);
+const CORE_TANK_NAMES = new Set(["HTNK", "MTNK", "APOC", "SREF", "MGTK"]);
+
+export type MinerRetreatOrders = Map<number, { refineryId: number; tick: number }>;
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
@@ -111,64 +117,48 @@ export function evacuateLiveDamagedMiners(
     retreatHpRatio: number,
     retreatThreatRadius: number,
     safeRefineryRadius: number,
-): void {
+    retreatOrders?: MinerRetreatOrders,
+): Set<number> {
     const activelyDamaged = updateMinerDamageWatch(game, playerName, allMiners);
-    for (const m of allMiners) {
-        const mPos = posOf(m);
-        // Immediate pre-emptive spider dodge: if an enemy Terror Drone (`DRON`) is within 14 tiles
-        // or moving on an intercept trajectory toward this harvester, pull back to Refinery immediately!
+    const threatened = new Set<number>();
+    const tick = game.getCurrentTick();
+    for (const miner of allMiners) {
+        if (!miner.canMove) continue;
+        const minerPosition = posOf(miner);
         const spiderClosing =
-            enemies.some((e) => (e.name === "DRON" || e.name === "TERROR") && posOf(e).distanceTo(mPos) <= 14) ||
-            predictIncomingThreatsToPoint(game, playerName, mPos, 14, 24, 10).some(
-                (u) => u.name === "DRON" || u.name === "TERROR",
-            );
+            enemies.some((enemy) => (enemy.name === "DRON" || enemy.name === "TERROR") &&
+                posOf(enemy).distanceTo(minerPosition) <= 14) ||
+            Boolean(game.getPlayers && predictIncomingThreatsToPoint(game, playerName, minerPosition, 14, 24, 10)
+                .some((enemy) => enemy.name === "DRON" || enemy.name === "TERROR"));
 
-        const takingLiveFire = activelyDamaged.has(m.id) && m.hitPoints < m.maxHitPoints * 0.85;
-        if (spiderClosing || takingLiveFire || m.hitPoints < m.maxHitPoints * retreatHpRatio) {
-            const nearbyHostiles = spiderClosing
-                ? [true]
-                : enemies.filter(
-                      (e) =>
-                          e.rules.isSelectableCombatant &&
-                          !e.rules.harvester &&
-                          e.name !== "DOG" &&
-                          e.name !== "ADOG" &&
-                          posOf(e).distanceTo(mPos) <= retreatThreatRadius,
-                  );
-            if (nearbyHostiles.length > 0) {
-                const refinery = game
-                    .getVisibleUnits(playerName, "self", (rules) => rules.refinery)
-                    .map((id) => game.getUnitData(id))
-                    .filter(
-                        (unit): unit is UnitData =>
-                            !!unit &&
-                            !enemies.some(
-                                (enemy) =>
-                                    enemy.rules.isSelectableCombatant &&
-                                    !enemy.rules.harvester &&
-                                    (enemy.tile.rx - unit.tile.rx) ** 2 + (enemy.tile.ry - unit.tile.ry) ** 2 <=
-                                        safeRefineryRadius ** 2,
-                            ),
-                    )
-                    .sort(
-                        (a, b) =>
-                            (a.tile.rx - m.tile.rx) ** 2 +
-                                (a.tile.ry - m.tile.ry) ** 2 -
-                                ((b.tile.rx - m.tile.rx) ** 2 + (b.tile.ry - m.tile.ry) ** 2) ||
-                            a.id - b.id,
-                    )[0];
-                if (refinery) {
-                    actions.orderUnits([m.id], OrderType.Dock, refinery.id);
-                }
-            }
-        }
+        const takingLiveFire = activelyDamaged.has(miner.id) && miner.hitPoints < miner.maxHitPoints * 0.85;
+        if (!spiderClosing && !takingLiveFire && miner.hitPoints >= miner.maxHitPoints * retreatHpRatio) continue;
+        const armed = enemies.filter((enemy) => !enemy.rules.harvester &&
+            (enemy.name === "DRON" || enemy.name === "TERROR" || getCombatWeapon(enemy, miner, true, game)));
+        if (!spiderClosing && !armed.some((enemy) => posOf(enemy).distanceTo(minerPosition) <= retreatThreatRadius)) continue;
+
+        threatened.add(miner.id);
+        const refinery = game.getVisibleUnits(playerName, "self", (rules) => rules.refinery)
+            .map((id) => game.getUnitData(id))
+            .filter((unit): unit is UnitData => !!unit && Number(unit.buildStatus) === BuildStatus.Ready &&
+                unit.hitPoints > 0 && !unit.isWarpedOut &&
+                !armed.some((enemy) => posOf(enemy).distanceTo(posOf(unit)) <= safeRefineryRadius))
+            .sort((a, b) => posOf(a).distanceToSquared(minerPosition) - posOf(b).distanceToSquared(minerPosition) || a.id - b.id)[0];
+        if (!refinery) continue;
+        const previous = retreatOrders?.get(miner.id);
+        if (previous?.refineryId === refinery.id && tick - previous.tick < 90) continue;
+        actions.orderUnits([miner.id], OrderType.Dock, refinery.id);
+        retreatOrders?.set(miner.id, { refineryId: refinery.id, tick });
     }
+    for (const id of retreatOrders?.keys() ?? []) if (!threatened.has(id)) retreatOrders?.delete(id);
+    return threatened;
 }
 
 export interface MinerRaidAlert {
     raider: UnitData;
     threatenedMiner: UnitData;
     raiderCount: number;
+    recentlyDamaged: boolean;
     interceptPoint: Vector2;
 }
 
@@ -266,6 +256,7 @@ export function findHarvesterRaidAlert(
         raider: top.enemy,
         threatenedMiner: top.miner,
         raiderCount: Math.max(1, distinctRaiderIds.size),
+        recentlyDamaged: damagedMinerIds.has(top.miner.id),
         interceptPoint,
     };
 }
@@ -293,7 +284,7 @@ export class MinerEscortMission extends Mission {
 
     constructor(
         private controller: MissionController,
-        private getDonorArmy: () => Mission<any> | undefined,
+        private getDonorArmy: () => FieldArmyMission | undefined,
         logger: DebugLogger,
     ) {
         super("minerEscort", logger);
@@ -352,9 +343,7 @@ export class MinerEscortMission extends Mission {
             this.lastInterceptPt = raidAlert.interceptPoint;
         }
 
-        const totalCoreTanks = game.getVisibleUnits(player.name, "self", (r) =>
-            ["HTNK", "MTNK", "APOC", "SREF", "MGTK"].includes(r.name),
-        ).length;
+        const totalCoreTanks = game.getVisibleUnits(player.name, "self", (r) => CORE_TANK_NAMES.has(r.name)).length;
 
         // ZERO standing peacetime tax, and 2v1 Lanchester superiority (`2` tanks whenever `totalCore >= 3`) during active/predicted raids!
         const desiredGuards = isSmallRaid && raidAlert
@@ -442,6 +431,17 @@ export class MinerEscortMission extends Mission {
 
             const donor = this.getDonorArmy();
             const donorIds = new Set(donor?.getUnitIds() ?? []);
+            const interceptId = donor?.getInterceptionTargetId?.();
+            const intercepted = enemies.find((enemy) => enemy.id === interceptId);
+            const sharedRaid = intercepted && intercepted.zone === raidAlert.raider.zone &&
+                posOf(intercepted).distanceTo(posOf(raidAlert.raider)) <= sp(game, player.name, "assault.marchResume");
+            const shot = sharedRaid && getCombatWeapon(raidAlert.raider, raidAlert.threatenedMiner, true, game);
+            const shotDistance = posOf(raidAlert.raider).distanceTo(posOf(raidAlert.threatenedMiner));
+            const canFireOnMiner = shot && shotDistance <= shot.range && shotDistance >= (shot.weapon.minRange ?? 0);
+            const preserveFront = sharedRaid && !raidAlert.recentlyDamaged && !canFireOnMiner && !isSpider;
+            const frontFloor = preserveFront ? sp(game, player.name, "assault.formedArmor") : 0;
+            let remainingCore = preserveFront ? (donor?.getUnits(game).filter((unit) =>
+                CORE_TANK_NAMES.has(unit.name) && unit.hitPoints > 0 && !unit.isWarpedOut).length ?? 0) : 0;
             const assignedOther = new Set(
                 this.controller
                     .getMissions()
@@ -452,10 +452,13 @@ export class MinerEscortMission extends Mission {
             const chosen: number[] = [];
             for (const cand of allCandidates) {
                 if (assignedOther.has(cand.id)) continue;
-                if (donorIds.has(cand.id)) {
-                    const remainingDonor = (donor?.getUnitIds().length ?? 0) - chosen.length;
-                    if (remainingDonor <= 2) continue;
-                    donor?.removeUnit(cand.id);
+                if (donor && donorIds.has(cand.id)) {
+                    if (donor.getUnitIds().length <= 2) continue;
+                    if (preserveFront && CORE_TANK_NAMES.has(cand.name)) {
+                        if (remainingCore <= frontFloor) continue;
+                        remainingCore--;
+                    }
+                    donor.removeUnit(cand.id);
                 }
                 chosen.push(cand.id);
                 if (chosen.length >= needed) break;
