@@ -279,8 +279,11 @@ export class GameApi {
                     ? !unit.autoRepairTrait.isDisabled() : undefined,
             };
         }
+        const ownParasite = this.observer && unit.owner === this.observer && unit.parasiteableTrait;
+        const attachment = ownParasite?.getParasite?.();
         return {
             ...gameObjectData,
+            ...(typeof ownParasite?.getParasite === "function" ? { hasActiveParasite: !!attachment && !attachment.isDestroyed } : {}),
             owner: unit.owner.name,
             sight: unit.sight,
             veteranLevel: unit.veteranLevel,

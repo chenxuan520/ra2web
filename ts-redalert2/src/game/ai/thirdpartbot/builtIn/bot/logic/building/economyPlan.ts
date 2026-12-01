@@ -62,7 +62,8 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
         if (!count && s.harvesters >= sp(game, player.name, 'economy.radarMinHarvesters') && armor >= sp(game, player.name, 'economy.radarMinArmor')) return sp(game, player.name, 'economy.radarPriority');
     }
     if (rules.name === "NATECH" && !count && s.harvesters >= sp(game, player.name, 'economy.techMinHarvesters') && armor >= sp(game, player.name, 'economy.techMinArmor')) return sp(game, player.name, 'economy.techPriority');
-    if (rules.name === "GATECH" && !count && s.harvesters >= sp(game, player.name, 'economy.techMinHarvesters') && armor >= sp(game, player.name, 'economy.techMinArmor')) return sp(game, player.name, 'economy.techPriority');
+    // Preserve the priority of an existing project. New Allied labs go through strategic investment admission.
+    if (rules.name === "GATECH" && committed && !count && s.harvesters >= sp(game, player.name, 'economy.techMinHarvesters') && armor >= sp(game, player.name, 'economy.techMinArmor')) return sp(game, player.name, 'economy.techPriority');
     if (rules.name === "GADEPT" || rules.name === "NADEPT") return s.credits >= sp(game, player.name, 'economy.depotMinCredits') && armor >= sp(game, player.name, 'economy.depotMinArmor') ? 1 : 0;
     if (["GAAIRC", "AMRADR", "NARADR"].includes(rules.name) &&
         (!factories || s.harvesters < sp(game, player.name, 'economy.radarIncomeFloor') || (s.harvesters < sp(game, player.name, 'economy.radarMinHarvesters') && armor < sp(game, player.name, 'economy.radarMinArmor')))) return 0;

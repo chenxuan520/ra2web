@@ -126,6 +126,28 @@ describe("observer-bound GameApi", () => {
         expect(api.getVisibleUnits("alpha", "enemy")).toEqual([]);
     });
 
+    test("reports an actual living parasite to its host owner only", () => {
+        const f = fixture();
+        let attachment: { isDestroyed: boolean } | undefined;
+        const own = f.unit(1, f.alpha, { parasiteableTrait: {
+            isInfested: () => true, // A jumping parasite can still be pending.
+            getParasite: () => attachment,
+        } });
+        const nonOwn = { getParasite: () => { throw new Error("attachment checked outside own observation"); } };
+        f.unit(2, f.bravo, { parasiteableTrait: nonOwn });
+        f.unit(3, f.ally, { parasiteableTrait: nonOwn });
+        const api = GameApi.forPlayer(f.game, true, "alpha");
+        expect(api.getUnitData(own.id)?.hasActiveParasite).toBe(false);
+        attachment = { isDestroyed: false };
+        expect(api.getUnitData(own.id)?.hasActiveParasite).toBe(true);
+        expect(api.getUnitData(2)).not.toHaveProperty("hasActiveParasite");
+        expect(api.getUnitData(3)).not.toHaveProperty("hasActiveParasite");
+        expect(GameApi.forDiagnostics(f.game, true).getUnitData(2)).not.toHaveProperty("hasActiveParasite");
+        expect(api.getGameObjectData(own.id)).not.toHaveProperty("hasActiveParasite");
+        attachment.isDestroyed = true;
+        expect(api.getUnitData(own.id)?.hasActiveParasite).toBe(false);
+    });
+
     test("uses the whole footprint at its actual elevation", () => {
         const f = fixture();
         const target = f.unit(1, f.bravo, { tileElevation: 2, footprint: [{ rx: 1, ry: 2 }, { rx: 2, ry: 2 }] });

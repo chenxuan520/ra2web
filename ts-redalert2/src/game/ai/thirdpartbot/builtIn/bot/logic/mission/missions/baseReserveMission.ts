@@ -1,10 +1,11 @@
 import { UnitData, Vector2 } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
 import { DebugLogger } from "../../common/utils";
-import { getBasicInfantryBudget } from "../../../strategy/basicInfantryBudget";
+import { BASE_RESERVE_CONSCRIPT_PRIORITY, getBasicInfantryBudget } from "../../../strategy/basicInfantryBudget";
 import { Mission, noop, requestUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
+import { getCaptureThreats } from "./captureDefense";
 
 /** A small standing infantry reserve buys time for the first miners and tanks. */
 export class BaseReserveMission extends Mission {
@@ -22,11 +23,11 @@ export class BaseReserveMission extends Mission {
 
         const anchors = game.getVisibleUnits(player.name, "self", rules => rules.constructionYard || rules.refinery || rules.weaponsFactory)
             .map(id => game.getUnitData(id)).filter((unit): unit is UnitData => !!unit);
-        const homeThreats = game.getVisibleUnits(player.name, "enemy")
-            .map(id => game.getUnitData(id))
-            .filter((unit): unit is UnitData => !!unit && unit.rules.isSelectableCombatant && !unit.rules.harvester &&
-                (anchors.some(anchor => new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(new Vector2(anchor.tile.rx, anchor.tile.ry)) <= 22) ||
-                 new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(start) <= 22));
+        const visibleEnemies = game.getVisibleUnits(player.name, "enemy").map(id => game.getUnitData(id));
+        const homeThreats = visibleEnemies.filter((unit): unit is UnitData =>
+            !!unit && unit.rules.isSelectableCombatant && !unit.rules.harvester &&
+            (anchors.some(anchor => new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(new Vector2(anchor.tile.rx, anchor.tile.ry)) <= 22) ||
+             new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(start) <= 22));
         const nearestThreat = homeThreats.length ? [...homeThreats].sort((a, b) =>
             new Vector2(a.tile.rx, a.tile.ry).distanceTo(rally) - new Vector2(b.tile.rx, b.tile.ry).distanceTo(rally) || a.id - b.id)[0] : undefined;
 
@@ -38,7 +39,10 @@ export class BaseReserveMission extends Mission {
             this.squad.setAttackArea(rally);
             this.squad.setDefensiveRadius(8);
         }
-        this.squad.onAiUpdate(context, this, this.logger);
+        const captureDefense = context.difficulty === "brutal" && this.getUnitIds().length > 0
+            ? { threats: getCaptureThreats(visibleEnemies, anchors) }
+            : undefined;
+        this.squad.onAiUpdate(context, this, this.logger, undefined, captureDefense);
         const factories = game.getVisibleUnits(player.name, "self", rules => rules.weaponsFactory).length;
         const core = game.getVisibleUnits(player.name, "self", rules => ["HTNK", "MTNK", "MGTK", "APOC", "SREF"].includes(rules.name)).length;
         if (context.difficulty === "brutal" && (factories === 0 || core < 1) && homeThreats.length === 0) {
@@ -53,7 +57,7 @@ export class BaseReserveMission extends Mission {
         // Other defensive missions may temporarily borrow this reserve. Do not
         // replace borrowed soldiers with an unbounded stream of reinforcements.
         if (this.getMissingUnits(game, { [infantry.name]: desired }).length && owned < desired) {
-            return requestUnits({ [infantry.name]: infantry.name === "E2" ? 50 : 12 });
+            return requestUnits({ [infantry.name]: infantry.name === "E2" ? BASE_RESERVE_CONSCRIPT_PRIORITY : 12 });
         }
         return requestUnits({ [infantry.name]: 1 });
     }

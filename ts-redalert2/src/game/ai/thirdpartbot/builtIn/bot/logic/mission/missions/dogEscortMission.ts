@@ -1,6 +1,6 @@
 import { sp } from "../../../strategy/params";
 import { isObservedLivingUnit } from "../../common/observedUnit";
-import { GameApi, ObjectType, OrderType, QueueType, StanceType, UnitData, Vector2, ZoneType } from "../../../../game-api";
+import { GameApi, ObjectType, OrderType, QueueType, SpeedType, StanceType, Tile, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { MissionContext } from "../../common/context";
 import { DebugLogger } from "../../common/utils";
 import { Mission, noop, requestUnits } from "../mission";
@@ -18,7 +18,7 @@ export class DogEscortMission extends Mission {
     private orders = new Map<number, { action: BatchableAction; tick: number }>();
 
     constructor(private army: Pick<FieldArmyMission, "getUnitsOfTypes" | "getAttackArea">,
-        logger: DebugLogger, private escortEnabled = true) {
+        logger: DebugLogger, private escortEnabled = true, private hasPerimeterDog: (game: GameApi) => boolean = () => false) {
         super("dogEscort", logger);
     }
 
@@ -39,8 +39,15 @@ export class DogEscortMission extends Mission {
             for (const id of this.orders.keys()) if (!live.has(id)) this.orders.delete(id);
             const hunt = sp(context.game, context.player.name, 'assault.dogHunt') === 1;
             const claimed = new Set<number>();
+            const captureResponse = this.escortEnabled && dogs.length && !this.hasPerimeterDog(game)
+                ? this.findCaptureResponse(context, dogs) : undefined;
+            if (captureResponse) claimed.add(captureResponse.engineer.id);
             for (const [index, dog] of [...dogs].sort((a, b) => a.id - b.id).entries()) {
                 if (isFiringBurst(dog)) continue;
+                if (dog.id === captureResponse?.dog.id) {
+                    this.submit(context, dog, BatchableAction.toTargetId(dog.id, OrderType.Attack, captureResponse.engineer.id));
+                    continue;
+                }
                 const anchor = tanks.length ? tanks[index % tanks.length] : undefined;
                 const goal = this.army.getAttackArea();
                 // The ablation uses identical production and assignment with
@@ -105,6 +112,50 @@ export class DogEscortMission extends Mission {
         const committed = player.production.getQueueData?.(QueueType.Infantry).items[0]?.rules.name === available?.name;
         return available && miners >= 1 && tanks.length >= 1 && dogs.length < desired && totalDogs < maxTotalDogs &&
             (committed || playerData.credits >= available.cost) ? requestUnits({ [available.name]: huntBudget ? 70 : 25 }) : noop();
+    }
+
+    private findCaptureResponse(context: MissionContext, dogs: UnitData[]) {
+        const { game, player } = context;
+        const { mapApi } = game;
+        const visibleEngineers = game.getVisibleUnits(player.name, "enemy", rules => rules.engineer)
+            .map(id => game.getUnitData(id)).filter((unit): unit is UnitData =>
+                isObservedLivingUnit(unit) && unit.zone === ZoneType.Ground && !unit.onBridge);
+        if (!visibleEngineers.length) return undefined;
+        const anchors = game.getVisibleUnits(player.name, "self", rules =>
+            rules.capturable && (rules.constructionYard || rules.weaponsFactory))
+            .map(id => game.getUnitData(id)).filter(isObservedLivingUnit);
+        const radius = sp(game, player.name, 'defense.directBaseAssaultRadius');
+        const threats = visibleEngineers.map(engineer => {
+            const point = pointOf(engineer);
+            const nearbyAnchors = anchors.filter(anchor => pointOf(anchor).distanceTo(point) <= radius);
+            return { engineer, point, nearbyAnchors, nearYard: nearbyAnchors.some(anchor => anchor.rules.constructionYard) };
+        });
+        const chaseLimit = sp(game, player.name, 'pressure.armyHomeThreatRadius');
+        const candidates = dogs.filter(dog => dog.canMove).flatMap(dog => {
+            const origin = pointOf(dog);
+            return threats.filter(threat => threat.nearYard ||
+                threat.nearbyAnchors.some(anchor => pointOf(anchor).distanceTo(origin) <= radius))
+                .map(({ engineer, point, nearYard }) => ({ dog, engineer, nearYard, distance: origin.distanceTo(point) }));
+        }).filter(({ distance }) => distance <= chaseLimit)
+            .sort((a, b) => Number(b.nearYard) - Number(a.nearYard) ||
+                a.distance - b.distance || a.dog.id - b.dog.id || a.engineer.id - b.engineer.id);
+        return candidates.find(({ dog, engineer, distance }) => {
+            if (isFiringBurst(dog)) {
+                const order = this.orders.get(dog.id)?.action;
+                return order?.orderType === OrderType.Attack && order.targetId === engineer.id;
+            }
+            const weapon = getCombatWeapon(dog, engineer, true, game);
+            if (!weapon || !this.safety.isSafeMove(dog, pointOf(engineer))) return false;
+            if (distance <= weapon.range) return true;
+            if (!mapApi.findPath) return false;
+            const visibleSafe = ({ tile }: { tile: Tile }) =>
+                mapApi.isVisibleTile(tile, player.name) && this.safety.isSafeMove(dog, new Vector2(tile.rx, tile.ry));
+            const path = mapApi.findPath(dog.rules.speedType ?? SpeedType.Foot, { tile: dog.tile, onBridge: !!dog.onBridge },
+                { tile: engineer.tile, onBridge: !!engineer.onBridge },
+                { bestEffort: false, maxExpandedNodes: 256, excludeNodes: (node: { tile: Tile }) => !visibleSafe(node) });
+            return path.some(({ tile, onBridge }) => tile.rx === engineer.tile.rx && tile.ry === engineer.tile.ry &&
+                onBridge === !!engineer.onBridge) && path.every(visibleSafe);
+        });
     }
 
     private submit(context: MissionContext, unit: UnitData, action: BatchableAction) {

@@ -1,4 +1,4 @@
-import { GameApi, PlayerData, QueueType, TechnoRules } from "../../../../game-api";
+import { GameApi, PlayerData, QueueStatus, QueueType, TechnoRules } from "../../../../game-api";
 import { MissionContext } from "../../common/context";
 import { DebugLogger, maxBy } from "../../common/utils";
 import { buildStructureAtLocation, Mission, MissionAction, noop } from "../mission";
@@ -12,7 +12,19 @@ import { queueTypeToName } from "../../building/queueController";
 import { getGrandCannonPlacement, getStrategicBuildingPriority } from "../../building/strategicBuildings";
 import { getCompactFirstFactoryPlacement } from "../../building/firstFactoryPlacement";
 import { getEconomyBuildingPriority } from "../../building/economyPlan";
+import { getBrutalRefineryPlacement } from "../../building/baseStretchPlacement";
+import { isDemandManagedPowerPlant } from "../../building/powerPlant";
 import { selectAntiHeistBunkerSlamTile, selectOptimalDefenseMatrixTile } from "../../common/utilityEngine";
+import { readStrategicSituation } from "../../../strategy/nationalComposition";
+import { sp } from "../../../strategy/params";
+
+const LATE_TECH_BUILDINGS = new Set(["GATECH", "NATECH", "GASPYSAT", "NAMISL", "NAIRON", "GAWEAT", "GACHRO"]);
+
+function optionalDevelopment(option: TechnoRules, own: Record<string, number>): "refinery" | "factory" | "tech" | undefined {
+    if (option.refinery && (own.GAREFN || own.NAREFN)) return "refinery";
+    if (option.weaponsFactory && (own.GAWEAP || own.NAWEAP)) return "factory";
+    if (LATE_TECH_BUILDINGS.has(option.name)) return "tech";
+}
 
 // Legacy mission encompassing the old "build queue" logic.
 export class BaseBuildingMission extends Mission {
@@ -32,15 +44,30 @@ export class BaseBuildingMission extends Mission {
 
         const { game, matchAwareness } = context;
         const threatCache = matchAwareness.getThreatCache();
-        const committedNames = context.difficulty === "brutal"
-            ? new Set(context.player.production.getQueueData(this.queueType).items.map(item => item.rules.name))
-            : new Set<string>();
+        const production = context.difficulty === "brutal" ? context.player.production.getQueueData(this.queueType) : undefined;
+        const committedNames = new Set(production?.items.map(item => item.rules.name));
+        const readyRefinery = production?.status === QueueStatus.Ready && production.items[0]?.rules.name === "NAREFN";
+        const campaign = context.difficulty === "brutal" ? context.campaign : undefined;
+        const situation = campaign && readStrategicSituation(game, playerData);
+        const budgetPower = campaign?.intent === "develop" || campaign?.intent === "press";
 
         const optionWithPriority = options.map((option) => {
-            return {
-                option,
-                priority: this.getPriorityForBuildingOption(option, game, playerData, threatCache, context.difficulty, committedNames.has(option.name)),
-            };
+            const committed = committedNames.has(option.name);
+            const development = !committed && situation ? optionalDevelopment(option, situation.own) : undefined;
+            if (campaign && development) {
+                const defer = campaign.development === undefined
+                    ? campaign.intent === "defend" || campaign.intent === "recover"
+                    : campaign.development !== development;
+                // Production applies the shared forecast after it accounts for other queue proposals.
+                const usesLedger = campaign.development === development && campaign.developmentForecastTicks !== undefined;
+                const crossesReserve = !usesLedger && campaign.reserveCredits > 0 && playerData.credits - option.cost < campaign.reserveCredits;
+                if (defer || crossesReserve) return { option, priority: 0, development };
+            }
+            const ordinaryPriority = this.getPriorityForBuildingOption(option, game, playerData, threatCache,
+                context.difficulty, committed, budgetPower);
+            const fundedTransition = campaign?.development === "refinery" && campaign.resourceTransition?.site?.name === option.name;
+            return { option, priority: fundedTransition ? Math.max(ordinaryPriority, sp(game, playerData.name, 'economy.extraRefineryPriority')) : ordinaryPriority,
+                development };
         });
 
         if (context.difficulty === "brutal") {
@@ -56,7 +83,15 @@ export class BaseBuildingMission extends Mission {
                 candidates.unshift(candidates.splice(committedIndex, 1)[0]);
             }
             for (const candidate of candidates) {
-                const location = this.getBestLocationForStructure(game, playerData, candidate.option, context.difficulty);
+                // New expansion should have a known safe resource site before spending on it.
+                const site = campaign?.development === "refinery" &&
+                    campaign.resourceTransition?.site?.name === candidate.option.name
+                    ? campaign.resourceTransition.site : undefined;
+                const location = site
+                    ? (game.canPlaceBuilding(playerData.name, site.name, site.tile) ? site.tile : undefined)
+                    : campaign?.development === "refinery" && candidate.development === "refinery"
+                        ? getBrutalRefineryPlacement(game, playerData, candidate.option)
+                        : this.getBestLocationForStructure(game, playerData, candidate.option, context.difficulty, readyRefinery);
                 if (location) {
                     return buildStructureAtLocation(candidate.option.name, candidate.priority, location.rx, location.ry);
                 }
@@ -94,10 +129,13 @@ export class BaseBuildingMission extends Mission {
         threatCache: GlobalThreat | null,
         difficulty?: "normal" | "brutal",
         committed = false,
+        budgetPower = false,
     ) {
         if (difficulty === "brutal") {
             const economyPriority = getEconomyBuildingPriority(game, playerStatus, option, committed);
             if (economyPriority !== undefined) return economyPriority;
+            // A spare generator competes with the actual structure once production funds that structure.
+            if (budgetPower && !committed && (playerStatus.power?.total ?? 0) > 0 && isDemandManagedPowerPlant(option)) return 0;
             const priority = getStrategicBuildingPriority(game, playerStatus, option, threatCache, committed);
             if (priority !== undefined) return priority;
         }
@@ -117,7 +155,12 @@ export class BaseBuildingMission extends Mission {
         playerData: PlayerData,
         objectReady: TechnoRules,
         difficulty?: "normal" | "brutal",
+        readyRefinery = false,
     ): { rx: number; ry: number } | undefined {
+        if (readyRefinery && objectReady.name === "NAREFN") {
+            const site = getBrutalRefineryPlacement(game, playerData, objectReady, undefined, true);
+            if (site) return site;
+        }
         if (difficulty === "brutal" && objectReady.name === "GTGCAN") {
             return selectOptimalDefenseMatrixTile(game, playerData, objectReady) ?? getGrandCannonPlacement(game, playerData, objectReady);
         }

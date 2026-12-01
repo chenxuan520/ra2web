@@ -33,13 +33,7 @@ const WATCHED_VEHICLES = new Set([
     "TNKD",
 ]);
 
-/**
- * Legal 1st-tick internal Terror Drone (`DRON`) parasite detector:
- * Once `DRON` jumps inside a friendly vehicle (`ParasiteableTrait.infest`), the spider unspawns from the map
- * while dealing periodic internal ambient ticks (`~25-90` HP) until `< 25%` HP (`canBeCulled` instant-kill!).
- * Detecting unexplained HP drops when zero visible armed enemies are within weapon range identifies
- * `parasiteInfested` vehicles at ~82%-90% HP — 8+ seconds before lethal cull!
- */
+/** Read known own infections and retain the legacy HP-based treatment hint on older adapters. */
 export function updateParasiteWatch(game: GameApi, playerName: string): Set<number> {
     const tick = game.getCurrentTick();
     let byPlayer = parasiteWatchByGame.get(game);
@@ -82,7 +76,12 @@ export function updateParasiteWatch(game: GameApi, playerName: string): Set<numb
             );
     }
 
-    if (!anySovietOpponent && !state.everSawEnemyDrone) {
+    const ownVehicles = game
+        .getVisibleUnits(playerName, "self", (r) => WATCHED_VEHICLES.has(r.name))
+        .map((id) => game.getUnitData(id))
+        .filter((u): u is UnitData => !!u && !!u.tile && u.hitPoints > 0 && u.zone !== ZoneType.Air);
+    if (!anySovietOpponent && !ownVehicles.some(unit => unit.hasActiveParasite === true)) {
+        state.vehicles.clear();
         return new Set<number>();
     }
 
@@ -92,11 +91,6 @@ export function updateParasiteWatch(game: GameApi, playerName: string): Set<numb
             (e.rules.isSelectableCombatant || Boolean(e.rules.primary || e.rules.secondary || e.rules.canBeOccupied)),
     );
 
-    const ownVehicles = game
-        .getVisibleUnits(playerName, "self", (r) => WATCHED_VEHICLES.has(r.name))
-        .map((id) => game.getUnitData(id))
-        .filter((u): u is UnitData => !!u && !!u.tile && u.hitPoints > 0 && u.zone !== ZoneType.Air);
-
     const liveIds = new Set(ownVehicles.map((u) => u.id));
     for (const id of state.vehicles.keys()) {
         if (!liveIds.has(id)) state.vehicles.delete(id);
@@ -104,6 +98,12 @@ export function updateParasiteWatch(game: GameApi, playerName: string): Set<numb
 
     const infestedIds = new Set<number>();
     for (const u of ownVehicles) {
+        if (typeof u.hasActiveParasite === "boolean") {
+            state.vehicles.set(u.id, { hp: u.hitPoints, tick, unexplainedHits: 0,
+                lastLossTick: -Infinity, infested: u.hasActiveParasite });
+            if (u.hasActiveParasite) infestedIds.add(u.id);
+            continue;
+        }
         const prev = state.vehicles.get(u.id);
         if (!prev) {
             state.vehicles.set(u.id, {

@@ -42,6 +42,8 @@ export interface UnitData extends ObservedUnitData {
     harvestedGems?: number;
     ammo?: number;
     isWarpedOut?: boolean;
+    /** True only for an already attached living parasite on a unit owned by this API observer. */
+    hasActiveParasite?: boolean;
     mindControlledBy?: string;
     tntTimer?: number;
 }

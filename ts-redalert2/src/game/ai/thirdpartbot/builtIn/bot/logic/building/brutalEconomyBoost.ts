@@ -7,24 +7,22 @@ import { getVisibleResourcePatches } from "./baseStretchPlacement";
 import { evaluateDefenseMatrixPriority, getRequiredMatrixPowerBuffer } from "../common/utilityEngine";
 import { hasActiveParasiteEmergency } from "../common/parasiteCure";
 
-/**
- * Strictly confirmed passive/idle opponent boom detector:
- * Returns true ONLY when our scouts have actually revealed at least one enemy structure (`intel.buildings.size > 0`)
- * AND confirmed zero enemy combat vehicles, zero enemy aircraft, zero enemy armed defenses, and <= 1 enemy infantry.
- * Never falsely triggers in unscouted fog-of-war matches!
- */
+const OPENING_BASE_BUILDINGS = new Set(["GAPOWR", "NAPOWR", "GAPILE", "NAHAND"]);
+
+/** Reserve passive expansion for an observed base without refineries, war factories or armed threats. */
 export function isConfirmedPassiveOpponent(game: GameApi, playerData: PlayerData): boolean {
     const s = readStrategicSituation(game, playerData);
-    if (s.enemy.vehicles > 0 || s.enemy.aircraft > 0 || s.enemy.infantry >= 1) {
+    if (s.enemy.vehicles > 0 || s.enemy.aircraft > 0 || s.enemy.infantry > 0 || s.enemy.defences > 0) {
         return false;
     }
     const intel = updateEnemyIntel(game, playerData.name);
-    if (intel.buildings.size === 0) return false;
     if (intel.mobileUnits.size > 0) return false;
+    let hasBaseBuilding = false;
     for (const b of intel.buildings.values()) {
-        if (b.rules.weaponsFactory || b.rules.refinery) return false;
+        if (b.isArmedDefense || b.rules.weaponsFactory || b.rules.refinery) return false;
+        if (b.rules.constructionYard || OPENING_BASE_BUILDINGS.has(b.name)) hasBaseBuilding = true;
     }
-    return true;
+    return hasBaseBuilding;
 }
 
 export function getProactivePowerPriority(
@@ -261,17 +259,14 @@ export function getLateWarFloatingFactoryPriority(
     return undefined;
 }
 
-/**
- * Proportional Allied Combined-Arms Deployed-GI (`E1`) Escort (`按主力坦克比例 0.65:1 动态配比 + $1,600 防卡钱门控 + >$2,800 泄洪扩容`):
- */
+/** Train deployed-GI support using the barracks while the factory builds armor. */
 export function getAlliedGiSupportRequest(
     game: GameApi,
     playerData: PlayerData,
     availableInfantry: TechnoRules[],
 ): { name: string; priority: number } | undefined {
-    if (isSovietCountry(playerData.country?.name)) return undefined;
-    if (game.getCurrentTick() < 4800) return undefined;
-    if (!availableInfantry.some((r) => r.name === "E1")) return undefined;
+    if (isSovietCountry(playerData.country?.name) || game.getCurrentTick() < 4800 ||
+        !availableInfantry.some(r => r.name === "E1")) return undefined;
 
     const s = readStrategicSituation(game, playerData);
     if (isConfirmedPassiveOpponent(game, playerData)) return undefined;
@@ -683,28 +678,20 @@ export function getTechHeavyVehicleRequest(
     return undefined;
 }
 
-/**
- * Bidirectional ~$2,000 Operating Cash Reserve Thermostat (`防卡钱 + 防爆仓双向水位控制`):
- * - During opening (`tick < 5400`) or whenever outnumbered / under attack (`core < max(8, enemyVehicles + 3)`),
- *   applies ZERO holdback so frontline tank production never misses a single frame!
- * - Once a safe dominant army (`core >= 8` and `+3` tank lead, `>= 3` harvesters, `>= 2` refineries) is established:
- *   holds starting *new* idle surplus combat units when `credits < $1,750`, allowing harvesters to keep
- *   steady operating liquidity right around `$1,800–$2,600` (`两千多`) for instant repairs & emergency reactions,
- *   while above `$2,600` all queues and extra War Factories open at full speed to prevent cash pile-up!
- */
-export function applyOperatingCashBandToRequests(
-    game: GameApi,
-    playerData: PlayerData,
-    productionApi: { getQueueData(q: QueueType): { status: QueueStatus; items: any[] } },
-    requests: Map<string, { priority: number; specificLocation: any }>,
-): void {
+const CASH_BAND_UNITS = new Map<QueueType, { names: Set<string>; priorityCutoff: number }>([
+    [QueueType.Vehicles, { names: new Set(["HTNK", "MTNK", "SREF", "MGTK", "APOC", "TTNK", "TNKD", "HTK"]), priorityCutoff: 85 }],
+    [QueueType.Infantry, { names: new Set(["E1", "E2", "JUMPJET", "DOG", "ADOG"]), priorityCutoff: 80 }],
+]);
+
+/** Keep room for repairs and emergency purchases when a mature army has a visible advantage. */
+export function isOperatingCashBandActive(game: GameApi, playerData: PlayerData, availableCredits = playerData.credits): boolean {
     const tick = game.getCurrentTick();
-    if (tick < 5400 || playerData.credits >= 1850) return;
+    if (tick < 5400 || availableCredits >= 1850) return false;
 
     const s = readStrategicSituation(game, playerData);
     const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
     const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
-    if (refineries < 2 || factories < 2 || s.harvesters < 3) return;
+    if (refineries < 2 || factories < 2 || s.harvesters < 3) return false;
 
     const start = playerData.startLocation;
     const underSiege =
@@ -715,28 +702,29 @@ export function applyOperatingCashBandToRequests(
                 const e = game.getUnitData?.(id);
                 return !!e?.tile && (e.tile.rx - start.x) ** 2 + (e.tile.ry - start.y) ** 2 <= 28 * 28;
             });
-    if (underSiege) return;
+    if (underSiege) return false;
 
     const core = countCoreTanks(s);
-    // Once >= 7 core tanks exist with a +2 tank buffer over visible enemy armor, maintain ~$1,850 working capital!
-    if (core < 7 || core < s.enemy.vehicles + 2) return;
+    return core >= 7 && core >= s.enemy.vehicles + 2;
+}
 
-    const vehQ = productionApi.getQueueData(QueueType.Vehicles);
-    if (vehQ.status === QueueStatus.Idle) {
-        for (const name of ["HTNK", "MTNK", "SREF", "MGTK", "APOC", "TTNK", "TNKD", "HTK"]) {
+export function isCashBandDiscretionaryOrder(queue: QueueType, name: string, priority: number): boolean {
+    const band = CASH_BAND_UNITS.get(queue);
+    return !!band && priority < band.priorityCutoff && band.names.has(name);
+}
+
+export function applyOperatingCashBandToRequests(
+    game: GameApi,
+    playerData: PlayerData,
+    productionApi: { getQueueData(q: QueueType): { status: QueueStatus; items: any[] } },
+    requests: Map<string, { priority: number; specificLocation: any }>,
+): void {
+    if (!isOperatingCashBandActive(game, playerData)) return;
+    for (const [queue, band] of CASH_BAND_UNITS) {
+        if (productionApi.getQueueData(queue).status !== QueueStatus.Idle) continue;
+        for (const name of band.names) {
             const req = requests.get(name);
-            if (req && req.priority < 85) {
-                requests.delete(name);
-            }
-        }
-    }
-    const infQ = productionApi.getQueueData(QueueType.Infantry);
-    if (infQ.status === QueueStatus.Idle) {
-        for (const name of ["E1", "E2", "JUMPJET", "DOG", "ADOG"]) {
-            const req = requests.get(name);
-            if (req && req.priority < 80) {
-                requests.delete(name);
-            }
+            if (req && req.priority < band.priorityCutoff) requests.delete(name);
         }
     }
 }
