@@ -1,6 +1,11 @@
 import { ProductionApi, QueueStatus, QueueType } from "../../../game-api";
 
-export type OwnQueueSnapshot = ReturnType<ProductionApi["getQueueData"]>;
+type PublicQueueSnapshot = ReturnType<ProductionApi["getQueueData"]>;
+type PaidQueueItem = PublicQueueSnapshot["items"][number] & {
+    readonly creditsEach?: number;
+    readonly creditsSpent?: number;
+};
+export type OwnQueueSnapshot = Omit<PublicQueueSnapshot, "items"> & { items: readonly PaidQueueItem[] };
 
 const CASH_FORECAST_TICKS = 360;
 const IMMINENT_CONTACT_TICKS = 180;

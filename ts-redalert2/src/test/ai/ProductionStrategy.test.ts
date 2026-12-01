@@ -166,8 +166,9 @@ describe("campaign production commitments", () => {
             const s = secondAlliedFactoryScenario(cash);
             Object.assign(s.available.get(QueueType.Structures)![0], { weaponsFactory: true });
             const tank = s.available.get(QueueType.Vehicles)!.find(rule => rule.name === "MTNK");
+            const paid = creditsSpent === undefined ? {} : { creditsEach: 800, creditsSpent };
             s.queues.set(QueueType.Vehicles, { type: QueueType.Vehicles, status: QueueStatus.Active, size: 1,
-                items: [{ rules: tank, quantity: 1, creditsEach: 800, creditsSpent }] });
+                items: [{ rules: tank, quantity: 1, ...paid }] });
             s.context.campaign = { intent: "develop", development: "factory", reserveCredits: 400, incomePerTick: 0 };
             s.run();
             return s.actions.queueForProduction;
