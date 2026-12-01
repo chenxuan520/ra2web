@@ -6,6 +6,7 @@ import { DEFAULT_COMPOSITIONS } from "../../game/ai/thirdpartbot/builtIn/bot/str
 import { selectAdaptiveComposition } from "../../game/ai/thirdpartbot/builtIn/bot/strategy/adaptiveComposition";
 import { GlobalThreat } from "../../game/ai/thirdpartbot/builtIn/bot/logic/threat/threat";
 import type { UnitRequest } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
+import type { BrutalCampaignPlan } from "../../game/ai/thirdpartbot/builtIn/bot/strategy/campaignPlan";
 import { BasicBuilding } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/basicBuilding";
 import { getEconomyBuildingPriority } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/economyPlan";
 import { ResourceCollectionBuilding } from "../../game/ai/thirdpartbot/builtIn/bot/logic/building/resourceCollectionBuilding";
@@ -25,6 +26,7 @@ function productionScenario(credits = 100, difficulty?: "normal" | "brutal") {
     };
     const context = {
         difficulty,
+        campaign: undefined as BrutalCampaignPlan | undefined,
         player: {
             name: "bot", actions,
             production: { getAvailableObjects: (type: number) => available.get(type) ?? [], getQueueData: (type: number) => queues.get(type)! },
@@ -103,6 +105,83 @@ function secondAlliedFactoryScenario(credits: number, difficulty: "normal" | "br
     Object.assign(s.request(QueueType.Infantry, "E1", 0, 200), { type: ObjectType.Infantry });
     return s;
 }
+
+describe("campaign production commitments", () => {
+    test("restores ground production instead of starting an optional second factory during recovery", () => {
+        const s = secondAlliedFactoryScenario(3500);
+        Object.assign(s.available.get(QueueType.Structures)![0], { weaponsFactory: true });
+        s.context.campaign = { intent: "recover", development: "factory", reserveCredits: 800, incomePerTick: 0 };
+        s.run();
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1);
+        expect(s.actions.queueForProduction).not.toHaveBeenCalledWith(QueueType.Structures, "GAWEAP", ObjectType.Building, 1);
+    });
+
+    test("a selected miner must leave a funded tank reserve", () => {
+        const run = (cash: number) => {
+            const s = thirdAlliedMinerScenario(cash);
+            s.context.campaign = { intent: "develop", development: "miner", reserveCredits: 400, incomePerTick: 0 };
+            s.run();
+            return s.actions.queueForProduction.mock.calls;
+        };
+        expect(run(2299)).toEqual([[QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1]]);
+        expect(run(2300)).toEqual([[QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1]]);
+    });
+
+    test("finishes the committed miner across ordinary priority changes and switches for imminent ground defense", () => {
+        const s = thirdAlliedMinerScenario(200, "brutal", 80, QueueStatus.Active);
+        s.owned.splice(4);
+        const item = s.queues.get(QueueType.Vehicles)!.items[0];
+        Object.assign(item, { creditsEach: 1500, creditsSpent: 860 });
+        item.rules.harvester = true;
+        s.context.campaign = { intent: "develop", reserveCredits: 400, incomePerTick: 1 };
+        s.run();
+        const threat = { asset: new Vector2(), position: new Vector2(12, 0), eta: 280, ground: 3, air: 0 };
+        s.context.campaign = { intent: "defend", homeThreat: threat, reserveCredits: 800, incomePerTick: 1 };
+        s.at(5600);
+        s.run();
+        expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
+        expect(s.actions.pauseProduction).not.toHaveBeenCalled();
+
+        s.context.campaign = { ...s.context.campaign, homeThreat: { ...threat, eta: 40 } };
+        s.at(5700);
+        s.run();
+        expect(s.actions.unqueueFromProduction).toHaveBeenCalledWith(QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1);
+    });
+
+    test("streams a missing air response despite an active economic commitment", () => {
+        const s = thirdAlliedMinerScenario(200);
+        s.owned.splice(0, 2);
+        s.request(QueueType.Vehicles, "FV", 20, 600);
+        s.request(QueueType.Structures, "GAREFN", 50, 2000, QueueStatus.Active);
+        s.queues.get(QueueType.Structures)!.items[0].rules.refinery = true;
+        s.context.campaign = { intent: "defend", reserveCredits: 800, incomePerTick: 0,
+            homeThreat: { asset: new Vector2(), position: new Vector2(6, 0), eta: 40, ground: 0, air: 1 } };
+        s.run();
+        expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Vehicles, "FV", ObjectType.Vehicle, 1]]);
+        expect(s.actions.pauseProduction).not.toHaveBeenCalled();
+    });
+
+    test("uses paid remaining cost once across factory and infantry admission, with a full-face fallback", () => {
+        const setup = (cash: number, creditsSpent?: number) => {
+            const s = secondAlliedFactoryScenario(cash);
+            Object.assign(s.available.get(QueueType.Structures)![0], { weaponsFactory: true });
+            const tank = s.available.get(QueueType.Vehicles)!.find(rule => rule.name === "MTNK");
+            s.queues.set(QueueType.Vehicles, { type: QueueType.Vehicles, status: QueueStatus.Active, size: 1,
+                items: [{ rules: tank, quantity: 1, creditsEach: 800, creditsSpent }] });
+            s.context.campaign = { intent: "develop", development: "factory", reserveCredits: 400, incomePerTick: 0 };
+            s.run();
+            return s.actions.queueForProduction;
+        };
+        const justFactory = setup(3000, 700);
+        expect(justFactory).toHaveBeenCalledWith(QueueType.Structures, "GAWEAP", ObjectType.Building, 1);
+        expect(justFactory).not.toHaveBeenCalledWith(QueueType.Infantry, "E1", ObjectType.Infantry, 1);
+        const sufficient = setup(3100, 700);
+        expect(sufficient).toHaveBeenCalledWith(QueueType.Structures, "GAWEAP", ObjectType.Building, 1);
+        expect(sufficient).toHaveBeenCalledWith(QueueType.Infantry, "E1", ObjectType.Infantry, 1);
+        const unknown = setup(3100);
+        expect(unknown).not.toHaveBeenCalledWith(QueueType.Structures, "GAWEAP", ObjectType.Building, 1);
+    });
+});
 
 describe("AI production economy", () => {
     test("a captured oil derrick alone does not trigger the Soviet passive expansion", () => {
