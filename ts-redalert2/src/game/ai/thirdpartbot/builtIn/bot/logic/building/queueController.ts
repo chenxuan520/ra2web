@@ -380,12 +380,18 @@ export class QueueController {
             const head = snapshot.items[0]?.rules as TechnoRules | undefined;
             let decision = topItem ?? (queue === QueueType.Infantry ? reserveRecruit : undefined);
             let replaceForDefense = false;
+            const committedMiner = head?.harvester && refineries > 0 &&
+                (situation.harvesters <= sp(game, player.name, 'economy.thirdMinerPreviousCount') || campaign.development === "miner");
             if (queue === QueueType.Vehicles && emergency) {
                 if (head && emergencyRole?.has(head.name)) decision = { unit: head, priority: emergencyPriority };
                 else {
                     decision = { unit: emergency, priority: emergencyPriority };
                     replaceForDefense = !!head;
                 }
+            } else if (queue === QueueType.Vehicles && head && committedMiner) {
+                // The economic commitment outlives a short-lived mission or tank-count request.
+                decision = { unit: head, priority: Math.max(requests.get(head.name)?.priority ?? 0,
+                    sp(game, player.name, 'economy.thirdMinerPriority')) };
             } else if (queue === QueueType.Vehicles && head && (requests.get(head.name)?.priority ?? 0) > 0 &&
                 (head.harvester || CORE_VEHICLES.has(head.name) || AIR_COUNTERS.has(head.name))) {
                 decision = { unit: head, priority: requests.get(head.name)!.priority };
@@ -487,9 +493,9 @@ export class QueueController {
             actionsApi.unqueueFromProduction(queueType, currentItem.rules.name, currentItem.rules.type, currentItem.quantity);
             return;
         }
-        if (currentItem && campaignOrder?.replaceForDefense &&
+        if (decision && currentItem && campaignOrder?.replaceForDefense &&
             (queueData.status === QueueStatus.Active || queueData.status === QueueStatus.OnHold)) {
-            logger(`Replacing ${currentItem.rules.name} for a confirmed defense deadline`);
+            logger(`Dequeueing queue ${queueTypeToName(queueData.type)} unit ${currentItem.rules.name} because ${decision.unit.name} addresses an imminent observed defense deadline.`);
             actionsApi.unqueueFromProduction(queueType, currentItem.rules.name, currentItem.rules.type, 1);
             return;
         }

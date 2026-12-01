@@ -148,6 +148,20 @@ describe("campaign production commitments", () => {
         expect(s.actions.unqueueFromProduction).toHaveBeenCalledWith(QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1);
     });
 
+    test("retains a paid miner when its ordinary production request disappears", () => {
+        const s = thirdAlliedMinerScenario(1200, "brutal", 80, QueueStatus.Active);
+        const item = s.queues.get(QueueType.Vehicles)!.items[0];
+        Object.assign(item, { creditsEach: 1500, creditsSpent: 900 });
+        item.rules.harvester = true;
+        s.owned.splice(4);
+        s.available.set(QueueType.Vehicles, s.available.get(QueueType.Vehicles)!.filter(rules => rules.name !== "CMIN"));
+        s.requests.delete("CMIN");
+        s.context.campaign = { intent: "develop", development: "miner", reserveCredits: 800, incomePerTick: 1 };
+        s.run();
+        expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
+        expect(s.actions.pauseProduction).not.toHaveBeenCalled();
+    });
+
     test("streams a missing air response despite an active economic commitment", () => {
         const s = thirdAlliedMinerScenario(200);
         s.owned.splice(0, 2);
