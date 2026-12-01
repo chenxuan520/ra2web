@@ -322,35 +322,44 @@ export class ExpansionMissionFactory {
 
     maybeCreateMissions(context: SupabotContext, missionController: MissionController, logger: DebugLogger): void {
         const { game, player, matchAwareness } = context;
-        const playerData = game.getPlayerData(player.name);
+        const tick = game.getCurrentTick();
+        const brutal = context.difficulty === "brutal";
         const mcvs = game.getVisibleUnits(player.name, "self", (r) => game.getGeneralRules().baseUnit.includes(r.name));
-        const expandToCandidates = matchAwareness.getNextExpansionCandidates();
+        const missionPriority = brutal ? sp(game, player.name, 'expand.mcvMissionPriority') : 100;
 
         // This is used for deploying the initial MCV.
-        if (game.getCurrentTick() < (context.difficulty === "brutal" ? sp(game, player.name, 'expand.expandStartTick') : DO_NOT_EXPAND_BEFORE_TICKS)) {
+        if (tick < (brutal ? sp(game, player.name, 'expand.expandStartTick') : DO_NOT_EXPAND_BEFORE_TICKS)) {
+            const { startLocation } = game.getPlayerData(player.name);
             mcvs.forEach((mcv) => {
                 missionController.addMission(
-                    new ExpansionMission("initial-deploy-mcv-" + mcv, (context.difficulty === "brutal" ? sp(game, player.name, 'expand.mcvMissionPriority') : 100), mcv, [playerData.startLocation], logger),
+                    new ExpansionMission("initial-deploy-mcv-" + mcv, missionPriority, mcv, [startLocation], logger),
                 );
             });
-        } else if (expandToCandidates.length > 0) {
+            return;
+        }
+
+        const campaign = brutal ? context.campaign : undefined;
+        if (campaign) {
+            if (campaign.intent === "defend" || campaign.intent === "recover" || campaign.development) return;
+            // A yard can pack between campaign assessments. Leave the last MCV with local deploy recovery.
+            if (mcvs.length === 1 && !game.getVisibleUnits(player.name, "self", rules => rules.constructionYard).length) return;
+        }
+
+        const expandToCandidates = matchAwareness.getNextExpansionCandidates();
+        if (expandToCandidates.length > 0) {
             mcvs.forEach((mcv) => {
                 missionController.addMission(
-                    new ExpansionMission("expansion-mcv-" + mcv, (context.difficulty === "brutal" ? sp(game, player.name, 'expand.mcvMissionPriority') : 100), mcv, expandToCandidates, logger),
+                    new ExpansionMission("expansion-mcv-" + mcv, missionPriority, mcv, expandToCandidates, logger),
                 );
             });
         }
 
-        if (context.campaign?.intent === "defend" || context.campaign?.intent === "recover" || context.campaign?.development) return;
         const threatCache = matchAwareness.getThreatCache();
         if (!expandToCandidates[0] || !threatCache) {
             return;
         }
 
-        if (
-            game.getCurrentTick() < (context.difficulty === "brutal" ? sp(game, player.name, 'expand.expandStartTick') : DO_NOT_EXPAND_BEFORE_TICKS) ||
-            game.getCurrentTick() < this.lastConyardPackAt + (context.difficulty === "brutal" ? sp(game, player.name, 'expand.packCooldownTicks') : CONYARD_PACK_COOLDOWN)
-        ) {
+        if (tick < this.lastConyardPackAt + (brutal ? sp(game, player.name, 'expand.packCooldownTicks') : CONYARD_PACK_COOLDOWN)) {
             return;
         }
         // TODO: do not pack up if currently producing something from the conyard
@@ -385,7 +394,7 @@ export class ExpansionMissionFactory {
                 new PackConyardMission("pack-up-" + selectedConyard.id, selectedConyard.id, logger),
             );
             logger("Time to pack the conyard and expand", false);
-            this.lastConyardPackAt = game.getCurrentTick();
+            this.lastConyardPackAt = tick;
         } else {
             logger("Not time to pack up, no refinery yet");
         }
