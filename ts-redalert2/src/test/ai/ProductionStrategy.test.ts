@@ -106,6 +106,25 @@ function secondAlliedFactoryScenario(credits: number, difficulty: "normal" | "br
     return s;
 }
 
+function knownCampaignFactories(s: ReturnType<typeof thirdAlliedMinerScenario>, count: number) {
+    for (let i = 0; i < count; i++) s.owned.push({ name: "GAWEAP", weaponsFactory: true, buildStatus: BuildStatus.Ready });
+    const game = s.context.game as any;
+    const previousGetUnitData = game.getUnitData;
+    Object.assign(game, {
+        getGeneralRules: () => ({ buildSpeed: 0.7, multipleFactory: 0.8 }),
+        getBaseTickRate: () => 15,
+        getUnitData(id: number) {
+            const unit = previousGetUnitData(id);
+            return unit?.rules.weaponsFactory ? { ...unit, tile: { rx: 0, ry: 0 }, foundation: { width: 5, height: 3 } } : unit;
+        },
+    });
+    for (const rule of s.available.get(QueueType.Vehicles) ?? []) Object.assign(rule, { buildTimeMultiplier: 1, speed: 7 });
+    const head = s.queues.get(QueueType.Vehicles)!.items[0];
+    if (head) head.rules.buildTimeMultiplier = 1;
+}
+
+const homeFactoryExit = new Vector2(5, 1);
+
 describe("campaign production commitments", () => {
     test("restores ground production instead of starting an optional second factory during recovery", () => {
         const s = secondAlliedFactoryScenario(3500);
@@ -130,12 +149,13 @@ describe("campaign production commitments", () => {
     test("finishes the committed miner across ordinary priority changes and switches for imminent ground defense", () => {
         const s = thirdAlliedMinerScenario(200, "brutal", 80, QueueStatus.Active);
         s.owned.splice(4);
+        knownCampaignFactories(s, 2);
         const item = s.queues.get(QueueType.Vehicles)!.items[0];
         Object.assign(item, { creditsEach: 1500, creditsSpent: 860 });
         item.rules.harvester = true;
         s.context.campaign = { intent: "develop", reserveCredits: 400, incomePerTick: 1 };
         s.run();
-        const threat = { asset: new Vector2(), position: new Vector2(12, 0), eta: 280, ground: 3, air: 0 };
+        const threat = { asset: homeFactoryExit, position: new Vector2(12, 0), eta: 280, ground: 3, air: 0 };
         s.context.campaign = { intent: "defend", homeThreat: threat, reserveCredits: 800, incomePerTick: 1 };
         s.at(5600);
         s.run();
@@ -146,6 +166,56 @@ describe("campaign production commitments", () => {
         s.at(5700);
         s.run();
         expect(s.actions.unqueueFromProduction).toHaveBeenCalledWith(QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1);
+    });
+
+    test("does not cancel a nearly paid miner for a counter that misses the contact deadline", () => {
+        const s = thirdAlliedMinerScenario(2400, "brutal", 80, QueueStatus.Active);
+        s.request(QueueType.Vehicles, "FV", 20, 600);
+        const tank = s.available.get(QueueType.Vehicles)!.find(rule => rule.name === "MTNK");
+        const miner = s.available.get(QueueType.Vehicles)!.find(rule => rule.name === "CMIN");
+        s.queues.set(QueueType.Vehicles, { type: QueueType.Vehicles, status: QueueStatus.Active, size: 1,
+            items: [{ rules: miner, quantity: 1, creditsEach: 1500, creditsSpent: 1485 }] });
+        knownCampaignFactories(s, 2);
+        s.context.campaign = { intent: "defend", reserveCredits: tank.cost, incomePerTick: 0,
+            homeThreat: { asset: homeFactoryExit, position: new Vector2(10, 1), eta: 170, ground: 0, air: 1 } };
+        s.run();
+        expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
+    });
+
+    test("switches for a funded counter that can meet the deadline, preserving a ground tank against mixed pressure", () => {
+        const s = thirdAlliedMinerScenario(2400, "brutal", 80, QueueStatus.Active);
+        s.request(QueueType.Vehicles, "FV", 20, 600);
+        const [tank, miner] = s.available.get(QueueType.Vehicles)!;
+        const item = { rules: miner, quantity: 1, creditsEach: 1500, creditsSpent: 200 };
+        s.queues.set(QueueType.Vehicles, { type: QueueType.Vehicles, status: QueueStatus.Active, size: 1, items: [item] });
+        knownCampaignFactories(s, 5);
+        const threat = { asset: homeFactoryExit, position: new Vector2(10, 1), eta: 170, ground: 0, air: 1 };
+        s.context.campaign = { intent: "defend", reserveCredits: 800, incomePerTick: 0, homeThreat: threat };
+        s.run();
+        expect(s.actions.unqueueFromProduction).toHaveBeenCalledWith(QueueType.Vehicles, "CMIN", ObjectType.Vehicle, 1);
+
+        s.actions.unqueueFromProduction.mockClear();
+        Object.assign(item, { rules: tank, creditsEach: 800 });
+        s.context.campaign = { ...s.context.campaign, homeThreat: { ...threat, ground: 3 } };
+        s.at(5600);
+        s.run();
+        expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
+    });
+
+    test("preserves commitments with unknown payment or insufficient funds after the refund", () => {
+        const s = thirdAlliedMinerScenario(100, "brutal", 80, QueueStatus.Active);
+        s.request(QueueType.Vehicles, "FV", 20, 600);
+        const miner = s.available.get(QueueType.Vehicles)!.find(rule => rule.name === "CMIN");
+        s.queues.set(QueueType.Vehicles, { type: QueueType.Vehicles, status: QueueStatus.Active, size: 1,
+            items: [{ rules: miner, quantity: 1 }] });
+        knownCampaignFactories(s, 5);
+        s.context.campaign = { intent: "defend", reserveCredits: 800, incomePerTick: 0,
+            homeThreat: { asset: homeFactoryExit, position: new Vector2(10, 1), eta: 170, ground: 0, air: 1 } };
+        s.run();
+        Object.assign(s.queues.get(QueueType.Vehicles)!.items[0], { creditsEach: 1500, creditsSpent: 200 });
+        s.at(5600);
+        s.run();
+        expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
     });
 
     test("retains a paid miner when its ordinary production request disappears", () => {

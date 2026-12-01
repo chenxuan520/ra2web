@@ -22,7 +22,7 @@ import { isHoldingHeistBunker } from "../mission/missions/armoredHeistMission";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
 import type { BrutalCampaignPlan, CampaignDevelopment } from "../../strategy/campaignPlan";
 import { canStreamStructureQueue, getAlliedGiSupportRequest, getAlliedRocketeerSupportRequest, getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest, isConfirmedPassiveOpponent, shouldCapMidGameDogs } from "./brutalEconomyBoost";
-import { admitCampaignProduction, isImminentCampaignContact, type CampaignQueueSpend, type OwnQueueSnapshot } from "./campaignProductionBudget";
+import { admitCampaignProduction, isImminentCampaignContact, remainingQueueCost, shouldSwitchCampaignVehicle, type CampaignQueueSpend, type OwnQueueSnapshot } from "./campaignProductionBudget";
 
 export const QUEUES = [
     QueueType.Structures,
@@ -364,29 +364,40 @@ export class QueueController {
         const contact = holding && isImminentCampaignContact(campaign.homeThreat?.eta) ? campaign.homeThreat : undefined;
         const counter = contact && contact.air > 0 ? vehicleOptions.find(rule => rule.name === (soviet ? "HTK" : "FV")) : undefined;
         const localCounterRadius = sp(game, player.name, 'defense.armedBaseIntruderRadius');
-        const localCounters = contact && counter ? game.getVisibleUnits(player.name, "self", rule => AIR_COUNTERS.has(rule.name))
+        const localDefense = contact ? game.getVisibleUnits(player.name, "self", rule => AIR_COUNTERS.has(rule.name) || CORE_VEHICLES.has(rule.name))
             .map(id => game.getUnitData(id)).filter(isObservedLivingUnit)
-            .filter(unit => unit.tile && new Vector2(unit.tile.rx, unit.tile.ry).distanceToSquared(contact.asset) <= localCounterRadius ** 2).length : 0;
+            .filter(unit => unit.tile && new Vector2(unit.tile.rx, unit.tile.ry).distanceToSquared(contact.asset) <= localCounterRadius ** 2) : [];
+        const localCounters = localDefense.filter(unit => AIR_COUNTERS.has(unit.name)).length;
         const emergency = contact && (counter && localCounters < contact.air ? counter : contact.ground > 0 ? tank : undefined);
         const emergencyPriority = sp(game, player.name, 'production.emergencyArmorPriority');
         const emergencyRole = emergency && (AIR_COUNTERS.has(emergency.name) ? AIR_COUNTERS : CORE_VEHICLES);
+        const groundSurvival = contact && contact.ground >= 2 && emergencyRole === CORE_VEHICLES &&
+            localDefense.filter(unit => CORE_VEHICLES.has(unit.name)).length < 2;
+        const snapshots = new Map(this.queueStates.map(({ queue }) => [queue, player.production.getQueueData(queue)]));
 
         const orders = new Map<QueueType, CampaignQueueOrder>();
         const spends: CampaignQueueSpend[] = [];
         let chosenMiner: CampaignQueueSpend | undefined;
         for (const state of this.queueStates) {
             const { queue, topItem } = state;
-            const snapshot = player.production.getQueueData(queue);
+            const snapshot = snapshots.get(queue)!;
             const head = snapshot.items[0]?.rules as TechnoRules | undefined;
             let decision = topItem ?? (queue === QueueType.Infantry ? reserveRecruit : undefined);
             let replaceForDefense = false;
             const committedMiner = head?.harvester && refineries > 0 &&
                 (situation.harvesters <= sp(game, player.name, 'economy.thirdMinerPreviousCount') || campaign.development === "miner");
-            if (queue === QueueType.Vehicles && emergency) {
+            if (queue === QueueType.Vehicles && emergency && contact) {
                 if (head && emergencyRole?.has(head.name)) decision = { unit: head, priority: emergencyPriority };
                 else {
-                    decision = { unit: emergency, priority: emergencyPriority };
-                    replaceForDefense = !!head;
+                    const groundCommitment = head && CORE_VEHICLES.has(head.name) && contact.ground > 0 && contact.air === 1;
+                    if (head && !groundCommitment && (snapshot.status === QueueStatus.Active || snapshot.status === QueueStatus.OnHold)) {
+                        const competingCosts = this.queueStates.reduce((cost, entry) => entry.queue === QueueType.Vehicles ? cost :
+                            cost + remainingQueueCost(snapshots.get(entry.queue)!), 0);
+                        replaceForDefense = shouldSwitchCampaignVehicle(game, playerData, snapshot, emergency,
+                            contact.asset, contact.eta, competingCosts, campaign.incomePerTick, !!groundSurvival);
+                    }
+                    decision = !head || replaceForDefense ? { unit: emergency, priority: emergencyPriority } :
+                        { unit: head, priority: Math.max(1, requests.get(head.name)?.priority ?? 0) };
                 }
             } else if (queue === QueueType.Vehicles && head && committedMiner) {
                 // The economic commitment outlives a short-lived mission or tank-count request.
@@ -405,7 +416,7 @@ export class QueueController {
                 decision = queue === QueueType.Vehicles ? fallbackTank : undefined;
             }
             const unit = head ?? decision?.unit;
-            const imminentDefense = !!emergency && queue === QueueType.Vehicles ||
+            const imminentDefense = !!emergency && queue === QueueType.Vehicles && (!head || replaceForDefense || !!emergencyRole?.has(head.name)) ||
                 queue === QueueType.Armory && !!contact && (decision?.priority ?? 0) >= emergencyPriority;
             const essential = unit && (CORE_VEHICLES.has(unit.name) || unit.harvester && situation.harvesters < 2 ||
                 unit.refinery && !refineries || unit.weaponsFactory && !factories || unit.power > 0 && playerData.power?.isLowPower);
@@ -495,7 +506,7 @@ export class QueueController {
         }
         if (decision && currentItem && campaignOrder?.replaceForDefense &&
             (queueData.status === QueueStatus.Active || queueData.status === QueueStatus.OnHold)) {
-            logger(`Dequeueing queue ${queueTypeToName(queueData.type)} unit ${currentItem.rules.name} because ${decision.unit.name} addresses an imminent observed defense deadline.`);
+            logger(`Dequeueing queue ${queueTypeToName(queueData.type)} unit ${currentItem.rules.name} because ${decision.unit.name} is the earlier funded defense response.`);
             actionsApi.unqueueFromProduction(queueType, currentItem.rules.name, currentItem.rules.type, 1);
             return;
         }
