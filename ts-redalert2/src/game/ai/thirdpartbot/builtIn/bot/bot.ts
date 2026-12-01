@@ -49,7 +49,7 @@ export class BuiltInBot extends Bot {
     override onGameStart(game: GameApi) {
         // Decisions follow simulation ticks, so game speed cannot change AI strength.
         this.tickRatio = this.difficulty === 'brutal' ? 2 : 3;
-        const combatants = this.difficulty === "brutal" ? game.getPlayers()
+        const combatants = this.difficulty === "brutal" ? (game.getPlayers?.() ?? [])
             .filter(name => game.getPlayerData(name).isCombatant) : [];
         this.campaignPlanner = combatants.length === 2 && combatants.some(name => name !== this.name &&
             !game.areAlliedPlayers(this.name, name)) ? new BrutalCampaignPlanner() : undefined;
