@@ -24,13 +24,16 @@ export function compareOpeningRefineryRoutes(
     if (!alternatives.length || !map?.findPath || !map.getObjectsOnTile || !map.hasBridgeOnTile ||
         !map.getTile || !map.isPassableTile || !map.isVisibleTile || !game.getGameObjectData) return incumbent;
 
-    const isVisibleGround = (tile: Tile) => map.isVisibleTile(tile, player) && !map.hasBridgeOnTile(tile);
+    // MapApi's legacy declaration describes its occupancy argument differently
+    // from the same map tile returned by getTile and used by pathfinding.
+    const occupancyTile = (tile: Tile) => tile as unknown as Parameters<typeof map.getObjectsOnTile>[0];
+    const isVisibleGround = (tile: Tile) => map.isVisibleTile(tile, player) && !map.hasBridgeOnTile(occupancyTile(tile));
     const groundAt = (x: number, y: number, z: number) => {
         const tile = map.getTile(x, y);
         return tile && isVisibleGround(tile) && Math.abs(tile.z - z) < 2 &&
             map.isPassableTile(tile, SpeedType.Track, false, false) ? tile : undefined;
     };
-    const isUnoccupied = (tile: Tile) => !map.getObjectsOnTile(tile).some(id => {
+    const isUnoccupied = (tile: Tile) => !map.getObjectsOnTile(occupancyTile(tile)).some(id => {
         const type = game.getGameObjectData(id)?.rules?.type;
         return type === ObjectType.Building || type === ObjectType.Overlay || type === ObjectType.Terrain ||
             ((type === ObjectType.Infantry || type === ObjectType.Vehicle) && game.getUnitData(id)?.zone !== ZoneType.Air);
