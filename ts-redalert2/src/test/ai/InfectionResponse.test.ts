@@ -102,6 +102,7 @@ test("a reachable actual repair weapon heals the host and retains its pending sh
 
 test("permitted force attack uses one ready healthy tank and never guesses an unobserved infection", () => {
     const f = fixture();
+    f.shooter.primaryWeapon.projectileRules.arcing = true; // Shipped 120mm Cannon projectile.
     expect([...f.run().values()]).toEqual([BatchableAction.toTargetId(2, OrderType.ForceAttack, 1)]);
     f.host.hasActiveParasite = undefined;
     expect(f.run().size).toBe(0);

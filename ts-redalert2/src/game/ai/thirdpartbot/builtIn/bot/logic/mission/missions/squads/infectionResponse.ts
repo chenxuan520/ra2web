@@ -227,7 +227,7 @@ export class InfectionResponse {
                 const continuing = prev?.orderType === OrderType.ForceAttack && prev.targetId === host.id;
                 if (!shot?.damageKnown || weapon !== unit.primaryWeapon || weapon.warheadRules?.affectsAllies !== true ||
                     weapon.warheadRules?.parasite || weapon.warheadRules?.mindControl || weapon.warheadRules?.temporal ||
-                    weapon.rules.limboLaunch || weapon.projectileRules?.arcing ||
+                    weapon.rules.limboLaunch ||
                     (!continuing && weapon.cooldownTicks !== 0) || !weaponCanReach(game, player.name, unit, host, weapon)) return [];
                 const spread = weapon.warheadRules.cellSpread ?? 0;
                 if (spread > 0 && living.some(other => getDistanceBetweenUnits(host, other) <= spread + 0.5)) return [];
