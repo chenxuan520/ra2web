@@ -8,6 +8,7 @@ import { IncrementalGridCache } from "./logic/map/incrementalGridCache";
 import { SupabotContext } from "./logic/common/context";
 import { Strategy } from "./strategy/strategy";
 import { DefaultStrategy } from "./strategy/defaultStrategy";
+import { BrutalCampaignPlanner } from "./strategy/campaignPlan";
 import { BaseBuildingMission } from "./logic/mission/missions/baseBuildingMission";
 
 const DEBUG_STATE_UPDATE_INTERVAL_SECONDS = 6;
@@ -20,6 +21,7 @@ const NATURAL_TICK_RATE = 15;
 export class BuiltInBot extends Bot {
     private tickRatio?: number;
     private queueController: QueueController;
+    private campaignPlanner?: BrutalCampaignPlanner;
     private tickOfLastAttackOrder: number = 0;
     private lastDeployAttemptTick: number = -9999;
     private deployAttemptCount: number = 0;
@@ -47,6 +49,10 @@ export class BuiltInBot extends Bot {
     override onGameStart(game: GameApi) {
         // Decisions follow simulation ticks, so game speed cannot change AI strength.
         this.tickRatio = this.difficulty === 'brutal' ? 2 : 3;
+        const combatants = this.difficulty === "brutal" ? (game.getPlayers?.() ?? [])
+            .filter(name => game.getPlayerData(name).isCombatant) : [];
+        this.campaignPlanner = combatants.length === 2 && combatants.some(name => name !== this.name &&
+            !game.areAlliedPlayers(this.name, name)) ? new BrutalCampaignPlanner() : undefined;
 
         const myPlayer = game.getPlayerData(this.name);
 
@@ -122,6 +128,7 @@ export class BuiltInBot extends Bot {
                 ...this.context,
                 matchAwareness: this.matchAwareness,
                 difficulty: this.difficulty,
+                campaign: this.campaignPlanner?.update(this.context),
             };
 
             // hacky resign condition

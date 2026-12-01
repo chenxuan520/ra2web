@@ -115,6 +115,10 @@ export function runAssetMicroDirector(context: SupabotContext, logger: DebugLogg
         counts[b.name] = (counts[b.name] ?? 0) + 1;
     }
     const refineries = ownBuildings.filter((b) => b.rules.refinery);
+    const transition = context.campaign?.resourceTransition;
+    const transitionSite = transition?.site?.tile;
+    const servesTransition = (refinery: UnitData) => refinery.id === transition?.refineryId ||
+        (transitionSite?.rx === refinery.tile.rx && transitionSite?.ry === refinery.tile.ry);
     const factories = ownBuildings.filter((b) => b.rules.weaponsFactory);
     const harvesters = game.getVisibleUnits(player.name, "self", (r) => r.harvester).length;
 
@@ -221,7 +225,7 @@ export function runAssetMicroDirector(context: SupabotContext, logger: DebugLogg
                         );
                     });
 
-                if ((canSellThirdPlusRef || emergencyZeroMinerSell) && !minerDockingOnWorst) {
+                if ((canSellThirdPlusRef || emergencyZeroMinerSell) && !minerDockingOnWorst && !servesTransition(worst.ref)) {
                     sellBuilding(worst.ref.id);
                     recordSaleTick(game, player.name, tick);
                     logger(
@@ -250,7 +254,7 @@ export function runAssetMicroDirector(context: SupabotContext, logger: DebugLogg
                     );
                 };
                 const refsWithDist = refineries
-                    .filter((r) => getBuildingAgeTicks(game, r.id, tick) >= 90)
+                    .filter((r) => !servesTransition(r) && getBuildingAgeTicks(game, r.id, tick) >= 90)
                     .map((r) => ({ ref: r, oreDist: minOreDist(r) }))
                     .sort((a, b) => b.oreDist - a.oreDist || a.ref.id - b.ref.id);
 

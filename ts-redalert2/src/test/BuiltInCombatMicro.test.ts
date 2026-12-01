@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { AttackState, MovementZone, ObjectType, OrderType, Vector2, ZoneType } from '../game/ai/thirdpartbot/builtIn/game-api';
+import { AttackState, MovementZone, ObjectType, OrderType, StanceType, Vector2, ZoneType } from '../game/ai/thirdpartbot/builtIn/game-api';
+import type { MapApi } from '../game/ai/thirdpartbot/builtIn/game-api';
 import type { UnitData } from '../game/api/interface/UnitData';
 import { SpeedType } from '../game/type/SpeedType';
 import { ActionBatcher, BatchableAction } from '../game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher';
@@ -138,10 +139,10 @@ describe('command preservation', () => {
     });
 });
 
-function squadHarness(difficulty: 'normal' | 'brutal', friendly: UnitData[], enemies: UnitData[]) {
+function squadHarness(difficulty: 'normal' | 'brutal', friendly: UnitData[], enemies: UnitData[],
+    mapApi: Partial<MapApi> = { getTile: () => ({}), isPassableTile: () => true }) {
     let tick = 0;
     const orders: any[][] = [];
-    const units = new Map([...friendly, ...enemies].map(unit => [unit.id, unit]));
     const mission = {
         getUnitIds: () => friendly.map(unit => unit.id),
         getUnitsMatchingByRule: (_: unknown, filter: (rules: any) => boolean) => friendly.filter(unit => filter(unit.rules)).map(unit => unit.id),
@@ -150,7 +151,7 @@ function squadHarness(difficulty: 'normal' | 'brutal', friendly: UnitData[], ene
     const context = {
         difficulty, player: { name: 'bot' },
         game: { getCurrentTick: () => tick, getPlayerData: () => ({ startLocation: new Vector2() }),
-            getUnitData: (id: number) => units.get(id), mapApi: { getTile: () => ({}), isPassableTile: () => true } },
+            getUnitData: (id: number) => friendly.find(unit => unit.id === id) ?? enemies.find(unit => unit.id === id), mapApi },
         matchAwareness: { getHostilesNearPoint: (x: number, y: number, range: number) => enemies.filter(unit =>
             new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(new Vector2(x, y)) <= range).map(unit => ({ unitId: unit.id })) },
     };
@@ -165,6 +166,126 @@ function squadHarness(difficulty: 'normal' | 'brutal', friendly: UnitData[], ene
         },
     };
 }
+
+function giCrushHarness(difficulty: 'normal' | 'brutal' = 'brutal') {
+    const groundTile = (rx: number, ry: number) => ({ rx, ry, z: 4 });
+    const gi = unit(1, 37, {
+        name: 'E1', owner: 'bot', type: ObjectType.Infantry as any, tile: groundTile(37, 77), onBridge: false,
+        stance: StanceType.None as any, isFiring: false,
+        rules: { armor: 0, crushable: true, deployFire: true, deployFireWeapon: 1, speedType: SpeedType.Foot,
+            movementZone: MovementZone.Infantry, isSelectableCombatant: true },
+        primaryWeapon: weapon(15, 4), secondaryWeapon: weapon(25, 5),
+    });
+    const rhino = {
+        id: 2, name: 'HTNK', owner: 'enemy', type: ObjectType.Vehicle as any, tile: groundTile(40, 72),
+        zone: ZoneType.Ground, onBridge: false,
+        rules: { type: ObjectType.Vehicle, armor: 0, name: 'HTNK', crusher: true, primary: '120mm',
+            speedType: SpeedType.Track, movementZone: MovementZone.Normal, isSelectableCombatant: true },
+    } as UnitData;
+    const enemies = [rhino];
+    const harness = squadHarness(difficulty, [gi], enemies, {
+        getTile: groundTile,
+        isVisibleTile: () => true,
+        hasBridgeOnTile: () => false,
+        isPassableTile: () => true,
+        findPath: (speed, start, end) => speed === SpeedType.Foot && !start.onBridge && !end.onBridge &&
+            Math.max(Math.abs(start.tile.rx - end.tile.rx), Math.abs(start.tile.ry - end.tile.ry)) === 1
+            ? [end, start] : [],
+    });
+    return {
+        ...harness, gi, rhino, enemies, groundTile,
+        closeRhino() {
+            gi.tile = groundTile(37, 76);
+            rhino.tile = groundTile(39, 73);
+        },
+    };
+}
+
+test('a standing brutal GI sidesteps a visibly closing Rhino and holds the move for twelve ticks', () => {
+    const harness = giCrushHarness();
+    harness.step(0);
+    expect(harness.orders).toEqual([[[1], OrderType.Attack, 2]]);
+
+    harness.closeRhino();
+    harness.step(6);
+    expect(harness.orders).toHaveLength(2);
+    const [ids, order, x, y] = harness.orders[1];
+    expect([ids, order]).toEqual([[1], OrderType.Move]);
+    expect(Math.max(Math.abs(x - 37), Math.abs(y - 76))).toBe(1);
+    expect(Math.abs((x - 39) + (y - 73))).toBeGreaterThan(1);
+
+    harness.step(12);
+    expect(harness.orders).toHaveLength(2);
+    harness.gi.tile = harness.groundTile(x, y);
+    harness.step(18);
+    expect(harness.orders).toHaveLength(3);
+    expect(harness.orders[2].slice(0, 2)).toEqual([[1], OrderType.DeploySelected]);
+});
+
+test.each(['firing', 'deployed', 'normal', 'reshrouded'] as const)('GI sidestep preserves ordinary behavior when %s', control => {
+    const harness = giCrushHarness(control === 'normal' ? 'normal' : 'brutal');
+    harness.step(0);
+    if (control === 'normal') harness.step(10);
+    if (control === 'reshrouded') {
+        harness.enemies.length = 0;
+        harness.step(6);
+        harness.enemies.push(harness.rhino);
+    }
+    if (control === 'firing') {
+        harness.gi.attackState = AttackState.Firing as any;
+        harness.gi.isFiring = true;
+    }
+    if (control === 'deployed') {
+        harness.gi.stance = StanceType.Deployed as any;
+        harness.gi.canMove = false;
+    }
+    harness.orders.length = 0;
+    harness.closeRhino();
+    harness.step(control === 'normal' ? 20 : control === 'reshrouded' ? 12 : 6);
+
+    const expected = control === 'normal' || control === 'reshrouded' ? [[[1], OrderType.DeploySelected]] : [];
+    expect(harness.orders.map(order => order.slice(0, 2))).toEqual(expected);
+});
+
+test.each([['HTK', 'HTNK'], ['FV', 'MTNK']])('%s escorts the %s even when another anti-air vehicle is closer', (escortName, tankName) => {
+    const harness = squadHarness('brutal', [
+        unit(1, 0, { name: escortName }),
+        unit(2, 4, { name: escortName }),
+        unit(3, 18, { name: tankName }),
+    ], []);
+    harness.step(0);
+    expect(harness.orders).toContainEqual([[1, 2], OrderType.Move, 15, 0]);
+});
+
+test('mobile anti-air retains the eligible escort fallback when the core tank cannot provide an anchor', () => {
+    const harness = squadHarness('brutal', [
+        unit(1, 0, { name: 'HTK' }),
+        unit(2, 6, { name: 'HTK' }),
+        unit(3, 18, { name: 'HTNK', primaryWeapon: undefined }),
+    ], []);
+    harness.step(0);
+    expect(harness.orders).toContainEqual([[1], OrderType.Move, 3, 0]);
+});
+
+test('missile artillery keeps the closest eligible escort regardless of chassis', () => {
+    const launcherWeapon = weapon(40, 10);
+    const harness = squadHarness('brutal', [
+        unit(1, 0, { name: 'V3', primaryWeapon: { ...launcherWeapon, rules: { ...launcherWeapon.rules, spawner: 'V3ROCKET' } } }),
+        unit(2, 6, { name: 'HTK' }),
+        unit(3, 18, { name: 'HTNK' }),
+    ], []);
+    harness.step(0);
+    expect(harness.orders).toContainEqual([[1], OrderType.Move, 3, 0]);
+});
+
+test('mobile anti-air attacks a target in range instead of following its escort anchor', () => {
+    const harness = squadHarness('brutal', [
+        unit(1, 0, { name: 'HTK', secondaryWeapon: weapon(30, 8, true, false) }),
+        unit(2, 18, { name: 'HTNK' }),
+    ], [unit(3, 4, { name: 'JUMPJET', zone: ZoneType.Air })]);
+    harness.step(0);
+    expect(harness.orders).toContainEqual([[1], OrderType.Attack, 3]);
+});
 
 test('brutal squads cover their flanks and do not repeatedly reset active attacks', () => {
     const harness = squadHarness('brutal', [unit(1, 0), unit(2, 20)], [unit(3, 24)]);
@@ -202,6 +323,28 @@ test('brutal micro preserves autonomous AttackMove fire until the firing sequenc
     tank.attackState = AttackState.Idle as any;
     harness.step(tick);
     expect(harness.orders[1]).toEqual([[1], OrderType.Attack, 2]);
+});
+
+test.each(['in range', 'firing'] as const)('brutal tank formation stops assigning lateral slots with its lead tank %s', contact => {
+    const lead = unit(4, 20);
+    const friendly = [unit(1, 17), unit(2, 18), unit(3, 19), lead];
+    const enemy = unit(5, 30);
+    const harness = squadHarness('brutal', friendly, [enemy]);
+    harness.step(0);
+    expect(harness.orders).toEqual([
+        [[1], OrderType.AttackMove, 25, -3],
+        [[2], OrderType.AttackMove, 25, -1],
+        [[3], OrderType.AttackMove, 25, 1],
+        [[4], OrderType.AttackMove, 25, 3],
+    ]);
+
+    harness.orders.length = 0;
+    if (contact === 'in range') lead.tile.rx = 25;
+    else lead.isFiring = true;
+    harness.step(12);
+    expect(harness.orders).toEqual([[
+        contact === 'in range' ? [1, 2, 3, 4] : [1, 2, 3], OrderType.Attack, enemy.id,
+    ]]);
 });
 
 test('an interrupted idle attack retries after 30 ticks while live orders remain deduplicated', () => {

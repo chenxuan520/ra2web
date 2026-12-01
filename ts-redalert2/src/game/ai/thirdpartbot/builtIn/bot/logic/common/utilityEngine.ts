@@ -1,10 +1,11 @@
-import { GameApi, GameMath, LandType, ObjectType, PlayerData, SpeedType, TechnoRules, Tile, UnitData, Vector2 } from "../../../game-api";
+import { GameApi, GameMath, LandType, ObjectType, PlayerData, SpeedType, TechnoRules, Tile, UnitData, Vector2, ZoneType } from "../../../game-api";
 import { countCoreTanks, readStrategicSituation } from "../../strategy/nationalComposition";
 import { getAdjacencyTiles } from "../building/buildingRules";
 import { blocksExistingProductionExit, getVisibleResourcePatches, scoreResourcePatchUtility } from "../building/baseStretchPlacement";
 import { evaluateCorridorPotential, sampleBattlefieldAt } from "./battlefieldField";
 import { getEnemyMovementSummary, getKnownEnemyBuildings } from "./enemyIntel";
 import { getKnownEnemyDirections } from "./knownEnemyDirections";
+import { isObservedLivingUnit } from "./observedUnit";
 
 const pocketBunkerUsedByGame = new WeakMap<GameApi, Set<string>>();
 
@@ -360,12 +361,13 @@ export function selectAntiHeistBunkerSlamTile(
     if (anchors.length === 0) return undefined;
 
     const intruders = game
-        .getVisibleUnits(player.name, "enemy", (r) => r.isSelectableCombatant && !r.harvester)
+        .getVisibleUnits(player.name, "enemy", (r) => r.engineer || (r.isSelectableCombatant && !r.harvester))
         .map((id) => game.getUnitData?.(id))
         .filter(
             (e): e is UnitData =>
                 !!e &&
                 !!e.tile &&
+                (!e.rules.engineer || (isObservedLivingUnit(e) && e.zone === ZoneType.Ground && !e.onBridge)) &&
                 ["ENGINEER", "SENGINEER", "SPY", "TANY", "FV", "HTK", "DRON", "TERROR"].includes(e.name) &&
                 anchors.some((a) => dist(e.tile.rx, e.tile.ry, a.tile.rx, a.tile.ry) <= 18),
         );

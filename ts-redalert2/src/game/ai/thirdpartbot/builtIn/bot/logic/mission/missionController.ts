@@ -26,6 +26,7 @@ export type UnitRequest = {
     priority: number;
     // Relevant for structures only.
     specificLocation: Vector2 | null;
+    mission?: Pick<Mission<any>, "getUniqueName">;
 };
 type UnitRequestWithMission = { mission: Mission<any> } & UnitRequest;
 

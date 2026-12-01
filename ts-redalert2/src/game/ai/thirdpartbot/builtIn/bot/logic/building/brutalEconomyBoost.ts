@@ -7,24 +7,22 @@ import { getVisibleResourcePatches } from "./baseStretchPlacement";
 import { evaluateDefenseMatrixPriority, getRequiredMatrixPowerBuffer } from "../common/utilityEngine";
 import { hasActiveParasiteEmergency } from "../common/parasiteCure";
 
-/**
- * Strictly confirmed passive/idle opponent boom detector:
- * Returns true ONLY when our scouts have actually revealed at least one enemy structure (`intel.buildings.size > 0`)
- * AND confirmed zero enemy combat vehicles, zero enemy aircraft, zero enemy armed defenses, and <= 1 enemy infantry.
- * Never falsely triggers in unscouted fog-of-war matches!
- */
+const OPENING_BASE_BUILDINGS = new Set(["GAPOWR", "NAPOWR", "GAPILE", "NAHAND"]);
+
+/** Reserve passive expansion for an observed base without refineries, war factories or armed threats. */
 export function isConfirmedPassiveOpponent(game: GameApi, playerData: PlayerData): boolean {
     const s = readStrategicSituation(game, playerData);
-    if (s.enemy.vehicles > 0 || s.enemy.aircraft > 0 || s.enemy.infantry >= 1) {
+    if (s.enemy.vehicles > 0 || s.enemy.aircraft > 0 || s.enemy.infantry > 0 || s.enemy.defences > 0) {
         return false;
     }
     const intel = updateEnemyIntel(game, playerData.name);
-    if (intel.buildings.size === 0) return false;
     if (intel.mobileUnits.size > 0) return false;
+    let hasBaseBuilding = false;
     for (const b of intel.buildings.values()) {
-        if (b.rules.weaponsFactory || b.rules.refinery) return false;
+        if (b.isArmedDefense || b.rules.weaponsFactory || b.rules.refinery) return false;
+        if (b.rules.constructionYard || OPENING_BASE_BUILDINGS.has(b.name)) hasBaseBuilding = true;
     }
-    return true;
+    return hasBaseBuilding;
 }
 
 export function getProactivePowerPriority(
@@ -235,28 +233,21 @@ export function getLateWarFloatingFactoryPriority(
     return undefined;
 }
 
-/**
- * Allied Combined-Arms Deployed-GI (`E1`) Escort from the otherwise idle Barracks queue:
- * Activates after War Factory + 2 Refineries + >= 3 core tanks exist (`tick >= 4800`, `credits >= 500`),
- * giving Grizzlies Para-MG anti-tank DPS and 4-5 shot AP shell absorption without using War Factory time!
- */
+/** Train deployed-GI support using the barracks while the factory builds armor. */
 export function getAlliedGiSupportRequest(
     game: GameApi,
     playerData: PlayerData,
     availableInfantry: TechnoRules[],
 ): { name: string; priority: number } | undefined {
-    if (isSovietCountry(playerData.country?.name)) return undefined;
-    if (game.getCurrentTick() < 4800) return undefined;
-    if (!availableInfantry.some((r) => r.name === "E1")) return undefined;
+    if (isSovietCountry(playerData.country?.name) || game.getCurrentTick() < 4800 ||
+        !availableInfantry.some(r => r.name === "E1")) return undefined;
 
     const s = readStrategicSituation(game, playerData);
     if (isConfirmedPassiveOpponent(game, playerData)) return undefined;
     const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
     const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
     const core = countCoreTanks(s);
-    if (factories < 1 || refineries < 2 || s.harvesters < 2 || core < 3 || s.credits < 500) {
-        return undefined;
-    }
+    if (factories < 1 || refineries < 2 || s.harvesters < 2 || core < 3 || s.credits < 500) return undefined;
 
     const cap = s.credits >= 1400 && core >= 5 ? 7 : 5;
     if ((s.own.E1 ?? 0) < cap) {

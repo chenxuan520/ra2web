@@ -21,7 +21,7 @@ import { RadiationTransportFactory } from "../logic/mission/missions/radiationTr
 import { FieldArmyMission } from "../logic/mission/missions/fieldArmyMission";
 import { DogEscortMission } from "../logic/mission/missions/dogEscortMission";
 import { HarassmentMissionFactory } from "../logic/mission/missions/harassmentMission";
-import { ensurePerimeterScout } from "../logic/mission/missions/perimeterScoutMission";
+import { ensurePerimeterScout, PerimeterScoutMission } from "../logic/mission/missions/perimeterScoutMission";
 import { ensureAirStrikeWing } from "../logic/mission/missions/airStrikeMission";
 import { ensureTerrorDrone } from "../logic/mission/missions/terrorDroneMission";
 import { ensureVehicleRepair } from "../logic/mission/missions/vehicleRepairMission";
@@ -134,6 +134,7 @@ export class DefaultStrategy implements Strategy {
     private radiationTransport = new RadiationTransportFactory();
 
     onAiUpdate(context: SupabotContext, missionController: MissionController, logger: DebugLogger) {
+        const protectHome = context.campaign?.intent === "defend" || context.campaign?.intent === "recover";
         if (context.difficulty === "brutal") {
             updateEnemyIntel(context.game, context.player.name);
             runAssetMicroDirector(context, logger);
@@ -148,7 +149,7 @@ export class DefaultStrategy implements Strategy {
         ensureTerrorDrone(context, missionController, logger);
         ensureVehicleRepair(context, missionController, logger);
         ensureRadiationGuard(context, missionController, logger);
-        this.radiationTransport.maybeCreateMissions(context, missionController, logger);
+        if (!protectHome) this.radiationTransport.maybeCreateMissions(context, missionController, logger);
         this.expansionFactory.maybeCreateMissions(context, missionController, logger);
         this.scoutingFactory.maybeCreateMissions(context, missionController, logger);
 
@@ -160,16 +161,20 @@ export class DefaultStrategy implements Strategy {
             }
             this.fieldArmy.setPlan(composition);
             if (!this.dogEscort && context.player.production.getAvailableObjects().some(rule => ["HTNK", "MTNK"].includes(rule.name))) {
-                this.dogEscort = new DogEscortMission(this.fieldArmy, logger);
+                this.dogEscort = new DogEscortMission(this.fieldArmy, logger, true, game =>
+                    missionController.getMissions().some(mission => mission instanceof PerimeterScoutMission &&
+                        mission.getUnitsOfTypes(game, "DOG", "ADOG").some(dog => dog.hitPoints > 0 && !dog.isWarpedOut)));
                 missionController.addMission(this.dogEscort);
             }
             if (!this.minerEscort) {
                 this.minerEscort = new MinerEscortMission(missionController, () => this.fieldArmy, logger);
                 missionController.addMission(this.minerEscort);
             }
-            this.multiProngFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
-            this.fieldHarassment.maybeCreateMissions(context, missionController, logger, [this.fieldArmy]);
-            this.mcvRelocateFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
+            if (!protectHome) {
+                this.multiProngFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
+                this.fieldHarassment.maybeCreateMissions(context, missionController, logger, [this.fieldArmy]);
+                if (!context.campaign?.development) this.mcvRelocateFactory.maybeCreateMissions(context, missionController, logger, this.fieldArmy);
+            }
         } else if (composition) {
             this.attackFactory.maybeCreateMissions(context, missionController, logger, composition);
         }
@@ -207,9 +212,11 @@ export class DefaultStrategy implements Strategy {
 
         if (context.difficulty === "brutal") {
             const situation = readStrategicSituation(context.game, playerData);
-            if (sp(context.game, playerData.name, 'assault.tankOpening') === 1 && situation.tick < sp(context.game, playerData.name, 'assault.tankOpeningUntil') && situation.harvesters > 0) {
+            const securingHome = context.campaign?.intent === "defend" || context.campaign?.intent === "recover";
+            if (securingHome || (sp(context.game, playerData.name, 'assault.tankOpening') === 1 &&
+                situation.tick < sp(context.game, playerData.name, 'assault.tankOpeningUntil') && situation.harvesters > 0)) {
                 const tankCore = validCompositions.find(name => name === "sovietTanks" || name === "alliedTanks");
-                return tankCore ? compositions[tankCore] : null;
+                if (tankCore || !securingHome) return tankCore ? compositions[tankCore] : null;
             }
             const infantryOpening = validCompositions.includes("conscripts") ? compositions.conscripts :
                 validCompositions.includes("gis") ? compositions.gis : undefined;
