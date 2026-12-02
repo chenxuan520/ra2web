@@ -145,6 +145,30 @@ export function runAssetMicroDirector(context: SupabotContext, logger: DebugLogg
 
         const vehQ = player.production.getQueueData(QueueType.Vehicles);
         const structQ = player.production.getQueueData(QueueType.Structures);
+
+        // 2B. Zero-Refinery $0-Cash Deadlock Rescue (`0矿场 + $0卡死在99%时：先退半成品坦克返现，不够再卖兵营秒出矿场!`):
+        if (refineries.length === 0 && playerData.credits < 25 && tick >= 2400 && structQ.items[0]?.rules.refinery) {
+            for (const qType of [QueueType.Vehicles, QueueType.Infantry, QueueType.Armory]) {
+                const q = player.production.getQueueData(qType);
+                const head = q.items[0] as any;
+                if (head && q.status !== QueueStatus.Ready && ((head.creditsSpent ?? 0) > 0 || (head.progress ?? 0) > 0)) {
+                    player.actions.unqueueFromProduction(qType, head.rules.name, head.rules.type, head.quantity);
+                    recordSaleTick(game, player.name, tick);
+                    logger(`AssetMicro: refunded partial ${head.rules.name} to break 0-refinery $0 deadlock!`);
+                    return;
+                }
+            }
+            const salvageAux = ownBuildings.find((b) =>
+                ["GAPILL", "NALASR", "GADEPT", "NADEPT", "AMRADR", "NARADR", "GAPILE", "NAHAND"].includes(b.name),
+            );
+            if (salvageAux) {
+                sellBuilding(salvageAux.id);
+                recordSaleTick(game, player.name, tick);
+                logger(`AssetMicro: sold ${salvageAux.name} #${salvageAux.id} to finish emergency Refinery at $0!`);
+                return;
+            }
+        }
+
         const isQueueCashStalled =
             (playerData.credits < 260 &&
                 (vehQ.status === QueueStatus.OnHold || structQ.status === QueueStatus.OnHold)) ||
@@ -240,7 +264,8 @@ export function runAssetMicroDirector(context: SupabotContext, logger: DebugLogg
         // Soviet 40-bail `HARV` needs ~1 Refinery per 3 miners (`2` up to 6 miners, `3` for 7-10 miners).
         // Allied 20-bail teleporting `CMIN` needs ~1 Refinery per 2.5 miners (`2` up to 5, `3` for 6-7, `4` for 8-10).
         // Never drops below 2 Refineries (preserving dual-refinery Radar & Multi-Factory unlocks!).
-        if (refineries.length >= 3 && tick >= 5400) {
+        const ownWarFactories = ownBuildings.filter((b) => b.rules.weaponsFactory).length;
+        if (refineries.length >= 3 && tick >= 5400 && !(ownWarFactories === 1 && harvesters >= 4)) {
             const isSoviet = refineries.some((r) => r.name === "NAREFN");
             const idealStandingRefs = isSoviet
                 ? Math.max(2, Math.min(3, Math.ceil(harvesters / 3)))
@@ -269,12 +294,12 @@ export function runAssetMicroDirector(context: SupabotContext, logger: DebugLogg
                     const hasClusteredPeerRef = refineries.some(
                         (other) =>
                             other.id !== ref.id &&
-                            (other.tile.rx - ref.tile.rx) ** 2 + (other.tile.ry - ref.tile.ry) ** 2 <= 12 * 12,
+                            (other.tile.rx - ref.tile.rx) ** 2 + (other.tile.ry - ref.tile.ry) ** 2 <= 16 * 16,
                     );
                     const hasBetterActiveRef = refineries.some(
-                        (other) => other.id !== ref.id && minOreDist(other) <= 12,
+                        (other) => other.id !== ref.id && minOreDist(other) <= 9,
                     );
-                    return hasClusteredPeerRef || (oreDist > 15 && hasBetterActiveRef);
+                    return hasClusteredPeerRef || (oreDist > 10.5 && hasBetterActiveRef);
                 });
 
                 if (candidate) {

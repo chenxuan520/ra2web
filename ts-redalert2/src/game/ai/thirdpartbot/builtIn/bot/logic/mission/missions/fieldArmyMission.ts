@@ -13,10 +13,11 @@ import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
 import { VehicleRepairMission } from "./vehicleRepairMission";
 import {
-    canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, getBrutalEffectiveGiFloor,
-    getBrutalFirstKirovPriority, getMemoryAdjustedEnemyCounts, isPassableGroundSearchTile, observedSovietRecoveryEndTick,
-    shouldAllowBrutalSupportRequest, shouldHoldGrizzlyAssaultAgainstRhinos, shouldHoldTrickleAssault, shouldKeepBrutalAirAssaultWhenDecimated, shouldLiftAirPlanTankCap,
-    SOVIET_RECOVERY_ARMOR_COUNT,
+    canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, evaluateBrutalLanchesterPower,
+    evaluateMainFrontStandoffAndHysteresis, getBrutalEffectiveGiFloor, getBrutalFirstKirovPriority,
+    getMemoryAdjustedEnemyCounts, isPassableGroundSearchTile, isSwarmDirectBaseAssault, observedSovietRecoveryEndTick,
+    scaleBrutalUnitPowerByHealth, shouldAllowBrutalSupportRequest, shouldHoldGrizzlyAssaultAgainstRhinos, shouldHoldTrickleAssault,
+    shouldKeepBrutalAirAssaultWhenDecimated, shouldLiftAirPlanTankCap, SOVIET_RECOVERY_ARMOR_COUNT,
 } from "./brutalAssaultBrain";
 import { isArmedEnemyStructure } from "../../common/enemyIntel";
 import { findHarvesterRaidThreat } from "./minerEscortMission";
@@ -149,7 +150,7 @@ export class FieldArmyMission extends Mission {
         const minArmor = isLongMap ? (enemyArmor > sp(game, player.name, 'assault.longMapEnemyArmorCount') ? sp(game, player.name, 'assault.minArmorLongMapVsArmor') : sp(game, player.name, 'assault.minArmorShortMap')) : sp(game, player.name, 'assault.minArmorShortMap');
         const isLateGame = tick >= sp(game, player.name, 'assault.lateGameTick');
         const earlyRookiePressure = context.difficulty === "brutal" &&
-            canEarlyRookiePressure(armor, enemies, enemyArmor, enemyDefences, enemyAircraft, incomingStrikeForce, homeThreats.length > 0);
+            canEarlyRookiePressure(armor, enemies, enemyArmor, enemyDefences, enemyAircraft, incomingStrikeForce, homeThreats.length > 0, game, player.name);
         // Against heavy static defenses (2+ towers), require either siege weapons or decisive armor mass
         const defenseReady = !hasHeavyDefences || hasSiege || (armor.length >= Math.max(sp(game, player.name, 'assault.defenceArmorFloor'), enemyArmor + enemyDefences * sp(game, player.name, 'assault.defenseArmorFactor')) && forceRatio >= sp(game, player.name, 'assault.defenceForceRatio'));
         const lateArmorAdvantage = defenseReady && isLateGame && armor.length >= sp(game, player.name, 'assault.lateAdvantageMinArmor') && armor.length > enemyArmor &&
@@ -184,6 +185,7 @@ export class FieldArmyMission extends Mission {
         const isDirectBaseAssault = !!nearestHomeThreat && (
             (nearestHomeThreat.type as any) === ObjectType.Vehicle ||
             nearestHomeThreat.rules.crushable === false ||
+            (context.difficulty === "brutal" && isSwarmDirectBaseAssault(homeThreats.length, armor.length)) ||
             anchors.some(base => location(base).distanceTo(location(nearestHomeThreat!)) <= sp(game, player.name, 'defense.directBaseAssaultRadius'))
         );
         const shouldDefendHomeThreat = !!nearestHomeThreat && (isArmorFormed || isDirectBaseAssault);
@@ -285,6 +287,10 @@ export class FieldArmyMission extends Mission {
                 this.attacking = false;
             }
         }
+        const frontPlan = context.difficulty === "brutal" && !protectedIntent
+            ? evaluateMainFrontStandoffAndHysteresis(game, player.name, this.attacking, shouldDefendHomeThreat, incomingStrikeForce, holdingSovietReserve, armor, enemies, center, rally, forceRatio, enemyDir)
+            : undefined;
+        if (frontPlan) this.attacking = frontPlan.attacking;
         if (!this.attacking) this.pressure = undefined;
         if (canUpdateTarget) {
             this.nextTargetCheck = tick + TARGET_UPDATE_INTERVAL;
@@ -299,6 +305,9 @@ export class FieldArmyMission extends Mission {
                     this.attackArea = location(nearestApproach);
                     this.targetId = undefined;
                     this.interceptionTargetId = nearestApproach.id;
+                } else if (frontPlan?.standoffTarget) {
+                    this.attackArea = frontPlan.standoffTarget;
+                    this.targetId = undefined;
                 } else {
                     const forward = rally.clone().sub(playerData.startLocation);
                     if (forward.length() > 4) forward.multiplyScalar(4 / forward.length());
@@ -359,7 +368,9 @@ export class FieldArmyMission extends Mission {
                         this.stuckDirSince = tick;
                     }
                     const dirStuck = context.difficulty === "brutal" && isLateGame && tick - this.stuckDirSince > sp(game, player.name, 'assault.approachProgressTimeoutTicks');
-                    this.attackArea = (startTile && game.mapApi.isVisibleTile(startTile, player.name)) || dirStuck
+                    const searchTile = this.searchArea ? game.mapApi.getTile(this.searchArea.x, this.searchArea.y) : undefined;
+                    const keepingBypassSearch = context.difficulty === "brutal" && !!searchTile && !game.mapApi.isVisibleTile(searchTile, player.name);
+                    this.attackArea = (startTile && game.mapApi.isVisibleTile(startTile, player.name)) || dirStuck || keepingBypassSearch
                         ? this.searchUnexplored(game, player.name, center, searchDirection) : searchDirection;
                 }
             }
@@ -371,7 +382,7 @@ export class FieldArmyMission extends Mission {
         }
         const isIntercepting = !this.attacking && canLaunchOuterInterception && (!assessGroundLaunch ||
             approachThreats.some(threat => threat.id === this.interceptionTargetId));
-        this.squad.setDefensiveRadius(this.attacking ? undefined : (shouldDefendHomeThreat || isIntercepting ? sp(game, player.name, 'defense.activeArmyRadius') : sp(game, player.name, 'defense.reserveArmyRadius')));
+        this.squad.setDefensiveRadius(this.attacking ? undefined : (shouldDefendHomeThreat || isIntercepting ? sp(game, player.name, 'defense.activeArmyRadius') : (frontPlan?.leashRadius ?? sp(game, player.name, 'defense.reserveArmyRadius'))));
         this.squad.setAttackArea(this.attackArea);
         const giInterceptionTarget = context.difficulty === "brutal" && !mobileRoles && !isLateGame && !hasSiege &&
             armor.length > 2 && armor.length <= sp(game, player.name, 'assault.assaultMinArmor') &&
@@ -413,7 +424,7 @@ export class FieldArmyMission extends Mission {
         if (core >= sp(game, player.name, 'production.fieldCounterCoreCount') || airThreat > 0 || enemyInf >= sp(game, player.name, 'production.fieldInfantryResponseCount')) want(aa, aaTarget, enemyInf >= sp(game, player.name, 'production.fieldUrgentInfantryCount') ? sp(game, player.name, 'production.fieldUrgentCounterPriority') : sp(game, player.name, 'production.fieldCounterPriority'));
         for (const name of Object.keys(this.plan?.composition ?? {})) {
             if (name === tank || name === aa || name === "E1" || name === "E2" || name === "DESO") continue;
-            if (context.difficulty === "brutal" && !shouldAllowBrutalSupportRequest(name, factories, core, s.harvesters, s.credits)) continue;
+            if (context.difficulty === "brutal" && !shouldAllowBrutalSupportRequest(name, factories, core, s.harvesters, s.credits, game, player.name)) continue;
             const openingAir = name === "JUMPJET" ? getOpeningAirBudget(game, playerData) : 0;
             const cap = name === "JUMPJET" ? s.harvesters < 2 ? openingAir : s.harvesters < sp(game, player.name, 'production.largeAirMinHarvesters') ? Math.max(openingAir, sp(game, player.name, 'production.mediumAirCap')) : sp(game, player.name, 'production.largeAirCap')
                 : name === "ZEP" ? sp(game, player.name, 'production.kirovCap') : name === "V3" || name === "SREF" ? sp(game, player.name, 'production.artilleryCap') : sp(game, player.name, 'production.otherSupportCap');

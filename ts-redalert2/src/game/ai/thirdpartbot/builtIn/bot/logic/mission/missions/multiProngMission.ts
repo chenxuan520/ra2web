@@ -7,11 +7,25 @@ import { Mission, MissionAction, disbandMission, noop, requestSpecificUnits } fr
 import { MissionController } from "../missionController";
 import { CombatSquad } from "./squads/combatSquad";
 import { estimatedDefenseRange, getEnemyMovementSummary, getKnownEnemyBuildings, isArmedEnemyStructure, isVectorHeadingToward } from "../../common/enemyIntel";
-import { evaluateCorridorPotential, sampleBattlefieldAt } from "../../common/battlefieldField";
 import { findBaseThreat } from "./strategicTargets";
 import { getCombatWeapon, isFiringBurst } from "./squads/tacticalTargeting";
-import { ArmoredHeistMission } from "./armoredHeistMission";
 import { HarassmentMission } from "./harassmentMission";
+import {
+    findDecisiveThroatTarget,
+    getMultiFrontState,
+    isDecisiveAllOutWindow,
+    isMainFrontPinningEnemy,
+    reportEnemyPulledToFlank,
+    reportFlankRaidStatus,
+    selectRaidEscortVehicle,
+} from "../../common/multiFrontCoordinator";
+import {
+    evaluateEngagementConfidence,
+    getTacticalSnapshot,
+    planAttackCorridor,
+    planRetreatCorridor,
+} from "../../common/tacticalPlanner";
+import { evaluateOpponentDoctrine } from "../../common/opponentDoctrine";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
@@ -31,32 +45,22 @@ function findPassableNear(game: GameApi, rx: number, ry: number, maxR = 7): Tile
     return undefined;
 }
 
-function canTrackReach(game: GameApi, from: Tile, to: Tile): boolean {
-    if (!game.mapApi.findPath) return true;
-    const path = game.mapApi.findPath(
-        SpeedType.Track,
-        { tile: from, onBridge: false },
-        { tile: to, onBridge: false },
-        { bestEffort: false, maxExpandedNodes: 10000 },
-    );
-    return path.length > 0 && path.some((n) => n.tile.rx === to.rx && n.tile.ry === to.ry);
-}
-
 export type MultiProngMode = "feint" | "pincer";
 
 /**
- * Spatial-Field-Driven Multi-Prong & Feint Operations (`MultiProngMission`):
- * - Uses `BattlefieldField` (`enemyThreat`, `enemyMomentum`, `highGroundBonus`) to route flanks
- *   automatically through whichever corridor the enemy main army just vacated (`敌军调往东侧，分兵必插西侧`)!
- * - Counter-Mobilization Strike: when `getEnemyMovementSummary` observes the enemy main army marching
- *   far out from their base (`>= 20` tiles), dispatches fast flankers into their unguarded mineral line!
- * - Guerrilla Hit-and-Pull (`luring`): dynamically kites away when locally outnumbered instead of trading down!
+ * Concurrent Thread #2 — Combined-Arms Escorted Flank Strike Task Force (`MultiProngMission`):
+ * - NEVER detaches 2 naked tanks to feed! Deploys `3–4` fast healthy tanks + `HTK`/`FV` anti-air/anti-spider escort
+ *   + `DOG`/`ADOG` anti-infantry screen when available.
+ * - Continuously checks `winConfidence` (`几成把握`), follows `planAttackCorridor` around enemy tank balls,
+ *   and retreats along `planRetreatCorridor` (`安全撤退路线`) when enemy tanks rotate back — triggering Thread #1 Main Army!
  */
 export class MultiProngMission extends Mission<string> {
     private stage: "claiming" | "advancing" | "engaging" | "luring" = "claiming";
     private squad: CombatSquad;
     private lureUntil = 0;
     private minClaimCount: number;
+    private waypoints: Vector2[];
+    private wpIndex = 0;
     private lastOrders = new Map<number, { action: BatchableAction; tick: number }>();
 
     constructor(
@@ -69,14 +73,18 @@ export class MultiProngMission extends Mission<string> {
         private createdAt: number,
         private shouldKeepPincerActive: () => boolean,
         logger: DebugLogger,
+        corridorWaypoints?: Vector2[],
     ) {
         super(name, logger);
-        this.minClaimCount = Math.max(2, claimedIds.length);
+        this.minClaimCount = Math.max(2, Math.min(3, claimedIds.length));
+        this.waypoints = corridorWaypoints && corridorWaypoints.length > 0
+            ? corridorWaypoints
+            : [flankWaypoint.clone(), objectivePos.clone()];
         this.squad = new CombatSquad(retreatAnchor, objectivePos, 12);
     }
 
     getPriority(): number {
-        return 72;
+        return 74;
     }
 
     isUnitsLocked(): boolean {
@@ -88,7 +96,7 @@ export class MultiProngMission extends Mission<string> {
     }
 
     getGlobalDebugText(): string {
-        return `multi-prong ${this.mode} (${this.stage})`;
+        return `multi-thread ${this.mode} (${this.stage})`;
     }
 
     private submit(context: MissionContext, unit: UnitData, action: BatchableAction) {
@@ -100,20 +108,61 @@ export class MultiProngMission extends Mission<string> {
         }
     }
 
-    private pullBackSquad(context: MissionContext, units: UnitData[], squadCenter: Vector2, pullTarget: Vector2) {
-        const retreatDir = pullTarget.clone().sub(squadCenter);
+    private retreatAlongSafeCorridor(context: MissionContext, units: UnitData[], squadCenter: Vector2, fallbackGoal: Vector2) {
+        const { game, player } = context;
+        const escape =
+            game.getPlayers && game.mapApi?.findPath
+                ? planRetreatCorridor(game, player.name, squadCenter, fallbackGoal)
+                : { waypoints: [fallbackGoal], totalRisk: 0, isSafe: true };
+        const stepGoal = escape.waypoints[0] ?? fallbackGoal;
+        const retreatDir = stepGoal.clone().sub(squadCenter);
         if (retreatDir.length() < 0.5) retreatDir.set(1, 0);
         else retreatDir.multiplyScalar(1 / retreatDir.length());
+
+        const stepLen = Math.min(10, Math.max(6, squadCenter.distanceTo(stepGoal)));
         for (const [idx, u] of units.entries()) {
             if (isFiringBurst(u)) continue;
-            const side = (idx - (units.length - 1) / 2) * 2.2;
+            const isDog = u.name === "DOG" || u.name === "ADOG";
+            const side = (idx - (units.length - 1) / 2) * 2.0;
             const pullPt = new Vector2(
-                Math.round(u.tile.rx + retreatDir.x * 9 - retreatDir.y * side),
-                Math.round(u.tile.ry + retreatDir.y * 9 + retreatDir.x * side),
+                Math.round(u.tile.rx + retreatDir.x * stepLen - retreatDir.y * side),
+                Math.round(u.tile.ry + retreatDir.y * stepLen + retreatDir.x * side),
             );
-            const valid = findPassableNear(context.game, pullPt.x, pullPt.y, 3);
-            const dest = valid ? new Vector2(valid.rx, valid.ry) : pullTarget;
+            const valid = isDog ? undefined : findPassableNear(game, pullPt.x, pullPt.y, 3);
+            const dest = valid ? new Vector2(valid.rx, valid.ry) : stepGoal;
             this.submit(context, u, BatchableAction.toPoint(u.id, OrderType.Move, dest));
+        }
+    }
+
+    private microDogScreen(context: MissionContext, units: UnitData[], enemies: UnitData[], goal: Vector2): void {
+        const dogs = units.filter((u) => u.name === "DOG" || u.name === "ADOG");
+        if (dogs.length === 0) return;
+        const tanks = units.filter((u) => FAST_MANEUVER_TANKS.has(u.name));
+        if (tanks.length === 0) return;
+
+        for (const [idx, dog] of dogs.entries()) {
+            if (isFiringBurst(dog)) continue;
+            const anchor = tanks[idx % tanks.length];
+            const nearInf = enemies
+                .filter(
+                    (e) =>
+                        (e.type as any) === ObjectType.Infantry &&
+                        posOf(e).distanceTo(posOf(dog)) <= 6 &&
+                        posOf(e).distanceTo(posOf(anchor)) <= 8 &&
+                        !!getCombatWeapon(dog, e, true, context.game),
+                )
+                .sort((a, b) => posOf(a).distanceTo(posOf(dog)) - posOf(b).distanceTo(posOf(dog)) || a.id - b.id)[0];
+
+            if (nearInf) {
+                this.submit(context, dog, BatchableAction.toTargetId(dog.id, OrderType.Attack, nearInf.id));
+                continue;
+            }
+            const fwd = goal.clone().sub(posOf(anchor));
+            if (fwd.length() > 0.1) fwd.multiplyScalar(1.5 / fwd.length());
+            const screenPt = new Vector2(Math.round(anchor.tile.rx + fwd.x), Math.round(anchor.tile.ry + fwd.y));
+            if (posOf(dog).distanceTo(screenPt) > 1.5) {
+                this.submit(context, dog, BatchableAction.toPoint(dog.id, OrderType.Move, screenPt));
+            }
         }
     }
 
@@ -129,35 +178,55 @@ export class MultiProngMission extends Mission<string> {
         }
 
         if (this.stage === "claiming") {
-            if (units.length >= Math.min(2, this.minClaimCount)) {
+            if (units.length >= Math.min(this.claimedIds.length, this.minClaimCount)) {
                 this.stage = this.mode === "pincer" ? "advancing" : "engaging";
             } else if (tick - this.createdAt > 120) {
+                reportFlankRaidStatus(game, player.name, false);
                 return disbandMission("claim-timeout");
             } else {
                 return requestSpecificUnits(this.claimedIds, 88);
             }
         }
 
-        if (units.length === 0) {
+        const missingClaimed =
+            tick - this.createdAt <= 36
+                ? this.claimedIds.filter((id) => {
+                      if (liveIds.has(id)) return false;
+                      const u = game.getUnitData(id);
+                      return !!u && u.owner === player.name && u.hitPoints > 0;
+                  })
+                : [];
+        if (missingClaimed.length > 0) {
+            return requestSpecificUnits(missingClaimed, 88);
+        }
+
+        const tankUnits = units.filter((u) => FAST_MANEUVER_TANKS.has(u.name));
+        if (units.length === 0 || (this.mode === "pincer" && tankUnits.length < 2 && units.length < 2)) {
+            reportFlankRaidStatus(game, player.name, false);
             return disbandMission("wiped");
         }
 
-        const maxLife = this.mode === "feint" ? 1050 : 2100;
+        const maxLife = this.mode === "feint" ? 1050 : 2400;
         if (findBaseThreat(context) || tick - this.createdAt > maxLife) {
+            reportFlankRaidStatus(game, player.name, false);
             return disbandMission("recalled-to-main");
         }
-        if (this.mode === "pincer" && (!this.shouldKeepPincerActive() || units.length < 2)) {
+        if (this.mode === "pincer" && (!this.shouldKeepPincerActive() || tankUnits.length < 2)) {
+            reportFlankRaidStatus(game, player.name, false);
             return disbandMission("pincer-merged");
         }
+
+        reportFlankRaidStatus(game, player.name, true, this.objectivePos);
 
         const enemies = game
             .getVisibleUnits(player.name, "enemy")
             .map((id) => game.getUnitData(id))
             .filter((e): e is UnitData => isObservedLivingUnit(e) && !isOwnedByNeutral(e));
 
+        const refUnits = tankUnits.length > 0 ? tankUnits : units;
         const squadCenter = new Vector2(
-            units.reduce((s, u) => s + u.tile.rx, 0) / units.length,
-            units.reduce((s, u) => s + u.tile.ry, 0) / units.length,
+            refUnits.reduce((s, u) => s + u.tile.rx, 0) / refUnits.length,
+            refUnits.reduce((s, u) => s + u.tile.ry, 0) / refUnits.length,
         );
 
         const enemyCombatVehiclesNear = enemies.filter(
@@ -165,7 +234,7 @@ export class MultiProngMission extends Mission<string> {
                 ((e.type as any) === ObjectType.Vehicle || e.rules.type === ObjectType.Vehicle) &&
                 e.rules.isSelectableCombatant &&
                 !e.rules.harvester &&
-                posOf(e).distanceTo(squadCenter) <= 10,
+                posOf(e).distanceTo(squadCenter) <= 11,
         );
         const heavyTowersNear = enemies.some((e) => {
             if (!isArmedEnemyStructure(e)) return false;
@@ -175,103 +244,152 @@ export class MultiProngMission extends Mission<string> {
             return posOf(e).distanceTo(squadCenter) <= r + 1.5;
         });
 
-        // === MODE 1: FEINT HIT-AND-PULL MICRO (`声东击西佯攻诱敌`) ===
         if (this.mode === "feint") {
             const anyBadlyHurt = units.some((u) => u.hitPoints < u.maxHitPoints * 0.52);
             if (anyBadlyHurt || units.length < 2) {
+                reportFlankRaidStatus(game, player.name, false);
                 return disbandMission("feint-preserved-units");
             }
-
             const anyScratched = units.some((u) => u.hitPoints < u.maxHitPoints * 0.86);
             if (this.stage !== "luring" && (enemyCombatVehiclesNear.length >= 2 || heavyTowersNear || anyScratched)) {
                 this.stage = "luring";
                 this.lureUntil = tick + 105;
             } else if (this.stage === "luring" && tick >= this.lureUntil) {
                 if (enemyCombatVehiclesNear.length >= 3) {
+                    reportFlankRaidStatus(game, player.name, false);
                     return disbandMission("feint-lure-succeeded");
                 }
                 this.stage = "engaging";
             }
-
             if (this.stage === "luring") {
-                this.pullBackSquad(context, units, squadCenter, this.retreatAnchor);
+                this.retreatAlongSafeCorridor(context, units, squadCenter, this.retreatAnchor);
                 return noop();
             }
-
             const pokeTarget = enemies
                 .filter((e) => e.zone !== ZoneType.Air && !!getCombatWeapon(units[0], e, false, game))
                 .sort((a, b) => posOf(a).distanceTo(squadCenter) - posOf(b).distanceTo(squadCenter) || a.id - b.id)[0];
-
             this.squad.setAttackArea(pokeTarget ? posOf(pokeTarget) : this.objectivePos);
             return this.squad.onAiUpdate(context, this, this.logger);
         }
 
-        // === MODE 2: TWO-WING PINCER / COUNTER-MOBILIZATION FLANK + GUERRILLA KITING ===
-        const badlyDamagedCount = units.filter((u) => u.hitPoints < u.maxHitPoints * 0.42).length;
-        if (badlyDamagedCount >= 2 || units.every((u) => u.hitPoints < u.maxHitPoints * 0.5)) {
+        const badlyDamagedCount = tankUnits.filter((u) => u.hitPoints < u.maxHitPoints * 0.45).length;
+        if (badlyDamagedCount >= 2 || tankUnits.every((u) => u.hitPoints < u.maxHitPoints * 0.52)) {
+            reportFlankRaidStatus(game, player.name, false);
             return disbandMission("pincer-preserved-veterans");
         }
 
-        if (this.stage !== "luring" && (enemyCombatVehiclesNear.length > units.length || heavyTowersNear)) {
+        const liveAssessment = game.getPlayers
+            ? evaluateEngagementConfidence(game, player.name, units, squadCenter, 12)
+            : undefined;
+        const outnumberedLocally =
+            enemyCombatVehiclesNear.length > units.length ||
+            (tankUnits.length >= 3 && enemyCombatVehiclesNear.length >= tankUnits.length) ||
+            (liveAssessment !== undefined && liveAssessment.winConfidence < 0.48 && enemyCombatVehiclesNear.length >= 2);
+
+        if (enemyCombatVehiclesNear.length >= 2) {
+            reportEnemyPulledToFlank(game, player.name, squadCenter, 225);
+        }
+
+        if (this.stage !== "luring" && (outnumberedLocally || heavyTowersNear)) {
             this.stage = "luring";
-            this.lureUntil = tick + 90;
+            this.lureUntil = tick + 96;
         } else if (this.stage === "luring" && tick >= this.lureUntil) {
-            this.stage = "engaging";
+            if (outnumberedLocally) {
+                if (squadCenter.distanceTo(this.retreatAnchor) <= 14) {
+                    reportFlankRaidStatus(game, player.name, false);
+                    return disbandMission("pincer-extracted-cleanly");
+                }
+                this.lureUntil = tick + 75;
+            } else {
+                this.stage = "engaging";
+            }
         }
 
         if (this.stage === "luring") {
-            const safePull = squadCenter.distanceTo(this.flankWaypoint) > 8 ? this.flankWaypoint : this.retreatAnchor;
-            this.pullBackSquad(context, units, squadCenter, safePull);
+            const safePull = squadCenter.distanceTo(this.flankWaypoint) > 10 ? this.flankWaypoint : this.retreatAnchor;
+            this.retreatAlongSafeCorridor(context, units, squadCenter, safePull);
             return noop();
         }
 
+        this.microDogScreen(context, units, enemies, this.objectivePos);
+
         if (this.stage === "advancing") {
-            if (squadCenter.distanceTo(this.flankWaypoint) <= 6) {
+            while (this.wpIndex < this.waypoints.length - 1 && squadCenter.distanceTo(this.waypoints[this.wpIndex]) <= 6) {
+                this.wpIndex++;
+            }
+            const curWp = this.waypoints[this.wpIndex] ?? this.flankWaypoint;
+            if (this.wpIndex >= this.waypoints.length - 1 && squadCenter.distanceTo(this.flankWaypoint) <= 6) {
                 this.stage = "engaging";
             } else {
                 for (const [idx, u] of units.entries()) {
-                    if (isFiringBurst(u)) continue;
+                    if (isFiringBurst(u) || u.name === "DOG" || u.name === "ADOG") continue;
+                    const isEscort = u.name === "HTK" || u.name === "FV";
                     const lateral = (idx - (units.length - 1) / 2) * 2;
-                    const dir = this.flankWaypoint.clone().sub(squadCenter);
+                    const dir = curWp.clone().sub(squadCenter);
                     if (dir.length() < 0.5) dir.set(1, 0);
                     else dir.multiplyScalar(1 / dir.length());
+                    const rearShift = isEscort ? -2.5 : 0;
                     const slot = new Vector2(
-                        Math.round(this.flankWaypoint.x - dir.y * lateral),
-                        Math.round(this.flankWaypoint.y + dir.x * lateral),
+                        Math.round(curWp.x + dir.x * rearShift - dir.y * lateral),
+                        Math.round(curWp.y + dir.y * rearShift + dir.x * lateral),
                     );
                     const valid = findPassableNear(game, slot.x, slot.y, 2);
                     this.submit(
                         context,
                         u,
-                        BatchableAction.toPoint(u.id, OrderType.AttackMove, valid ? new Vector2(valid.rx, valid.ry) : this.flankWaypoint),
+                        BatchableAction.toPoint(u.id, OrderType.AttackMove, valid ? new Vector2(valid.rx, valid.ry) : curWp),
                     );
                 }
                 return noop();
             }
         }
 
+        const primaryTank = tankUnits[0] ?? units[0];
         const flankTarget = enemies
-            .filter((e) => e.zone !== ZoneType.Air && !!getCombatWeapon(units[0], e, false, game))
+            .filter((e) => e.zone !== ZoneType.Air && !!getCombatWeapon(primaryTank, e, false, game))
             .map((e) => {
                 const pt = posOf(e);
                 let score = -squadCenter.distanceTo(pt) * 2;
-                if (e.rules.harvester) score += 110;
+                if (e.rules.harvester) score += 135;
+                else if ((e.rules.produceCashAmount ?? 0) > 0) score += 105;
                 else if (e.rules.refinery) score += 95;
+                else if ((e.rules.power ?? 0) > 0) score += 88;
                 else if (e.rules.weaponsFactory) score += 85;
-                else if ((e.rules.power ?? 0) > 0) score += 75;
                 else if ((e.type as any) === ObjectType.Vehicle) score += 60;
                 return { e, score };
             })
             .sort((a, b) => b.score - a.score || a.e.id - b.e.id)[0]?.e;
 
-        this.squad.setAttackArea(flankTarget ? posOf(flankTarget) : this.objectivePos);
+        if (!flankTarget && squadCenter.distanceTo(this.objectivePos) <= 7 && game.getPlayers) {
+            const knownBlds = getKnownEnemyBuildings(game, player.name);
+            const nextSoftBldg = knownBlds
+                .filter((b) => !b.isArmedDefense && new Vector2(b.tile.rx, b.tile.ry).distanceTo(squadCenter) > 8)
+                .map((b) => {
+                    const pt = new Vector2(b.tile.rx, b.tile.ry);
+                    const conf = evaluateEngagementConfidence(game, player.name, units, pt, 13);
+                    return { pt, conf: conf.winConfidence, dist: pt.distanceTo(squadCenter) };
+                })
+                .filter((x) => x.conf >= 0.65)
+                .sort((a, b) => a.dist - b.dist)[0];
+
+            if (nextSoftBldg) {
+                this.objectivePos = nextSoftBldg.pt;
+            } else {
+                reportFlankRaidStatus(game, player.name, false);
+                return disbandMission("flank-sector-cleared");
+            }
+        }
+
+        const throatTarget = game.getPlayers && isDecisiveAllOutWindow(game, player.name)
+            ? findDecisiveThroatTarget(game, player.name)
+            : undefined;
+        this.squad.setAttackArea(throatTarget ?? (flankTarget ? posOf(flankTarget) : this.objectivePos));
         return this.squad.onAiUpdate(context, this, this.logger);
     }
 }
 
 export class MultiProngMissionFactory {
     private lastCheck = -Infinity;
-    private nextFeintTick = 3900;
     private nextPincerTick = 4200;
 
     maybeCreateMissions(
@@ -283,12 +401,13 @@ export class MultiProngMissionFactory {
         if (context.difficulty !== "brutal" || !fieldArmy) return;
         const { game, player } = context;
         const tick = game.getCurrentTick();
-        if (tick < this.lastCheck + 45) return;
+        if (tick < this.lastCheck + 36 || tick < this.nextPincerTick) return;
         this.lastCheck = tick;
 
         if (
             controller.getMissions().some((m) => m.isActive() && (m instanceof MultiProngMission || m instanceof HarassmentMission)) ||
-            findBaseThreat(context)
+            findBaseThreat(context) ||
+            isDecisiveAllOutWindow(game, player.name)
         ) {
             return;
         }
@@ -302,16 +421,25 @@ export class MultiProngMissionFactory {
         if (!originTile) return;
 
         const armyUnits = fieldArmy.getUnits(game).filter((u) => u.hitPoints > 0 && !u.isWarpedOut);
+        const totalArmyTanks = armyUnits.filter((u) => ["MTNK", "HTNK", "MGTK", "APOC", "SREF"].includes(u.name)).length;
         const fastHealthyTanks = armyUnits
-            .filter((u) => FAST_MANEUVER_TANKS.has(u.name) && u.hitPoints >= u.maxHitPoints * 0.75 && u.canMove &&
-                !fieldArmy.isPressureCore?.(u.id))
+            .filter(
+                (u) =>
+                    FAST_MANEUVER_TANKS.has(u.name) &&
+                    u.hitPoints >= u.maxHitPoints * 0.75 &&
+                    u.canMove &&
+                    !fieldArmy.isPressureCore?.(u.id),
+            )
             .sort((a, b) => b.hitPoints / b.maxHitPoints - a.hitPoints / a.maxHitPoints || a.id - b.id);
 
-        const knownBuildings = getKnownEnemyBuildings(game, player.name);
-        const visibleEnemies = game
-            .getVisibleUnits(player.name, "enemy")
-            .map((id) => game.getUnitData(id))
-            .filter((e): e is UnitData => isObservedLivingUnit(e) && !isOwnedByNeutral(e));
+        const wingTankCount = totalArmyTanks >= 13 ? 4 : 3;
+        if (totalArmyTanks < 9 || fastHealthyTanks.length < wingTankCount || totalArmyTanks - wingTankCount < 6) {
+            return;
+        }
+
+        const snap = getTacticalSnapshot(game, player.name);
+        const knownBuildings = snap.knownBuildings;
+        const visibleEnemies = snap.visibleEnemies;
 
         const enemyBasePt = knownBuildings[0]
             ? new Vector2(knownBuildings[0].tile.rx, knownBuildings[0].tile.ry)
@@ -321,67 +449,6 @@ export class MultiProngMissionFactory {
         if (!enemyBasePt || enemyBasePt.distanceTo(home) < 20) return;
 
         const enemyMovement = getEnemyMovementSummary(game, player.name);
-        const heavyTowerZones = [
-            ...knownBuildings
-                .filter((b) => ["GTGCAN", "TESLA", "ATESLA"].includes(b.name))
-                .map((b) => ({ pos: new Vector2(b.tile.rx, b.tile.ry), r: b.name === "GTGCAN" ? 15.5 : 9 })),
-            ...visibleEnemies
-                .filter((e) => ["GTGCAN", "TESLA", "ATESLA"].includes(e.name))
-                .map((e) => ({ pos: posOf(e), r: e.name === "GTGCAN" ? 15.5 : 9 })),
-        ];
-        const inHeavyKillZone = (pt: Vector2) => heavyTowerZones.some((z) => z.pos.distanceTo(pt) <= z.r);
-
-        const activeHeist = controller.getMissions().find((m) => m.isActive() && m instanceof ArmoredHeistMission) as
-            | ArmoredHeistMission
-            | undefined;
-
-        const mapSize = game.mapApi.getRealMapSize?.() ?? { width: 100, height: 100 };
-        const clampX = (x: number) => Math.max(4, Math.min(mapSize.width - 5, Math.round(x)));
-        const clampY = (y: number) => Math.max(4, Math.min(mapSize.height - 5, Math.round(y)));
-
-        const totalArmyTanks = armyUnits.filter((u) => ["MTNK", "HTNK", "MGTK", "APOC", "SREF"].includes(u.name)).length;
-
-        // === 1. ACTIVE HEIST COVER FEINT (`声东击西掩护偷车`) ===
-        const heistEnRoute =
-            !!activeHeist && ["flanking", "unloading", "capturing"].includes(activeHeist.getState());
-        if (heistEnRoute && totalArmyTanks >= 6 && fastHealthyTanks.length >= 2 && tick >= this.nextFeintTick) {
-            const dropPos = activeHeist!.getDropPosition();
-            const candidateTargets = [
-                ...knownBuildings.map((b) => new Vector2(b.tile.rx, b.tile.ry)),
-                ...visibleEnemies.filter((e) => (e.type as any) === ObjectType.Building).map((e) => posOf(e)),
-                home.clone().add(enemyBasePt.clone().sub(home).multiplyScalar(0.8)),
-            ].filter((pt) => !inHeavyKillZone(pt));
-            candidateTargets.sort((a, b) => b.distanceTo(dropPos) - a.distanceTo(dropPos));
-            const chosenFront = candidateTargets[0];
-            if (chosenFront) {
-                const feintTile = findPassableNear(game, clampX(chosenFront.x), clampY(chosenFront.y), 6);
-                if (feintTile && canTrackReach(game, originTile, feintTile)) {
-                    const feintTanks = fastHealthyTanks.slice(0, 2);
-                    const feintPt = new Vector2(feintTile.rx, feintTile.ry);
-                    const mission = new MultiProngMission(
-                        `feintLure_${tick}`,
-                        "feint",
-                        feintTanks.map((u) => u.id),
-                        rally,
-                        feintPt,
-                        feintPt,
-                        tick,
-                        () => fieldArmy.isAttacking(),
-                        logger,
-                    );
-                    if (controller.addMission(mission)) {
-                        for (const u of feintTanks) fieldArmy.removeUnit(u.id);
-                        this.nextFeintTick = tick + 900;
-                        logger(`MultiProng HEIST-COVER FEINT detached 2 tanks to (${feintPt.x},${feintPt.y}) away from drop (${dropPos.x},${dropPos.y})`);
-                        return;
-                    }
-                }
-            }
-        }
-
-        // === 2. SPATIAL-FIELD PINCER & COUNTER-MOBILIZATION STRIKE (`双翼包夹 & 趁敌主力调动掏空虚侧翼`) ===
-        // Detect if enemy main army (`>= 4` vehicles) has rotated sideways away from BOTH their base (`>= 22` tiles)
-        // AND away from our home (`>= 42` tiles, not heading toward us!), leaving their backdoor unguarded!
         const enemyMainHeadingToUs = Boolean(
             enemyMovement.mainArmy &&
                 isVectorHeadingToward(
@@ -394,145 +461,136 @@ export class MultiProngMissionFactory {
                     0.028,
                 ).approaching,
         );
+        if (enemyMainHeadingToUs) return;
+
         const enemyMainOutOfPosition = Boolean(
             enemyMovement.mainArmy &&
                 enemyMovement.mainArmy.count >= 4 &&
-                !enemyMainHeadingToUs &&
-                enemyMovement.mainArmy.centroid.distanceTo(enemyBasePt) >= 22 &&
-                enemyMovement.mainArmy.centroid.distanceTo(home) >= 42 &&
-                totalArmyTanks - 2 >= enemyMovement.mainArmy.count,
+                enemyMovement.mainArmy.centroid.distanceTo(enemyBasePt) >= 20 &&
+                enemyMovement.mainArmy.centroid.distanceTo(home) >= 38,
         );
-        const wingSize = totalArmyTanks >= 10 ? 3 : 2;
-        const canLaunchPincer =
-            tick >= this.nextPincerTick &&
-            fastHealthyTanks.length >= wingSize &&
-            ((fieldArmy.isAttacking() && totalArmyTanks >= 8 && totalArmyTanks - wingSize >= 6) ||
-                (enemyMainOutOfPosition && totalArmyTanks >= 7 && totalArmyTanks - 2 >= 5));
 
-        if (canLaunchPincer) {
-            const actualWingSize = fieldArmy.isAttacking() ? wingSize : 2;
-            const mainTarget = fieldArmy.isAttacking() ? fieldArmy.getAttackArea() : enemyBasePt;
-            const axis = mainTarget.clone().sub(armyCenter);
-            if (axis.length() >= 10) {
-                const dir = axis.clone().multiplyScalar(1 / axis.length());
-                const perpA = new Vector2(-dir.y, dir.x);
-                const perpB = new Vector2(dir.y, -dir.x);
+        const frontPinning = fieldArmy.isAttacking() || isMainFrontPinningEnemy(game, player.name);
+        if (!frontPinning && !enemyMainOutOfPosition) {
+            return;
+        }
 
-                const flankOptions: { wp: Vector2; obj: Vector2; utility: number }[] = [];
-                for (const perp of [perpA, perpB]) {
-                    for (const lateralDist of [19, 13]) {
-                        const wpRaw = armyCenter
-                            .clone()
-                            .add(axis.clone().multiplyScalar(0.58))
-                            .add(perp.clone().multiplyScalar(lateralDist));
-                        const objRaw = mainTarget.clone().add(perp.clone().multiplyScalar(Math.round(lateralDist * 0.55)));
-                        const wpTile = findPassableNear(game, clampX(wpRaw.x), clampY(wpRaw.y), 5);
-                        const objTile = findPassableNear(game, clampX(objRaw.x), clampY(objRaw.y), 6);
-                        if (!wpTile || !objTile) continue;
-                        const wpVec = new Vector2(wpTile.rx, wpTile.ry);
-                        const objVec = new Vector2(objTile.rx, objTile.ry);
-                        if (inHeavyKillZone(wpVec) || inHeavyKillZone(objVec)) continue;
-                        if (!canTrackReach(game, originTile, wpTile) || !canTrackReach(game, wpTile, objTile)) continue;
+        const selectedTanks = fastHealthyTanks.slice(0, wingTankCount);
+        const escortAa = selectRaidEscortVehicle(game, player.name, armyUnits, armyCenter);
+        const dogMission = controller.getMissions().find((m) => m.getUniqueName?.().startsWith("dogEscort"));
+        const fieldDogs = dogMission ? dogMission.getUnits(game).filter((d) => d.hitPoints > 0 && d.canMove) : [];
+        const escortDog = fieldDogs.length >= 3 ? fieldDogs[fieldDogs.length - 1] : undefined;
 
-                        // Score corridor over `BattlefieldField`: reward exposed enemy economy & high ground,
-                        // and strongly penalize whichever wing the enemy main army is on or moving toward!
-                        const leg1 = evaluateCorridorPotential(game, player.name, armyCenter, wpVec, 4);
-                        const leg2 = evaluateCorridorPotential(game, player.name, wpVec, objVec, 4);
-                        const objField = sampleBattlefieldAt(game, player.name, objVec.x, objVec.y);
+        const taskForceUnits: UnitData[] = [
+            ...selectedTanks,
+            ...(escortAa ? [escortAa] : []),
+            ...(escortDog ? [escortDog] : []),
+        ];
 
-                        let utility =
-                            lateralDist +
-                            (leg1.meanHighGround + leg2.meanHighGround) * 1.6 +
-                            objField.highGroundBonus * 1.5 -
-                            (leg1.totalThreat + leg2.totalThreat) * 1.1 -
-                            (leg1.totalMomentum + leg2.totalMomentum) * 1.6;
+        const mfState = getMultiFrontState(game, player.name);
+        const mainFrontFocus = mfState.mainFrontAnchor ?? (fieldArmy.isAttacking() ? fieldArmy.getAttackArea() : enemyBasePt);
 
-                        if (enemyMovement.mainArmy) {
-                            const distFromEnemyArmy = wpVec.distanceTo(enemyMovement.mainArmy.projectedPos);
-                            utility += Math.min(65, distFromEnemyArmy * 1.8);
-                        }
-                        if (
-                            visibleEnemies.some((e) => e.rules.harvester && posOf(e).distanceTo(objVec) <= 14)
-                        ) {
-                            // Prioritize exposed enemy Harvesters (`分兵第一目标猎牛车`)!
-                            utility += 75;
-                        } else if (
-                            visibleEnemies.some(
-                                (e) => (e.rules.refinery || (e.rules.power ?? 0) > 0) && posOf(e).distanceTo(objVec) <= 13,
-                            ) ||
-                            knownBuildings.some(
-                                (b) =>
-                                    ["GAREFN", "NAREFN", "GAPOWR", "NAPOWR", "NAAPWR"].includes(b.name) &&
-                                    new Vector2(b.tile.rx, b.tile.ry).distanceTo(objVec) <= 13,
-                            )
-                        ) {
-                            utility += 55;
-                        }
-                        flankOptions.push({ wp: wpVec, obj: objVec, utility });
-                        break;
-                    }
-                }
+        const mapSize = game.mapApi.getRealMapSize?.() ?? { width: 100, height: 100 };
+        const clampX = (x: number) => Math.max(4, Math.min(mapSize.width - 5, Math.round(x)));
+        const clampY = (y: number) => Math.max(4, Math.min(mapSize.height - 5, Math.round(y)));
 
-                flankOptions.sort((a, b) => b.utility - a.utility);
-                const chosenFlank = flankOptions[0];
-                if (chosenFlank) {
-                    const wingTanks = fastHealthyTanks.slice(0, actualWingSize);
-                    const launchedAsCounterMove = !fieldArmy.isAttacking() && enemyMainOutOfPosition;
-                    const mission = new MultiProngMission(
-                        `pincerWing_${tick}`,
-                        "pincer",
-                        wingTanks.map((u) => u.id),
-                        rally,
-                        chosenFlank.wp,
-                        chosenFlank.obj,
-                        tick,
-                        () => fieldArmy.isAttacking() || launchedAsCounterMove,
-                        logger,
-                    );
-                    if (controller.addMission(mission)) {
-                        for (const u of wingTanks) fieldArmy.removeUnit(u.id);
-                        this.nextPincerTick = tick + 600;
-                        logger(
-                            `MultiProng ${launchedAsCounterMove ? "COUNTER-MOBILIZATION" : "PINCER"} detached ${actualWingSize} tanks via (${chosenFlank.wp.x},${chosenFlank.wp.y}) -> (${chosenFlank.obj.x},${chosenFlank.obj.y})`,
-                        );
-                        return;
-                    }
-                }
+        const rawObjectives: { pos: Vector2; baseBonus: number }[] = [];
+        const doc = game.getPlayers ? evaluateOpponentDoctrine(game, player.name) : undefined;
+        if (doc?.weakestAttackSector && doc.weakestAttackSector.sectorScore >= 80) {
+            rawObjectives.push({ pos: doc.weakestAttackSector.focusPos, baseBonus: 145 });
+        }
+        for (const e of visibleEnemies) {
+            if (e.rules.harvester) {
+                rawObjectives.push({ pos: posOf(e), baseBonus: 140 });
+            } else if ((e.rules.produceCashAmount ?? 0) > 0 || e.rules.refinery || (e.rules.power ?? 0) > 0) {
+                rawObjectives.push({ pos: posOf(e), baseBonus: 95 });
+            }
+        }
+        for (const b of knownBuildings) {
+            if (b.isArmedDefense) continue;
+            if (b.rules.refinery || (b.rules.power ?? 0) > 0 || (b.rules.produceCashAmount ?? 0) > 0) {
+                rawObjectives.push({ pos: new Vector2(b.tile.rx, b.tile.ry), baseBonus: 85 });
+            }
+        }
+        const axis = enemyBasePt.clone().sub(armyCenter);
+        if (axis.length() >= 12) {
+            const dir = axis.clone().multiplyScalar(1 / axis.length());
+            const perpA = new Vector2(-dir.y, dir.x);
+            const perpB = new Vector2(dir.y, -dir.x);
+            for (const perp of [perpA, perpB]) {
+                const wingPt = new Vector2(
+                    clampX(enemyBasePt.x + perp.x * 14),
+                    clampY(enemyBasePt.y + perp.y * 14),
+                );
+                rawObjectives.push({ pos: wingPt, baseBonus: 45 });
             }
         }
 
-        // === 3. STANDOFF LURE FEINT (`僵持期诱敌拉扯`: pull enemy tanks into our high-ground / Grand Cannon umbrella!) ===
-        // Pro Economy-Transition Guard (`红警之家分兵铁律`): never peel tanks into stand-off feints during low-cash transitions!
-        const playerCredits = game.getPlayerData(player.name).credits;
-        if (
-            !fieldArmy.isAttacking() &&
-            playerCredits >= 300 &&
-            totalArmyTanks >= 8 &&
-            fastHealthyTanks.length >= 2 &&
-            tick >= this.nextFeintTick
-        ) {
-            const frontVec = armyCenter.clone().add(enemyBasePt.clone().sub(armyCenter).multiplyScalar(0.76));
-            const feintTile = findPassableNear(game, clampX(frontVec.x), clampY(frontVec.y), 6);
-            if (feintTile && !inHeavyKillZone(new Vector2(feintTile.rx, feintTile.ry)) && canTrackReach(game, originTile, feintTile)) {
-                const feintTanks = fastHealthyTanks.slice(0, 2);
-                const feintPt = new Vector2(feintTile.rx, feintTile.ry);
-                const mission = new MultiProngMission(
-                    `feintLure_${tick}`,
-                    "feint",
-                    feintTanks.map((u) => u.id),
-                    armyCenter,
-                    feintPt,
-                    enemyBasePt,
-                    tick,
-                    () => fieldArmy.isAttacking(),
-                    logger,
-                );
-                if (controller.addMission(mission)) {
-                    for (const u of feintTanks) fieldArmy.removeUnit(u.id);
-                    this.nextFeintTick = tick + 900;
-                    logger(`MultiProng STANDOFF FEINT detached 2 tanks to lure enemy toward rally at (${feintPt.x},${feintPt.y})`);
-                }
-            }
+        const validOptions: {
+            obj: Vector2;
+            corridor: ReturnType<typeof planAttackCorridor>;
+            confidence: number;
+            utility: number;
+        }[] = [];
+
+        for (const cand of rawObjectives) {
+            if (cand.pos.distanceTo(mainFrontFocus) < 13 && rawObjectives.length > 1) continue;
+            const objTile = findPassableNear(game, clampX(cand.pos.x), clampY(cand.pos.y), 5);
+            if (!objTile) continue;
+            const objVec = new Vector2(objTile.rx, objTile.ry);
+
+            const conf = evaluateEngagementConfidence(game, player.name, taskForceUnits, objVec, 13);
+            if (conf.winConfidence < 0.65) continue;
+
+            const corridor = planAttackCorridor(game, player.name, armyCenter, objVec, mainFrontFocus);
+            if (!corridor.isSafe) continue;
+
+            const retreatCheck = planRetreatCorridor(game, player.name, corridor.waypoints[0], rally);
+            if (!retreatCheck.isSafe && retreatCheck.totalRisk > 220) continue;
+
+            const distFromEnemyBall = enemyMovement.mainArmy
+                ? objVec.distanceTo(enemyMovement.mainArmy.projectedPos)
+                : 25;
+            const utility =
+                cand.baseBonus +
+                conf.winConfidence * 120 +
+                Math.min(60, distFromEnemyBall * 1.6) -
+                corridor.totalRisk * 0.45;
+
+            validOptions.push({ obj: objVec, corridor, confidence: conf.winConfidence, utility });
+        }
+
+        validOptions.sort((a, b) => b.utility - a.utility);
+        const best = validOptions[0];
+        if (!best) return;
+
+        const firstWp = best.corridor.waypoints[0] ?? best.obj;
+        const claimedIds = taskForceUnits.map((u) => u.id);
+        const keepActiveFn = () => fieldArmy.isAttacking() || isMainFrontPinningEnemy(game, player.name) || enemyMainOutOfPosition;
+
+        const mission = new MultiProngMission(
+            `pincerWing_${tick}`,
+            "pincer",
+            claimedIds,
+            rally,
+            firstWp,
+            best.obj,
+            tick,
+            keepActiveFn,
+            logger,
+            best.corridor.waypoints,
+        ).withOnFinish(() => {
+            reportFlankRaidStatus(game, player.name, false);
+        });
+
+        if (controller.addMission(mission)) {
+            for (const u of selectedTanks) fieldArmy.removeUnit(u.id);
+            if (escortAa) fieldArmy.removeUnit(escortAa.id);
+            if (escortDog && dogMission) dogMission.removeUnit(escortDog.id);
+            this.nextPincerTick = tick + 480;
+            logger(
+                `Thread#2 EscortedFlank launched: ${selectedTanks.length} tanks + ${escortAa ? 1 : 0} AA + ${escortDog ? 1 : 0} dog (winConf=${Math.round(best.confidence * 100)}%) via (${best.corridor.waypoints.map((w) => `${w.x},${w.y}`).join("->")})`,
+            );
         }
     }
 }

@@ -44,6 +44,8 @@ export class VehicleRepairMission extends Mission {
     private lastDockOrder = new Map<number, { depotId: number; tick: number }>();
     private medicIfvId: number | null = null;
     private lastMedicOrderTick = -Infinity;
+    private sniperIfvId: number | null = null;
+    private lastSniperOrderTick = -Infinity;
     private exactMedicOrder?: { medicId: number; targetId: number; tick: number };
     private readonly radiation = new DesolatorTactics();
 
@@ -107,7 +109,7 @@ export class VehicleRepairMission extends Mission {
         }
 
         const currentPatients = allMissionUnits.filter(
-            (u) => (u.type as any) === ObjectType.Vehicle && u.id !== this.medicIfvId,
+            (u) => (u.type as any) === ObjectType.Vehicle && u.id !== this.medicIfvId && u.id !== this.sniperIfvId,
         );
         const liveSet = new Set(currentPatients.map((u) => u.id));
         for (const id of this.patientSince.keys()) {
@@ -361,6 +363,77 @@ export class VehicleRepairMission extends Mission {
                 if (ownEngineers.length === 0) need["ENGINEER"] = 58;
                 if (Object.keys(need).length > 0) {
                     return requestUnits(need);
+                }
+            }
+        }
+
+        // 4. British 14-Range Sniper IFV (`SNIPE + FV` -> `ROF 60, Range 14` anti-Desolator / anti-Engineer / anti-Yuri!):
+        // Strictly preserves >= 1 empty missile `FV` for anti-air (`实战指南 §3.4 & Card 12`)!
+        if (playerData.country?.name === "British") {
+            let sniperIfv =
+                this.sniperIfvId !== null
+                    ? allMissionUnits.find((u) => u.id === this.sniperIfvId && u.name === "FV") ?? null
+                    : null;
+            if (this.sniperIfvId !== null && !sniperIfv) {
+                this.sniperIfvId = null;
+            }
+            if (sniperIfv && tick >= this.lastSniperOrderTick + 18) {
+                const loaded = (sniperIfv.passengerSlotCount ?? 0) > 0;
+                const ownSnipers = allMissionUnits.filter((u) => u.name === "SNIPE");
+                if (!loaded && ownSnipers.length > 0) {
+                    actionBatcher.push(BatchableAction.toTargetId(ownSnipers[0].id, OrderType.EnterTransport, sniperIfv.id));
+                    this.lastSniperOrderTick = tick;
+                } else if (loaded) {
+                    const sPos = posOf(sniperIfv);
+                    const highValueInf = enemies
+                        .filter(
+                            (e) =>
+                                (e.type as any) === ObjectType.Infantry &&
+                                e.zone !== ZoneType.Air &&
+                                posOf(e).distanceTo(sPos) <= 15.5,
+                        )
+                        .sort((a, b) => {
+                            const w = (u: UnitData) =>
+                                ["DESO", "YURI", "ENGINEER", "SENGINEER", "TANY", "SPY"].includes(u.name) ? 100 : 30;
+                            return w(b) - w(a) || posOf(a).distanceTo(sPos) - posOf(b).distanceTo(sPos);
+                        })[0];
+                    if (highValueInf) {
+                        actionBatcher.push(BatchableAction.toTargetId(sniperIfv.id, OrderType.Attack, highValueInf.id));
+                        this.lastSniperOrderTick = tick;
+                    } else {
+                        const tanks = allOwnCombatVehicles.filter((u) => !u.rules.harvester && u.name !== "FV");
+                        if (tanks.length >= 2) {
+                            const cx = tanks.reduce((s, t) => s + t.tile.rx, 0) / tanks.length;
+                            const cy = tanks.reduce((s, t) => s + t.tile.ry, 0) / tanks.length;
+                            const home = playerData.startLocation ?? new Vector2(cx, cy);
+                            const dir = home.clone().sub(new Vector2(cx, cy));
+                            if (dir.length() > 1) dir.multiplyScalar(3.5 / dir.length());
+                            const rearPt = new Vector2(Math.round(cx + dir.x), Math.round(cy + dir.y));
+                            if (sPos.distanceTo(rearPt) > 4) {
+                                actionBatcher.push(BatchableAction.toPoint(sniperIfv.id, OrderType.Move, rearPt));
+                                this.lastSniperOrderTick = tick;
+                            }
+                        }
+                    }
+                }
+            } else if (!sniperIfv) {
+                const freeSnipers = game
+                    .getVisibleUnits(player.name, "self", (r) => r.name === "SNIPE")
+                    .map((id) => game.getUnitData(id))
+                    .filter((u): u is UnitData => !!u && u.hitPoints > 0 && !u.isWarpedOut);
+                const emptyMissileFvs = game
+                    .getVisibleUnits(player.name, "self", (r) => r.name === "FV")
+                    .map((id) => game.getUnitData(id))
+                    .filter(
+                        (u): u is UnitData =>
+                            !!u &&
+                            u.id !== this.medicIfvId &&
+                            u.hitPoints >= u.maxHitPoints * 0.7 &&
+                            (u.passengerSlotCount ?? 0) === 0,
+                    );
+                if (freeSnipers.length >= 1 && emptyMissileFvs.length >= 2) {
+                    this.sniperIfvId = emptyMissileFvs[0].id;
+                    return requestSpecificUnits([freeSnipers[0].id, emptyMissileFvs[0].id], 89);
                 }
             }
         }

@@ -124,6 +124,9 @@ export class SneakCaptureMissionFactory {
             .sort((a, b) => captureValue(b.rules) - captureValue(a.rules) || a.id - b.id);
         const target = targets.slice(0, 4).find(target => safeCaptureEntry(context, start, target));
         if (!target) return;
+        // Never pay $500 to walk a speed-4 naked Engineer across the map into fog-of-war Attack Dogs (`ArmoredHeistMission` handles long-range fast captures!);
+        // only recruit a paid walking Engineer if the exposed enemy building is right next to home (`<= 28` tiles)!
+        if (!idle && target.tile && Math.hypot(target.tile.rx - home.x, target.tile.ry - home.y) > 28) return;
         const mission = new SneakCaptureMission(`sneak-capture-${tick}`, target.id, rule, home, tick, logger)
             .withOnFinish((_ids, reason) => {
                 if (reason !== "captured") this.failures.set(target.id, (this.failures.get(target.id) ?? 0) + 1);

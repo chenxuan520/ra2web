@@ -1,5 +1,5 @@
 import { isObservedLivingUnit } from "../../common/observedUnit";
-import { GameApi, LandType, ObjectType, SpeedType, SuperWeaponStatus, SuperWeaponType, Tile, UnitData, Vector2, ZoneType } from "../../../../game-api";
+import { GameApi, LandType, ObjectType, OrderType, SpeedType, SuperWeaponStatus, SuperWeaponType, Tile, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { SupabotContext } from "../../common/context";
 import { isOwnedByNeutral } from "../../common/utils";
 import { getKnownEnemyBuildings } from "../../common/enemyIntel";
@@ -28,8 +28,40 @@ export class SuperWeaponSupport {
         if (tick < this.lastCheckTick + 30) return;
         this.lastCheckTick = tick;
 
-        const readyList = game
-            .getAllSuperWeaponData()
+        const allSw = game.getAllSuperWeaponData();
+        const imminentEnemySw = allSw.some(
+            (w) =>
+                w.playerName !== player.name &&
+                !game.areAlliedPlayers?.(player.name, w.playerName) &&
+                (Number(w.type) === SuperWeaponType.MultiMissile || Number(w.type) === SuperWeaponType.LightningStorm) &&
+                (Number(w.status) === SuperWeaponStatus.Ready || (typeof w.timerSeconds === "number" && w.timerSeconds > 0 && w.timerSeconds <= 7)),
+        );
+        if (imminentEnemySw) {
+            const coreBlds = game
+                .getVisibleUnits(player.name, "self", (r) => r.constructionYard || r.weaponsFactory)
+                .map((id) => game.getUnitData(id))
+                .filter((b): b is UnitData => !!b && !!b.tile);
+            if (coreBlds.length > 0) {
+                const clumpedIdleTanks = game
+                    .getVisibleUnits(player.name, "self", (r) => r.type === ObjectType.Vehicle && r.isSelectableCombatant && !r.harvester)
+                    .map((id) => game.getUnitData(id))
+                    .filter(
+                        (u): u is UnitData =>
+                            !!u &&
+                            !!u.tile &&
+                            Boolean(u.isIdle) &&
+                            coreBlds.some((b) => posOf(u).distanceTo(posOf(b)) <= 6),
+                    );
+                if (clumpedIdleTanks.length >= 3) {
+                    player.actions.orderUnits(
+                        clumpedIdleTanks.map((u) => u.id),
+                        OrderType.Scatter,
+                    );
+                }
+            }
+        }
+
+        const readyList = allSw
             .filter((w) => w.playerName === player.name && Number(w.status) === SuperWeaponStatus.Ready);
         if (readyList.length === 0) return;
 
@@ -176,6 +208,22 @@ export class SuperWeaponSupport {
                     bestTile = tile;
                 }
             }
+        }
+
+        if (bestTile) return bestTile;
+
+        const criticalCoreBldg = ownUnits
+            .filter(
+                (u) =>
+                    (u.type as any) === ObjectType.Building &&
+                    Boolean(u.rules.constructionYard || u.rules.weaponsFactory) &&
+                    (u.maxHitPoints ?? 0) > 0 &&
+                    u.hitPoints < u.maxHitPoints * 0.52 &&
+                    enemies.some((e) => posOf(e).distanceTo(posOf(u)) <= 10),
+            )
+            .sort((a, b) => a.hitPoints / a.maxHitPoints - b.hitPoints / b.maxHitPoints)[0];
+        if (criticalCoreBldg) {
+            return game.mapApi.getTile(criticalCoreBldg.tile.rx, criticalCoreBldg.tile.ry);
         }
 
         return bestTile;

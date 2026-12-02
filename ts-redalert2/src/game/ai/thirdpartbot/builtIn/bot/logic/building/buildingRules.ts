@@ -197,6 +197,7 @@ export const BUILDING_NAME_TO_RULES = new Map<string, AiBuildingRules>([
     ["GASPYSAT", new BasicBuilding(12, 1, 800)], // SpySat Uplink
 
     ["GATECH", new BasicBuilding(20, 1, 4000)], // Allied Battle Lab
+    ["GAOREP", new BasicBuilding(14, 1, 3000)], // Allied Ore Purifier (+25% ore income)
     ["GAWEAT", new BasicBuilding(15, 1, 5000)], // Weather Controller
     ["GACHRO", new BasicBuilding(15, 1, 5000)], // Chronosphere
     ["GAYARD", new BasicBuilding(0, 0, 0)], // Naval Yard, disabled

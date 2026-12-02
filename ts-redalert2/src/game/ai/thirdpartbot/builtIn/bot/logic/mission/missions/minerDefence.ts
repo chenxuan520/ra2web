@@ -4,7 +4,7 @@ import { ObjectType, OrderType, UnitData, Vector2 } from "../../../../game-api";
 import { SupabotContext } from "../../common/context";
 import { getInfantryCrushPoint } from "./squads/infantryCrushing";
 import { distributeBrutalMiners, type MinerOrderMemory } from "../../building/minerDistribution";
-import { evacuateLiveDamagedMiners, type MinerRetreatOrders } from "./minerEscortMission";
+import { canDraftMinerForInfantryDefense, evacuateLiveDamagedMiners, type MinerRetreatOrders } from "./minerEscortMission";
 
 /** Briefly use one nearby armored miner to break an infantry rush, then resume income. */
 export class MinerDefence {
@@ -34,22 +34,16 @@ export class MinerDefence {
         }
         if (!this.active && tick >= this.nextDefenceAt && approaching.length >= sp(game, player.name, 'defense.minerDefenseInfantryCount') && !armorThreat) {
             miner = miners.filter(unit => unit.hitPoints >= unit.maxHitPoints * sp(game, player.name, 'defense.minerDefenseStartHpRatio') &&
-                home.distanceTo(new Vector2(unit.tile.rx, unit.tile.ry)) <= sp(game, player.name, 'defense.minerDefenseLeashRadius')).sort((a, b) => a.id - b.id)[0];
+                home.distanceTo(new Vector2(unit.tile.rx, unit.tile.ry)) <= sp(game, player.name, 'defense.minerDefenseLeashRadius') &&
+                canDraftMinerForInfantryDefense(game, player.name, unit, miners.length, enemies)).sort((a, b) => a.id - b.id)[0];
             if (miner) this.active = { id: miner.id, until: tick + sp(game, player.name, 'defense.minerDefenseDurationTicks'), lastOrder: -Infinity };
         }
         if (this.active && miner) {
             let destination: Vector2 | null = null;
             if (tick < this.active.until && !armorThreat && approaching.length >= sp(game, player.name, 'defense.minerDefenseContinueCount') && miner.hitPoints >= miner.maxHitPoints * sp(game, player.name, 'defense.minerDefenseContinueHpRatio') &&
-                home.distanceTo(new Vector2(miner.tile.rx, miner.tile.ry)) <= sp(game, player.name, 'defense.minerDefenseLeashRadius')) {
+                home.distanceTo(new Vector2(miner.tile.rx, miner.tile.ry)) <= sp(game, player.name, 'defense.minerDefenseLeashRadius') &&
+                canDraftMinerForInfantryDefense(game, player.name, miner, miners.length, enemies)) {
                 destination = getInfantryCrushPoint(miner, enemies, game.mapApi, game);
-                if (!destination) {
-                    const center = new Vector2(approaching.reduce((sum, unit) => sum + unit.tile.rx, 0) / approaching.length,
-                        approaching.reduce((sum, unit) => sum + unit.tile.ry, 0) / approaching.length);
-                    const forward = center.sub(home);
-                    if (forward.length() > 10) forward.multiplyScalar(10 / forward.length());
-                    destination = home.clone().add(forward);
-                    destination.set(Math.round(destination.x), Math.round(destination.y));
-                }
             }
             if (!destination) {
                 // Only known ore is a legal Gather target. Docking is a fallback when

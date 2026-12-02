@@ -17,6 +17,7 @@ const PATCH_ORDER_COOLDOWN = 450;
 const MAX_LOCAL_ROUTE_CANDIDATES = 4;
 
 const lastCashBridgeDumpTickByPlayer = new WeakMap<GameApi, Map<string, number>>();
+const minerIdleWatchByGame = new WeakMap<GameApi, Map<string, Map<number, { rx: number; ry: number; bails: number; sinceTick: number; lastRescueTick: number }>>>();
 
 /**
  * Risk-Distance-Yield Balanced Harvester Dispatcher (`储量价值 ÷ 往返路程 - 动态危险度`):
@@ -123,7 +124,7 @@ export function distributeBrutalMiners(
             { tile: m.tile, onBridge: !!m.onBridge },
             { tile: targetTile, onBridge: false },
             { bestEffort: false, maxExpandedNodes: 512,
-                excludeNodes: requireSafeVisible ? ({ tile }: { tile: Tile }) => !isSafeVisibleTile(tile) : undefined },
+                excludeNodes: requireSafeVisible ? ({ tile }: { tile: Tile }) => !isSafeVisibleTile(tile) : () => false },
         );
         return (
             path.length > 0 &&
@@ -466,6 +467,119 @@ export function distributeBrutalMiners(
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    // 5. Zero-Idle / Anti-Jam Harvester Watchdog (`100% 杜绝牛车原地发呆或满载卡门!`):
+    // Runs AFTER all specialized gem/transition/local routes so any healthy non-retained harvester that is STILL idle
+    // (on a non-resource tile!) or frozen motionless outside an active dock for >= 90 ticks gets immediately rescued!
+    let watchByPlayer = minerIdleWatchByGame.get(game);
+    if (!watchByPlayer) {
+        watchByPlayer = new Map();
+        minerIdleWatchByGame.set(game, watchByPlayer);
+    }
+    let idleWatch = watchByPlayer.get(playerName);
+    if (!idleWatch) {
+        idleWatch = new Map();
+        watchByPlayer.set(playerName, idleWatch);
+    }
+    for (const id of idleWatch.keys()) {
+        if (!liveIds.has(id)) idleWatch.delete(id);
+    }
+
+    const isNearRefineryDockQueue = (m: UnitData): boolean =>
+        refineries.some((ref) => {
+            const fw = ref.foundation?.width ?? 4;
+            const fh = ref.foundation?.height ?? 3;
+            const dockRx = ref.tile.rx + fw - 1;
+            const dockRy = ref.tile.ry + Math.floor(fh / 2);
+            return (m.tile.rx - dockRx) ** 2 + (m.tile.ry - dockRy) ** 2 <= 36;
+        });
+
+    for (const m of [...allMiners].sort((a, b) => a.id - b.id)) {
+        if (retainMiner(m) || m.hitPoints < m.maxHitPoints * minHpRatio) continue;
+        const curRes = game.mapApi.getTileResourceData?.(m.tile);
+        const onOreTile = Boolean(curRes && (curRes.ore > 0 || curRes.gems > 0));
+        const bails = (m.harvestedOre ?? 0) + (m.harvestedGems ?? 0);
+        const queuingAtRefinery = !m.isIdle && isNearRefineryDockQueue(m);
+        const prevRec = idleWatch.get(m.id);
+        if (!prevRec || tick < prevRec.sinceTick) {
+            idleWatch.set(m.id, { rx: m.tile.rx, ry: m.tile.ry, bails, sinceTick: tick, lastRescueTick: -Infinity });
+        } else if (
+            prevRec.rx !== m.tile.rx ||
+            prevRec.ry !== m.tile.ry ||
+            prevRec.bails !== bails ||
+            queuingAtRefinery ||
+            (onOreTile && !m.isIdle)
+        ) {
+            prevRec.rx = m.tile.rx;
+            prevRec.ry = m.tile.ry;
+            prevRec.bails = bails;
+            prevRec.sinceTick = tick;
+        }
+        const rec = idleWatch.get(m.id)!;
+        const frozenTicks = tick - rec.sinceTick;
+        const prevOrder = orderMemory.get(m.id);
+        if (prevOrder && tick - prevOrder.tick < 90) continue;
+        if (tick - rec.lastRescueTick < 90) continue;
+
+        // Only rescue harvesters that are genuinely `isIdle` off-ore for >= 90 ticks (6s),
+        // OR path-jammed far from Refineries & off-ore for >= 450 ticks (30s) — NEVER scatter/interrupt Ref-dock queues!
+        const hasLocalServedOre = patches.some((p) => p.isServed && p.isSafe && p.oreValue + p.gemValue > 0);
+        const trulyIdleOffOre = m.isIdle && !onOreTile && frozenTicks >= 90;
+        const trulyPathJammed = !m.isIdle && !queuingAtRefinery && !onOreTile && frozenTicks >= 450;
+        const needsRescue =
+            trulyIdleOffOre ||
+            trulyPathJammed ||
+            (!transition && m.isIdle && !onOreTile && bails === 0 && !hasLocalServedOre && patches.some((p) => p.isSafe && p.oreValue + p.gemValue > 0));
+        if (!needsRescue) continue;
+
+        if (trulyPathJammed && frozenTicks < 540) {
+            actions.orderUnits([m.id], OrderType.Scatter);
+            rec.lastRescueTick = tick;
+            continue;
+        }
+
+        const isChrono = m.name === "CMIN";
+        if (refineries.length > 0 && bails >= (isChrono ? 8 : 14)) {
+            const safeOpenRef = [...refineries]
+                .filter((ref) => isSafeResourceTile(ref.tile))
+                .sort((a, b) => {
+                    const aBusy = allMiners.filter((o) => o.id !== m.id && (o.tile.rx - a.tile.rx) ** 2 + (o.tile.ry - a.tile.ry) ** 2 <= 12).length;
+                    const bBusy = allMiners.filter((o) => o.id !== m.id && (o.tile.rx - b.tile.rx) ** 2 + (o.tile.ry - b.tile.ry) ** 2 <= 12).length;
+                    if (aBusy !== bBusy) return aBusy - bBusy;
+                    return (a.tile.rx - m.tile.rx) ** 2 + (a.tile.ry - m.tile.ry) ** 2 - ((b.tile.rx - m.tile.rx) ** 2 + (b.tile.ry - m.tile.ry) ** 2);
+                })[0];
+            if (safeOpenRef) {
+                actions.orderUnits([m.id], OrderType.Dock, safeOpenRef.id);
+                orderMemory.set(m.id, { tick, activeSwitch: false });
+                rec.lastRescueTick = tick;
+                continue;
+            }
+        }
+
+        // Send idle empty/light harvester to the best safe reachable ore/gem tile anywhere on the map (up to 96 tiles)!
+        const mPos = new Vector2(m.tile.rx, m.tile.ry);
+        const safePatches = [...patches]
+            .filter((p) => p.isSafe && p.dangerScore < 50 && p.oreValue + p.gemValue > 0)
+            .sort(
+                (a, b) =>
+                    scoreResourcePatchUtility(b, mPos.distanceTo(b.center), isChrono) -
+                        scoreResourcePatchUtility(a, mPos.distanceTo(a.center), isChrono) ||
+                    a.id.localeCompare(b.id),
+            );
+        for (const patch of safePatches) {
+            const dest = [...patch.tiles]
+                .filter((t) => isSafeVisibleTile(t.tile))
+                .sort((a, b) => (a.tile.rx - m.tile.rx) ** 2 + (a.tile.ry - m.tile.ry) ** 2 - ((b.tile.rx - m.tile.rx) ** 2 + (b.tile.ry - m.tile.ry) ** 2))
+                .slice(0, 4)
+                .find((t) => isReachable(m, t.tile, 96));
+            if (dest) {
+                actions.orderUnits([m.id], OrderType.Gather, dest.tile.rx, dest.tile.ry);
+                orderMemory.set(m.id, { tick, activeSwitch: false });
+                rec.lastRescueTick = tick;
+                break;
             }
         }
     }

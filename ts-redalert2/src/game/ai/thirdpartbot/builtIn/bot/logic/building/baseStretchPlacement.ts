@@ -438,9 +438,11 @@ export function getBrutalRefineryPlacement(
 
         const scored = tiles
             .map((tile) => {
+                const dockRx = existingRefineries.length >= 2 ? tile.rx + fw - 1 : tile.rx;
+                const dockRy = existingRefineries.length >= 2 ? tile.ry + Math.floor(fh / 2) : tile.ry;
                 let bestPatchScore = -Infinity;
                 for (const patch of patches) {
-                    const d = minDistanceToPatch(tile.rx, tile.ry, patch);
+                    const d = minDistanceToPatch(dockRx, dockRy, patch);
                     let score = 0;
                     if (!patch.isServed) {
                         score += d <= 8 ? 260 : Math.max(0, 140 - (d - 8) * 10);
@@ -449,6 +451,10 @@ export function getBrutalRefineryPlacement(
                     }
                     if (patch.isGem) {
                         score += !patch.isServed ? 120 : 50;
+                    }
+                    // North-West Docking-Mouth Alignment Bonus (`AI规则 §5.1`) for expansion/3rd+ refineries:
+                    if (existingRefineries.length >= 2 && patch.center.x >= dockRx - 1) {
+                        score += 24;
                     }
                     score -= d * 5;
                     if (score > bestPatchScore) bestPatchScore = score;
@@ -515,6 +521,18 @@ export function getBrutalStretchPlacement(
         .map((id) => game.getGameObjectData(id)?.tile)
         .filter((t): t is Tile => !!t);
 
+    const isHighValueCore = ["GATECH", "NATECH", "NANRCT", "GAOREP", "NAMISL", "NAIRON", "GAWEAT", "GACHRO"].includes(
+        technoRules.name,
+    );
+    const coreAnchors = isHighValueCore
+        ? game
+              .getVisibleUnits(playerData.name, "self", (r) =>
+                  r.constructionYard || ["GATECH", "NATECH", "NANRCT", "NAMISL", "NAIRON", "GAWEAT", "GACHRO"].includes(r.name),
+              )
+              .map((id) => game.getGameObjectData(id)?.tile)
+              .filter((t): t is Tile => !!t)
+        : [];
+
     const scored = tiles
         .map((tile) => {
             const distToTarget = minDistanceToPatch(tile.rx, tile.ry, targetPatch);
@@ -524,6 +542,11 @@ export function getBrutalStretchPlacement(
             for (const b of existingBuildings) {
                 const d = GameMath.sqrt(distSq(tile.rx, tile.ry, b.rx, b.ry));
                 if (d < 4) crowding += (4 - d) * 0.8;
+            }
+            // 1.006 No-Force-Shield Dispersion (`AI规则 §1.2 #4 & §5.1`):
+            for (const ca of coreAnchors) {
+                const dc = GameMath.sqrt(distSq(tile.rx, tile.ry, ca.rx, ca.ry));
+                if (dc < 9) crowding += (9 - dc) * 3.5;
             }
             return {
                 tile,

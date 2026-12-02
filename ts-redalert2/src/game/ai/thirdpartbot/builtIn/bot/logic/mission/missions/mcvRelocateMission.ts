@@ -234,13 +234,12 @@ export class McvRelocateMissionFactory {
         if (context.difficulty !== "brutal") return;
         const { game, player } = context;
         const tick = game.getCurrentTick();
-        if (tick < 5400 || tick < this.lastRelocateTick + 2700) {
+        if (tick < 3600 || tick < this.lastRelocateTick + 2100) {
             return;
         }
-        // Check queue Idle status BEFORE throttling so we never miss the brief Idle gap between buildings!
         const structQ = player.production.getQueueData(QueueType.Structures);
         const armoryQ = player.production.getQueueData(QueueType.Armory);
-        if (structQ.status !== QueueStatus.Idle || armoryQ.status !== QueueStatus.Idle) {
+        if (structQ.status !== QueueStatus.Idle || armoryQ.status === QueueStatus.Active) {
             return;
         }
         if (tick < this.lastCheckTick + 18) {

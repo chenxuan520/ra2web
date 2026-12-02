@@ -1,5 +1,5 @@
 import { isObservedLivingUnit } from "../../common/observedUnit";
-import { GameApi, ObjectType, OrderType, PlayerData, QueueType, SpeedType, Tile, UnitData, Vector2, ZoneType } from "../../../../game-api";
+import { GameApi, GameMath, ObjectType, OrderType, PlayerData, QueueType, SpeedType, Tile, UnitData, Vector2, ZoneType } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
 import { DebugLogger, isOwnedByNeutral } from "../../common/utils";
 import { BatchableAction } from "../actionBatcher";
@@ -12,6 +12,47 @@ import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
 import { getCombatWeapon } from "./squads/tacticalTargeting";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
+
+function facingToMapVec(angleDeg: number): Vector2 {
+    const rad = (-(angleDeg + 90) * Math.PI) / 180;
+    return new Vector2(GameMath.cos(rad), GameMath.sin(rad));
+}
+
+export function computeSpiderBlindArcCutInPoint(
+    game: GameApi,
+    drone: UnitData,
+    target: UnitData,
+): Vector2 | undefined {
+    const isArmedVehicle =
+        ((target.type as any) === ObjectType.Vehicle || target.rules?.type === ObjectType.Vehicle) &&
+        Boolean(target.rules?.primary || target.rules?.secondary);
+    if (!isArmedVehicle) return undefined;
+
+    const dronePos = posOf(drone);
+    const targetPos = posOf(target);
+    const dist = dronePos.distanceTo(targetPos);
+    if (dist <= 3.2 || dist > 10.5) return undefined;
+
+    const rawFacing = target.turretFacing ?? target.direction;
+    if (typeof rawFacing !== "number" || !Number.isFinite(rawFacing)) return undefined;
+
+    const gunDir = facingToMapVec(rawFacing);
+    const toSpider = dronePos.clone().sub(targetPos).multiplyScalar(1 / dist);
+    const frontAlignment = gunDir.x * toSpider.x + gunDir.y * toSpider.y;
+    if (frontAlignment <= 0.37) return undefined;
+
+    const perpL = new Vector2(-gunDir.y, gunDir.x);
+    const perpR = new Vector2(gunDir.y, -gunDir.x);
+    const candA = targetPos.clone().sub(gunDir.clone().multiplyScalar(2.1)).add(perpL.clone().multiplyScalar(2.5));
+    const candB = targetPos.clone().sub(gunDir.clone().multiplyScalar(2.1)).add(perpR.clone().multiplyScalar(2.5));
+    const ordered = candA.distanceTo(dronePos) <= candB.distanceTo(dronePos) ? [candA, candB] : [candB, candA];
+
+    for (const raw of ordered) {
+        const tile = findPassableSpiderTile(game, Math.round(raw.x), Math.round(raw.y), 2);
+        if (tile) return new Vector2(tile.rx, tile.ry);
+    }
+    return undefined;
+}
 
 function findPassableSpiderTile(game: GameApi, rx: number, ry: number, maxR = 6): Tile | undefined {
     if (!game.mapApi?.getTile || !game.mapApi?.isPassableTile) return undefined;
@@ -218,6 +259,14 @@ export class TerrorDroneMission extends Mission {
                 return risk;
             };
 
+            const enemyRefDocks = enemies
+                .filter((e) => e.rules?.refinery)
+                .map((ref) => {
+                    const fw = ref.foundation?.width ?? 4;
+                    const fh = ref.foundation?.height ?? 3;
+                    return new Vector2(ref.tile.rx + fw - 1, ref.tile.ry + Math.floor(fh / 2));
+                });
+
             for (const drone of drones) {
                 const origin = posOf(drone);
                 const droneZ = drone.tile.z ?? 0;
@@ -230,7 +279,7 @@ export class TerrorDroneMission extends Mission {
                         // An incompatible attack can become a move to the target's tile.
                         if (!getCombatWeapon(drone, e, true, game)) return false;
                         if ((e.type as any) === ObjectType.Infantry) {
-                            return ["ENGINEER", "SENGINEER", "SPY", "DOG", "ADOG"].includes(e.name) && origin.distanceTo(posOf(e)) <= 14;
+                            return ["ENGINEER", "SENGINEER", "SPY", "DOG", "ADOG", "DESO", "YURI"].includes(e.name) && origin.distanceTo(posOf(e)) <= 14;
                         }
                         return towerRisk(posOf(e)) === 0;
                     })
@@ -240,10 +289,15 @@ export class TerrorDroneMission extends Mission {
                         if (e.name === "HARV") score += 360;
                         else if (e.rules.harvester) score += 295;
                         else if (["SREF", "MGTK", "V3"].includes(e.name)) score += 270;
-                        else if (["ENGINEER", "SENGINEER", "SPY"].includes(e.name)) score += 280;
+                        else if (["ENGINEER", "SENGINEER", "SPY", "YURI"].includes(e.name)) score += 280;
                         else if (["MTNK", "HTNK"].includes(e.name)) score += 210;
                         else if (["DOG", "ADOG"].includes(e.name)) score += 135;
                         else score += 120;
+
+                        // Refinery-Docking Unload Window (`AI规则 §5.4`: `preventOpportunityFire = true` while unloading!):
+                        if (e.rules.harvester && enemyRefDocks.some((dock) => pt.distanceTo(dock) <= 3.0)) {
+                            score += 175;
+                        }
 
                         const nearbyInf = enemies.filter(
                             (other) => (other.type as any) === ObjectType.Infantry && posOf(other).distanceTo(pt) <= 5.5,
@@ -265,7 +319,19 @@ export class TerrorDroneMission extends Mission {
 
                 const prev = this.lastOrders.get(drone.id);
                 if (target) {
-                    if (!prev || prev.targetId !== target.id || (drone.isIdle && tick >= prev.tick + 24)) {
+                    const isUnloadingMiner =
+                        Boolean(target.rules.harvester) &&
+                        enemyRefDocks.some((dock) => posOf(target).distanceTo(dock) <= 3.0);
+                    const blindArcPt = !isUnloadingMiner
+                        ? computeSpiderBlindArcCutInPoint(game, drone, target)
+                        : undefined;
+                    if (blindArcPt) {
+                        const arcKey = `arc:${blindArcPt.x},${blindArcPt.y}`;
+                        if (!prev || prev.destKey !== arcKey || (drone.isIdle && tick >= prev.tick + 18)) {
+                            actionBatcher.push(BatchableAction.toPoint(drone.id, OrderType.Move, blindArcPt));
+                            this.lastOrders.set(drone.id, { targetId: undefined, destKey: arcKey, tick });
+                        }
+                    } else if (!prev || prev.targetId !== target.id || (drone.isIdle && tick >= prev.tick + 24)) {
                         actionBatcher.push(BatchableAction.toTargetId(drone.id, OrderType.Attack, target.id));
                         this.lastOrders.set(drone.id, { targetId: target.id, tick });
                     }

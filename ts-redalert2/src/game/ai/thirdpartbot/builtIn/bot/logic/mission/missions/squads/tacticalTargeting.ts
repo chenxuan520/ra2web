@@ -106,14 +106,25 @@ export function chooseTacticalTarget(
         else if (target.rules.barracks) score += 30;
         else if (target.rules.harvester) score += hasCombatVehicleThreat ? -25 : 35;
         else if (target.rules.power > 0) score += 10;
-        // Armored vehicles must ignore harmless enemy dog/engineer screens when real enemy tanks are nearby!
-        if (!threat && hasCombatVehicleThreat && ((attacker.type as any) === ObjectType.Vehicle || attacker.rules?.type === ObjectType.Vehicle) && !attacker.rules?.crushable && ((target.type as any) === ObjectType.Infantry || target.rules?.type === ObjectType.Infantry)) {
-            score -= 130;
+        const isTankShooter = ["HTNK", "MTNK", "APOC", "MGTK", "TNKD", "SREF"].includes(attacker.name);
+        const isLowThreatFootFodder =
+            ["DOG", "ADOG", "E2", "ENGINEER", "SENGINEER"].includes(target.name) ||
+            (target.name === "E1" && (target.veteranLevel ?? 0) < 2);
+        if (hasCombatVehicleThreat && isTankShooter && isLowThreatFootFodder) {
+            score -= 145;
         }
-        if (target.zone === ZoneType.Air) score += target.name === "ZEP" ? 70 : 50;
-        // High-DPS glass-cannon / siege threat snipe: eliminate Prism, Mirage, V3, Tesla Tank, Tank Destroyer, Desolator first!
-        if (["SREF", "MGTK", "V3", "TTNK", "TNKD", "DESO"].includes(target.name) && distance <= attack.range + 2) {
-            score += 38;
+        if (attacker.name === "TANY" && isCombatVehicle) {
+            score -= 220;
+        }
+        if (attacker.name === "TNKD" && !isCombatVehicle) {
+            score -= 165;
+        }
+        if (target.zone === ZoneType.Air) score += target.name === "ZEP" ? 75 : 50;
+        if (["SREF", "MGTK", "V3", "TTNK", "TNKD", "DESO", "YURI"].includes(target.name) && distance <= attack.range + 2) {
+            score += 42;
+        }
+        if (target.name === "E1" && (target.veteranLevel ?? 0) >= 2 && distance <= attack.range + 2) {
+            score += 65;
         }
         // Prioritize eliminating promoted Veteran/Elite enemy combat vehicles first!
         if (isCombatVehicle && (target.veteranLevel ?? 0) >= 1 && distance <= attack.range + 2) {
@@ -125,6 +136,11 @@ export function chooseTacticalTarget(
             score += 52;
         }
         if (remainingHealth <= (estimatedMaxHitPoints(target) ?? 100) * 0.35 && (!target.rules.harvester || !hasCombatVehicleThreat)) score += 35;
+        // Focus-finish wounded Harvesters (`打残的1000血矿车必须集火秒掉，绝不打到半血换目标让4辆牛车轮流回矿场!`):
+        const maxHpEst = estimatedMaxHitPoints(target) ?? 1000;
+        if (target.rules.harvester && !hasCombatVehicleThreat && remainingHealth < maxHpEst * 0.92 && distance <= attack.range + 4) {
+            score += 75 + Math.round((1 - remainingHealth / maxHpEst) * 45);
+        }
         // Real-engine elevation advantage (`RangeHelper` + `LosHelper`):
         // Shooting down from high ground (`attacker.z > target.z`) extends effective range & sight;
         // targets up on a cliff (`target.z >= attacker.z + 2`) often block direct-fire LoS!
@@ -138,7 +154,8 @@ export function chooseTacticalTarget(
         score -= distance * 1.5;
         if (committed > 0) score += 25;
         if (target.id === currentTargetId) score += 15;
-        if (committed >= (estimatedHitPoints(target, game) ?? estimatedMaxHitPoints(target) ?? 100)) score -= 300;
+        const targetEstHp = estimatedHitPoints(target, game) ?? estimatedMaxHitPoints(target) ?? 100;
+        if (committed >= targetEstHp * 1.05) score -= 340;
         if (score > bestScore || (score === bestScore && target.id < (best?.id ?? Infinity))) {
             best = target;
             bestScore = score;
@@ -170,12 +187,16 @@ export function getTacticalRetreatPoint(attacker: UnitData, targets: UnitData[],
     if (!nearestThreat) return null;
     const ownWeapon = getCombatWeapon(attacker, nearestThreat, true, game);
     const isBuildingThreat = (nearestThreat.type as any) === ObjectType.Building;
-    const isVeteranOrElite = (attacker.veteranLevel ?? 0) >= 1 || ["APOC", "MGTK", "SREF"].includes(attacker.name);
-    const peelThreshold = isVeteranOrElite ? 0.42 : 0.3;
+    const isVeteranOrElite =
+        (attacker.veteranLevel ?? 0) >= 1 ||
+        ["APOC", "MGTK", "SREF"].includes(attacker.name) ||
+        (attacker.name === "E1" && (attacker.veteranLevel ?? 0) >= 2);
+    const peelThreshold = attacker.name === "E1" && (attacker.veteranLevel ?? 0) >= 2 ? 0.55 : isVeteranOrElite ? 0.44 : 0.35;
     const injured = (attacker.hitPoints ?? Infinity) < (attacker.maxHitPoints ?? 0) * peelThreshold && !isBuildingThreat;
-    const canKite = ownWeapon && ownWeapon.range >= threatRange + 1.5 &&
-        ownWeapon.weapon.cooldownTicks > 6 &&
-        nearestDistance < (isBuildingThreat ? threatRange + 0.75 : ownWeapon.range - 0.5);
+    const rangeAdvantage = ownWeapon ? ownWeapon.range - threatRange : 0;
+    const canKite = ownWeapon && (rangeAdvantage >= 1.5 || (attacker.name === "HTNK" && nearestThreat.name === "MTNK" && rangeAdvantage >= 0.7)) &&
+        ownWeapon.weapon.cooldownTicks > 8 &&
+        nearestDistance < (isBuildingThreat ? threatRange + 0.75 : ownWeapon.range - 0.55);
     const insideMinimumRange = ownWeapon && nearestDistance < (ownWeapon.weapon.minRange ?? 0);
     const fleeCrusher = !isBuildingThreat && Boolean(attacker.rules?.crushable) && Boolean(nearestThreat.rules?.crusher) && nearestDistance <= 2.5;
     // Terrain Disadvantage Pull-Back: if an enemy tank/cannon on high ground (`z >= attacker.z + 2`) is shelling us

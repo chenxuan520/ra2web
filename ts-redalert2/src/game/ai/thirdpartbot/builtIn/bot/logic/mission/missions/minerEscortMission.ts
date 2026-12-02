@@ -11,6 +11,7 @@ import type { FieldArmyMission } from "./fieldArmyMission";
 import { chooseTacticalTarget, getCombatWeapon, isFiringBurst } from "./squads/tacticalTargeting";
 import { predictIncomingThreatsToPoint } from "../../common/enemyIntel";
 import { updateParasiteWatch } from "../../common/parasiteCure";
+import { isDecisiveAllOutWindow } from "../../common/multiFrontCoordinator";
 
 const ESCORT_VEHICLE_NAMES = new Set(["HTNK", "MTNK", "FV", "HTK", "MGTK"]);
 const CORE_TANK_NAMES = new Set(["HTNK", "MTNK", "APOC", "SREF", "MGTK"]);
@@ -378,9 +379,10 @@ export class MinerEscortMission extends Mission {
         const totalCoreTanks = game.getVisibleUnits(player.name, "self", (r) => CORE_TANK_NAMES.has(r.name)).length;
 
         // ZERO standing peacetime tax, and 2v1 Lanchester superiority (`2` tanks whenever `totalCore >= 3`) during active/predicted raids!
+        const decisiveAllOut = game.getPlayers ? isDecisiveAllOutWindow(game, player.name) : false;
         const desiredGuards = isSmallRaid && raidAlert
             ? Math.min(2, Math.max(1, totalCoreTanks >= 3 ? 2 : 1))
-            : tick < this.holdUntilTick && !raidAlert
+            : tick < this.holdUntilTick && !raidAlert && !decisiveAllOut
               ? Math.min(guards.length, 2)
               : 0;
 
@@ -503,4 +505,36 @@ export class MinerEscortMission extends Mission {
 
         return noop();
     }
+}
+
+/**
+ * Prevent `MinerDefence` from pulling our SOLE harvester (`miners.length <= 1`) off the ore field
+ * into an infinite `$0`-income oscillation loop when we already have tanks/bunkers or when infantry
+ * are on the far side of the base (`getInfantryCrushPoint === null`)!
+ */
+export function canDraftMinerForInfantryDefense(
+    game: GameApi,
+    playerName: string,
+    miner: UnitData,
+    totalMinersCount: number,
+    enemies: UnitData[],
+): boolean {
+    const ownDefenders = game.getVisibleUnits(
+        playerName,
+        "self",
+        (r) =>
+            ["MTNK", "HTNK", "FV", "HTK", "GAPILL", "NALASR", "TESLA", "ATESLA"].includes(r.name),
+    ).length;
+    if (totalMinersCount <= 1 && ownDefenders >= 1) return false;
+    if (ownDefenders >= 3) return false;
+
+    const mPos = posOf(miner);
+    return enemies.some(
+        (e) =>
+            (e.type as any) === ObjectType.Infantry &&
+            e.rules.crushable &&
+            e.zone !== ZoneType.Air &&
+            !e.onBridge &&
+            posOf(e).distanceTo(mPos) <= 10.5,
+    );
 }

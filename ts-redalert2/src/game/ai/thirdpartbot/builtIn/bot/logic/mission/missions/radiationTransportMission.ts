@@ -160,7 +160,8 @@ export class RadiationTransportFactory {
         if (!deso || !truck || game.getPlayerData(player.name).credits < deso.cost + truck.cost + 650) return;
         const home = game.getPlayerData(player.name).startLocation;
         const targets = visibleEnemies(context).filter(unit => (unit.type as any) !== ObjectType.Building &&
-            unit.zone !== ZoneType.Air && !unit.rules.immuneToRadiation && point(unit).distanceTo(home) > 40);
+            unit.zone !== ZoneType.Air && !unit.rules.immuneToRadiation &&
+            point(unit).distanceTo(home) > (["MGTK", "SREF", "E1"].includes(unit.name) ? 20 : 36));
         const candidates: Vector2[] = [];
         for (const target of targets) {
             if (targets.filter(other => point(other).distanceTo(point(target)) <= 4).length < 2) continue;

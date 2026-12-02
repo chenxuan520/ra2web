@@ -21,9 +21,9 @@ import { BASE_RESERVE_CONSCRIPT_PRIORITY, getBasicInfantryBudget, isSovietCountr
 import { isHoldingHeistBunker } from "../mission/missions/armoredHeistMission";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
 import type { BrutalCampaignPlan, CampaignDevelopment } from "../../strategy/campaignPlan";
-import { applyOperatingCashBandToRequests, canStreamStructureQueue, getAlliedGiSupportRequest, getAlliedRocketeerSupportRequest,
-    getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest, isCashBandDiscretionaryOrder,
-    isConfirmedPassiveOpponent, isOperatingCashBandActive, shouldCapMidGameDogs } from "./brutalEconomyBoost";
+import { applyOperatingCashBandToRequests, applySurplusStructureStreamAndGovernor, canStreamStructureQueue, getAlliedGiSupportRequest, getAlliedRocketeerSupportRequest,
+    getEmergencyAntiAirRequest, getHighScalingMinerPriority, getTechHeavyVehicleRequest, injectBrutalRefineryBoomRequest, isCashBandDiscretionaryOrder,
+    isConfirmedPassiveOpponent, isOperatingCashBandActive, manageSmartBuildingRepairs, shouldCapMidGameDogs, shouldHoldBootstrapTankForDevelopment, shouldStreamEssentialThirdMiner } from "./brutalEconomyBoost";
 import { admitCampaignProduction, CAMPAIGN_QUEUES, canFundCampaignDevelopment, isImminentCampaignContact, remainingQueueCost, shouldSwitchCampaignVehicle, type CampaignQueueSpend, type OwnQueueSnapshot } from "./campaignProductionBudget";
 import { isDemandManagedPowerPlant } from "./powerPlant";
 
@@ -69,6 +69,7 @@ interface CampaignQueueOrder {
 
 const CORE_VEHICLES = new Set(["MTNK", "HTNK", "MGTK", "APOC", "SREF", "TNKD", "TTNK"]);
 const AIR_COUNTERS = new Set(["FV", "HTK"]);
+const TECH_LAB_STRUCTURES = new Set(["GATECH", "NATECH", "GASPYSAT"]);
 const ADVANCED_STRUCTURES = new Set(["GATECH", "NATECH", "GASPYSAT", "NAMISL", "NAIRON", "GAWEAT", "GACHRO"]);
 
 const REPAIR_CHECK_INTERVAL = 30;
@@ -202,7 +203,8 @@ export class QueueController {
                 } else if (miners === sp(game, player.name, 'economy.fourthMinerPreviousCount') && !baseUnderSiege && hasOreFields && (core >= sp(game, player.name, 'economy.fourthMinerCoreCount') || (refineries >= 2 && core >= sp(game, player.name, 'economy.fourthMinerDualRefineryCoreCount')))) {
                     minerPriority = sp(game, player.name, 'economy.fourthMinerPriority');
                 }
-                minerPriority = Math.max(minerPriority, getHighScalingMinerPriority(game, playerData, miners, refineries, core, baseUnderSiege, hasOreFields));
+                const minerCommitted = productionApi.getQueueData(QueueType.Vehicles).items.some(item => item.rules.name === option.name);
+                minerPriority = Math.max(minerPriority, getHighScalingMinerPriority(game, playerData, miners, refineries, core, baseUnderSiege, hasOreFields, minerCommitted));
                 if (minerPriority > 0) {
                     priority = Math.max(priority, minerPriority);
                 }
@@ -231,14 +233,16 @@ export class QueueController {
             if (emergencyAa && (requests.get(emergencyAa.name)?.priority ?? 0) < emergencyAa.priority) {
                 requests.set(emergencyAa.name, { priority: emergencyAa.priority, specificLocation: null });
             }
-            const rocketeerSupport = getAlliedRocketeerSupportRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Infantry));
+            const infItems = productionApi.getQueueData(QueueType.Infantry).items;
+            const rocketeerSupport = getAlliedRocketeerSupportRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Infantry), infItems.some(i => i.rules.name === "JUMPJET"));
             if (rocketeerSupport && (requests.get(rocketeerSupport.name)?.priority ?? 0) < rocketeerSupport.priority) {
                 requests.set(rocketeerSupport.name, { priority: rocketeerSupport.priority, specificLocation: null });
             }
-            const giSupport = getAlliedGiSupportRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Infantry));
+            const giSupport = getAlliedGiSupportRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Infantry), infItems.some(i => i.rules.name === "E1"));
             if (giSupport && (requests.get(giSupport.name)?.priority ?? 0) < giSupport.priority) {
                 requests.set(giSupport.name, { priority: giSupport.priority, specificLocation: null });
             }
+            injectBrutalRefineryBoomRequest(game, playerData, productionApi, requests);
             for (const dogName of ["DOG", "ADOG"]) {
                 if (shouldCapMidGameDogs(game, player.name, dogName)) {
                     requests.delete(dogName);
@@ -265,14 +269,8 @@ export class QueueController {
                         requests.set(tank.name, { priority: sp(game, player.name, 'production.overflowCorePriority'), specificLocation: null });
                     }
                 }
-                if (!isSovietCountry(playerData.country?.name)) {
-                    const heavyName = productionApi.getAvailableObjects(QueueType.Vehicles).some(o => o.name === "SREF") ? "SREF" : "MGTK";
-                    const heavy = productionApi.getAvailableObjects(QueueType.Vehicles).find(option => option.name === heavyName);
-                    if (heavy && situation.credits >= heavy.cost && (requests.get(heavy.name)?.priority ?? 0) < sp(game, player.name, 'production.largeCorePriority')) {
-                        requests.set(heavy.name, { priority: sp(game, player.name, 'production.largeCorePriority'), specificLocation: null });
-                    }
-                }
-                const techHeavy = getTechHeavyVehicleRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Vehicles));
+                const activeVehName = productionApi.getQueueData(QueueType.Vehicles).items[0]?.rules.name;
+                const techHeavy = getTechHeavyVehicleRequest(game, playerData, productionApi.getAvailableObjects(QueueType.Vehicles), activeVehName);
                 if (techHeavy && (requests.get(techHeavy.name)?.priority ?? 0) < techHeavy.priority) {
                     requests.set(techHeavy.name, { priority: techHeavy.priority, specificLocation: null });
                 }
@@ -319,17 +317,20 @@ export class QueueController {
             );
         });
 
-        // Repair is simple - just repair everything that's damaged.
         if (playerData.credits > 0 && game.getCurrentTick() > this.lastRepairCheckAt + REPAIR_CHECK_INTERVAL) {
-            game.getVisibleUnits(playerData.name, "self", (r) => r.repairable).forEach((unitId) => {
-                const unit = game.getUnitData(unitId);
-                if (!unit || !unit.hitPoints || !unit.maxHitPoints || unit.hasWrenchRepair) {
-                    return;
-                }
-                if (unit.hitPoints < unit.maxHitPoints) {
-                    actionsApi.toggleRepairWrench(unitId);
-                }
-            });
+            if (context.difficulty === "brutal") {
+                manageSmartBuildingRepairs(game, playerData, productionApi, actionsApi);
+            } else {
+                game.getVisibleUnits(playerData.name, "self", (r) => r.repairable).forEach((unitId) => {
+                    const unit = game.getUnitData(unitId);
+                    if (!unit || !unit.hitPoints || !unit.maxHitPoints || unit.hasWrenchRepair) {
+                        return;
+                    }
+                    if (unit.hitPoints < unit.maxHitPoints) {
+                        actionsApi.toggleRepairWrench(unitId);
+                    }
+                });
+            }
             this.lastRepairCheckAt = game.getCurrentTick();
         }
 
@@ -368,13 +369,16 @@ export class QueueController {
         const tankPriority = tank ? requests.get(tank.name)?.priority ?? 0 : 0;
         const fallbackTank = tank && tankPriority > 0 ? { unit: tank, priority: tankPriority } : undefined;
 
-        const developmentOf = (unit: TechnoRules): CampaignDevelopment | undefined => {
-            if (unit.harvester && situation.harvesters >= 2) return "miner";
-            if (unit.refinery && refineries > 0) return "refinery";
-            if (unit.weaponsFactory && factories > 0) return "factory";
-            if (ADVANCED_STRUCTURES.has(unit.name)) return "tech";
-        };
         const holding = campaign.intent === "defend" || campaign.intent === "recover";
+        const unlockThirdMinerStream = shouldStreamEssentialThirdMiner(
+            game, playerData, refineries, factories, situation.harvesters, countCoreTanks(situation), holding, !!campaign.homeThreat,
+        );
+        const developmentOf = (unit: TechnoRules): CampaignDevelopment | undefined => {
+            if (unit.harvester && situation.harvesters >= 2 && !unlockThirdMinerStream) return "miner";
+            if (unit.refinery && refineries >= 2) return "refinery";
+            if (unit.weaponsFactory && factories > 0) return "factory";
+            if (TECH_LAB_STRUCTURES.has(unit.name)) return "tech";
+        };
         const contact = holding && isImminentCampaignContact(campaign.homeThreat?.eta) ? campaign.homeThreat : undefined;
         const counter = contact && contact.air > 0 ? vehicleOptions.find(rule => rule.name === (soviet ? "HTK" : "FV")) : undefined;
         const localCounterRadius = sp(game, player.name, 'defense.armedBaseIntruderRadius');
@@ -397,7 +401,16 @@ export class QueueController {
         // Native availability hides tanks until their producer is back. Use the
         // public rule for the reserve only; the build request still needs a factory.
         const firstArmorReserve = rebuildingFactory ? game.rulesApi?.vehicleRules?.get(tankName)?.cost ?? 0 : 0;
-        let cashBand = false;
+        let cashBand = shouldHoldBootstrapTankForDevelopment(
+            game,
+            playerData,
+            campaign.intent,
+            !!campaign.homeThreat,
+            campaign.incomePerTick,
+            structures.status === QueueStatus.Idle,
+            campaign.development,
+            tank?.cost,
+        );
         if (!holding && !campaign.homeThreat && !playerData.power?.isLowPower && campaign.incomePerTick > 0) {
             const outstanding = [...snapshots.values()].reduce((total, snapshot) => total + remainingQueueCost(snapshot), 0);
             if (isOperatingCashBandActive(game, playerData, playerData.credits - outstanding)) {
@@ -448,7 +461,9 @@ export class QueueController {
             }
 
             const development = decision && developmentOf(decision.unit);
-            if (!head && development && (holding || development !== campaign.development)) {
+            const blockSecondMinerUnderAttack = !head && queue === QueueType.Vehicles && !!decision?.unit.harvester &&
+                situation.harvesters >= 1 && holding && !!fallbackTank;
+            if ((!head && development && (holding || development !== campaign.development)) || blockSecondMinerUnderAttack) {
                 decision = queue === QueueType.Vehicles ? fallbackTank : undefined;
             }
             const unit = head ?? decision?.unit;
@@ -457,8 +472,8 @@ export class QueueController {
             if (recoveryAirDefense && head) decision = { unit: head, priority: emergencyPriority };
             const imminentDefense = recoveryAirDefense || !!emergency && queue === QueueType.Vehicles && (!head || replaceForDefense || !!emergencyRole?.has(head.name)) ||
                 queue === QueueType.Armory && !!contact && (decision?.priority ?? 0) >= emergencyPriority;
-            const essential = unit && (CORE_VEHICLES.has(unit.name) || unit.harvester && situation.harvesters < 2 ||
-                unit.refinery && !refineries || unit.weaponsFactory && !factories || unit.power > 0 && playerData.power?.isLowPower);
+            const essential = unit && (CORE_VEHICLES.has(unit.name) || unit.harvester && (situation.harvesters < 2 || unlockThirdMinerStream) ||
+                unit.refinery && (!refineries || (refineries < 2 && factories > 0)) || unit.weaponsFactory && !factories || unit.power > 0 && playerData.power?.isLowPower);
             const tier = imminentDefense ? "emergency" : essential ? "essential" : unit && developmentOf(unit) ? "development" : "support";
             const defer = cashBand && snapshot.status === QueueStatus.Idle && !imminentDefense && decision &&
                 isCashBandDiscretionaryOrder(queue, decision.unit.name, decision.priority);
@@ -518,6 +533,17 @@ export class QueueController {
             this.planPowerForApprovedBuildings(game, playerData, player.production, campaign.incomePerTick, reserve,
                 !campaign.homeThreat, orders, spends, admitted);
         }
+        applySurplusStructureStreamAndGovernor(
+            game,
+            playerData,
+            player.production,
+            campaign,
+            this.queueStates,
+            requests,
+            orders,
+            admitted,
+            (rule) => getQueuePlacementFallback(game, playerData, rule),
+        );
         for (const queue of admitted) orders.get(queue)!.admitted = true;
         return orders;
     }

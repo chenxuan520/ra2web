@@ -18,7 +18,7 @@ import { selectAntiHeistBunkerSlamTile, selectOptimalDefenseMatrixTile } from ".
 import { readStrategicSituation } from "../../../strategy/nationalComposition";
 import { sp } from "../../../strategy/params";
 
-const LATE_TECH_BUILDINGS = new Set(["GATECH", "NATECH", "GASPYSAT", "NAMISL", "NAIRON", "GAWEAT", "GACHRO"]);
+const LATE_TECH_BUILDINGS = new Set(["GATECH", "NATECH", "GASPYSAT"]);
 
 function optionalDevelopment(option: TechnoRules, own: Record<string, number>): "refinery" | "factory" | "tech" | undefined {
     if (option.refinery && (own.GAREFN || own.NAREFN)) return "refinery";

@@ -3,7 +3,7 @@ import { countCoreTanks, readStrategicSituation } from "../../strategy/nationalC
 import { getAdjacencyTiles } from "../building/buildingRules";
 import { blocksExistingProductionExit, getVisibleResourcePatches, scoreResourcePatchUtility } from "../building/baseStretchPlacement";
 import { evaluateCorridorPotential, sampleBattlefieldAt } from "./battlefieldField";
-import { getEnemyMovementSummary, getKnownEnemyBuildings } from "./enemyIntel";
+import { getEnemyMovementSummary, getKnownEnemyBuildings, predictIncomingThreatsToPoint } from "./enemyIntel";
 import { getKnownEnemyDirections } from "./knownEnemyDirections";
 import { isObservedLivingUnit } from "./observedUnit";
 
@@ -122,10 +122,43 @@ export function evaluateDefenseMatrixPriority(
         return Math.round(Math.max(44, Math.min(65, marginalUtility)));
     }
 
-    // 2. Point-Defense Screen (`GAPILL` / `NALASR`) protecting the minimum-range blind spot of owned Siege Artillery (`GTGCAN`):
-    if ((option.name === "GAPILL" || option.name === "NALASR") && (s.own.GTGCAN ?? 0) >= 1) {
-        if (owned < 1 && !player.power?.isLowPower && (committed || s.credits >= 800)) {
-            return committed ? 60 : 54;
+    // 2. Point-Defense Screen (`GAPILL` / `NALASR`):
+    //    (a) Emergency Body-Block Bunker (`被坦克进攻时秒造地堡格挡伤害`) when >= 2 enemy vehicles push home;
+    //    (b) Blind-spot screen for `GTGCAN`;
+    //    (c) Peacetime Ready Pocket Bunker (`手里常备1座就绪地堡，0耗电随时0帧秒拍格挡!`).
+    if (option.name === "GAPILL" || option.name === "NALASR") {
+        const start = player.startLocation;
+        const anchors = game
+            .getVisibleUnits(player.name, "self", (r) => r.constructionYard || r.weaponsFactory || r.refinery)
+            .map((id) => game.getUnitData?.(id) ?? game.getGameObjectData?.(id))
+            .filter((u): u is UnitData => !!u && !!u.tile);
+
+        const attackingVehiclesAtHome = game
+            .getVisibleUnits(player.name, "enemy", (r) => r.type === ObjectType.Vehicle && r.isSelectableCombatant && !r.harvester)
+            .map((id) => game.getUnitData?.(id))
+            .filter(
+                (e): e is UnitData =>
+                    !!e &&
+                    !!e.tile &&
+                    ((!!start && dist(e.tile.rx, e.tile.ry, start.x, start.y) <= 22) ||
+                        anchors.some((a) => dist(e.tile.rx, e.tile.ry, a.tile.rx, a.tile.ry) <= 20)),
+            ).length;
+
+        const approachingVehicleSquad =
+            !!start &&
+            refineries >= 2 &&
+            game.getPlayers &&
+            predictIncomingThreatsToPoint(game, player.name, start, 30, 60, 14).filter(
+                (u) => u.rules?.type === ObjectType.Vehicle,
+            ).length >= 3;
+
+        if ((attackingVehiclesAtHome >= 2 || approachingVehicleSquad) && refineries >= 2 && owned < 2 && factories >= 1 && (committed || s.credits >= 500)) {
+            return committed ? 88 : 84;
+        }
+        if ((s.own.GTGCAN ?? 0) >= 1) {
+            if (owned < 1 && !player.power?.isLowPower && (committed || s.credits >= 800)) {
+                return committed ? 60 : 54;
+            }
         }
     }
 
@@ -367,9 +400,12 @@ export function selectAntiHeistBunkerSlamTile(
             (e): e is UnitData =>
                 !!e &&
                 !!e.tile &&
+                (e.zone === undefined || (e.zone as any) !== ZoneType.Air) &&
                 (!e.rules.engineer || (isObservedLivingUnit(e) && e.zone === ZoneType.Ground && !e.onBridge)) &&
-                ["ENGINEER", "SENGINEER", "SPY", "TANY", "FV", "HTK", "DRON", "TERROR"].includes(e.name) &&
-                anchors.some((a) => dist(e.tile.rx, e.tile.ry, a.tile.rx, a.tile.ry) <= 18),
+                (["ENGINEER", "SENGINEER", "SPY", "TANY", "FV", "HTK", "DRON", "TERROR"].includes(e.name) ||
+                    (e.type as any) === ObjectType.Vehicle ||
+                    e.rules?.type === ObjectType.Vehicle) &&
+                anchors.some((a) => dist(e.tile.rx, e.tile.ry, a.tile.rx, a.tile.ry) <= 22),
         );
     if (intruders.length === 0) return undefined;
 
@@ -379,8 +415,8 @@ export function selectAntiHeistBunkerSlamTile(
                 ? 300
                 : ["FV", "HTK", "DRON", "TERROR"].includes(u.name)
                   ? 220
-                  : (u.type as any) === ObjectType.Vehicle
-                    ? 160
+                  : (u.type as any) === ObjectType.Vehicle || u.rules?.type === ObjectType.Vehicle
+                    ? 180
                     : 100;
         return w(b) - w(a) || a.id - b.id;
     })[0];
@@ -391,14 +427,33 @@ export function selectAntiHeistBunkerSlamTile(
             dist(b.tile.rx, b.tile.ry, priorityThreat.tile.rx, priorityThreat.tile.ry),
     )[0];
 
-    // Ideal interposition point (`格挡卡位点`): 35% of the way from our threatened anchor toward the enemy tank/engineer!
-    const ax = threatenedAnchor.tile.rx + 1.5;
-    const ay = threatenedAnchor.tile.ry + 1.5;
     const tx = priorityThreat.tile.rx;
     const ty = priorityThreat.tile.ry;
-    const blockX = ax + (tx - ax) * 0.42;
-    const blockY = ay + (ty - ay) * 0.42;
-    const isVehicleAssault = (priorityThreat.type as any) === ObjectType.Vehicle;
+    const isVehicleAssault =
+        (priorityThreat.type as any) === ObjectType.Vehicle || priorityThreat.rules?.type === ObjectType.Vehicle;
+
+    const ownDefendingTanks = game
+        .getVisibleUnits(player.name, "self", (r) =>
+            ["HTNK", "MTNK", "APOC", "MGTK", "SREF", "TNKD", "TTNK"].includes(r.name),
+        )
+        .map((id) => game.getUnitData?.(id) ?? game.getGameObjectData?.(id))
+        .filter((u): u is UnitData => !!u && !!u.tile && dist(u.tile.rx, u.tile.ry, tx, ty) <= 14);
+
+    let ax = threatenedAnchor.tile.rx + 1.5;
+    let ay = threatenedAnchor.tile.ry + 1.5;
+    let blockX = ax + (tx - ax) * 0.42;
+    let blockY = ay + (ty - ay) * 0.42;
+
+    if (isVehicleAssault && ownDefendingTanks.length > 0) {
+        const dcx = ownDefendingTanks.reduce((s, u) => s + u.tile.rx, 0) / ownDefendingTanks.length;
+        const dcy = ownDefendingTanks.reduce((s, u) => s + u.tile.ry, 0) / ownDefendingTanks.length;
+        const toEnemyLen = Math.max(1, Math.hypot(tx - dcx, ty - dcy));
+        const stepAhead = Math.min(2.4, toEnemyLen * 0.48);
+        ax = dcx;
+        ay = dcy;
+        blockX = dcx + ((tx - dcx) / toEnemyLen) * stepAhead;
+        blockY = dcy + ((ty - dcy) / toEnemyLen) * stepAhead;
+    }
 
     for (const spacing of [2, 1]) {
         const candidates = getAdjacencyTiles(game, player, rules, false, spacing);
@@ -496,7 +551,11 @@ export function evaluateMcvRelocationPlan(
     const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
     // Note: on the exact tick a building finishes (`QueueStatus.Idle`), credits were just streamed into that building;
     // harvesters deliver +$1000 during the ~10s MCV drive, so only require >= $350 liquidity here!
-    if (refineries < 2 || factories < 1 || s.harvesters < 2 || core < 4 || s.credits < 350) {
+    if (refineries < 2 || factories < 1 || s.harvesters < 2 || core < 3 || s.credits < 200) {
+        return undefined;
+    }
+    // Never pack up our sole Construction Yard during an active tank war when enemy armor matches or exceeds ours!
+    if ((s.enemy.vehicles ?? 0) >= 4 && core < (s.enemy.vehicles ?? 0) + 2) {
         return undefined;
     }
 
@@ -527,17 +586,15 @@ export function evaluateMcvRelocationPlan(
         .map((id) => game.getGameObjectData?.(id)?.tile)
         .filter((t): t is Tile => !!t);
 
-    // Candidate Set 1: Safe Unserved Natural / Secondary Resource Patches (`15..38` tiles from ConYard,
-    // and > 11 tiles from our nearest building so normal Refinery adjacency cannot already reach it!)
     const unservedPatches = patches.filter(
         (p) =>
             !p.isServed &&
             p.isSafe &&
-            p.dangerScore < 25 &&
-            p.oreValue + p.gemValue >= 1500 &&
-            p.center.distanceTo(curPos) >= 15 &&
-            p.center.distanceTo(curPos) <= 38 &&
-            !existingBuildings.some((b) => dist(b.rx, b.ry, p.center.x, p.center.y) <= 11),
+            p.dangerScore < 35 &&
+            p.oreValue + p.gemValue >= 1200 &&
+            p.center.distanceTo(curPos) >= 14 &&
+            p.center.distanceTo(curPos) <= 64 &&
+            !existingBuildings.some((b) => dist(b.rx, b.ry, p.center.x, p.center.y) <= 10),
     );
 
     for (const p of unservedPatches) {
@@ -590,8 +647,7 @@ export function evaluateMcvRelocationPlan(
 
     candidates.sort((a, b) => b.gain - a.gain || a.origin.rx - b.origin.rx || a.origin.ry - b.origin.ry);
     const best = candidates[0];
-    // Require a clear net utility surplus (`gain >= 58`) AND verified ground path before packing our ConYard!
-    if (!best || best.gain < 58) return undefined;
+    if (!best || best.gain < 28) return undefined;
 
     if (game.mapApi?.findPath && game.mapApi?.getTile) {
         const startTile = game.mapApi.getTile(Math.round(curPos.x + 1), Math.round(curPos.y + 1));
@@ -601,9 +657,9 @@ export function evaluateMcvRelocationPlan(
             SpeedType.Track,
             { tile: startTile, onBridge: false },
             { tile: endTile, onBridge: false },
-            { bestEffort: false, maxExpandedNodes: 6000 },
+            { bestEffort: false, maxExpandedNodes: 8000 },
         );
-        if (path.length === 0 || path.length > 48 || !path.some((n) => n.tile.rx === endTile.rx && n.tile.ry === endTile.ry)) {
+        if (path.length === 0 || path.length > 78 || !path.some((n) => n.tile.rx === endTile.rx && n.tile.ry === endTile.ry)) {
             return undefined;
         }
     }

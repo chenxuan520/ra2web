@@ -33,6 +33,7 @@ import { selectTerrainAdvantageStagingPoint } from "../../../common/utilityEngin
 import { canShootPressureStructure, hasPressureArmorContact, type PressureApproach } from "../pressureObjective";
 import { planAntiParasiteVolley } from "./antiParasiteVolley";
 import { InfectionResponse } from "./infectionResponse";
+import { getDisguisedMiragesNear } from "../../../common/mirageDetector";
 
 const TARGET_UPDATE_INTERVAL_TICKS = 10;
 const BRUTAL_UPDATE_INTERVAL_TICKS = 6;
@@ -90,6 +91,7 @@ export class CombatSquad implements Squad {
     private lastOrderTick = new Map<number, number>();
     private maneuverUntil = new Map<number, number>();
     private injuredReserveUntil = new Map<number, number>();
+    private lastPeelTick = new Map<number, number>();
     private captureTargetIds = new Map<number, number>();
     private marchHolding = new Set<number>();
     private desolatorTactics = new DesolatorTactics();
@@ -155,6 +157,7 @@ export class CombatSquad implements Squad {
                     this.lastOrderTick.delete(id);
                     this.maneuverUntil.delete(id);
                     this.injuredReserveUntil.delete(id);
+                    this.lastPeelTick.delete(id);
                     this.captureTargetIds.delete(id);
                 }
             }
@@ -268,10 +271,23 @@ export class CombatSquad implements Squad {
                         unit.hitPoints >= unit.maxHitPoints * 0.3 && tick >= (this.maneuverUntil.get(unit.id) ?? 0) &&
                         this.desolatorTactics.isSafeMove(unit, new Vector2(unit.tile.rx, unit.tile.ry))))
                     : undefined;
+                const ownShieldBunkers = brutal && game.getVisibleUnits
+                    ? game
+                          .getVisibleUnits(context.player.name, "self", (r) =>
+                              ["GAPILL", "NALASR", "TESLA", "ATESLA", "GTGCAN"].includes(r.name),
+                          )
+                          .map((id) => game.getUnitData(id))
+                          .filter((b): b is UnitData => !!b && !!b.tile && (b.hitPoints ?? 0) > 0)
+                    : [];
+                const disguisedMirages = brutal && centerOfMass
+                    ? getDisguisedMiragesNear(game, context.player.name, centerOfMass, ATTACK_SCAN_AREA + 10)
+                    : [];
+                const disguisedMirageIdSet = new Set(disguisedMirages.map((m) => m.id));
                 for (const { unit, hostiles, localHostiles } of observations) {
                     const reaction = infection?.get(unit.id);
                     const previous = this.lastOrderGiven[unit.id];
                     if (ownField && previous?.orderType === OrderType.ForceAttack &&
+                        !disguisedMirageIdSet.has(previous.targetId ?? -1) &&
                         (reaction?.orderType !== OrderType.ForceAttack || reaction.targetId !== previous.targetId)) {
                         // A cured or reassigned host is no longer a friendly attack target.
                         this.submitActionIfNew(actionBatcher, reaction ?? BatchableAction.noTarget(unit.id, OrderType.Stop), unit, tick);
@@ -301,13 +317,13 @@ export class CombatSquad implements Squad {
                             continue;
                         }
                     }
-                    // AttackMove may have acquired a target autonomously. Preserve its live firing sequence before retargeting.
-                    const crush = brutal && !unit.isFiring &&
+                    // Aggressive Infantry-Swarm Crush: allow crushing during cooldown/PrepareToFire while preserving active FireUp/Firing!
+                    const crush = brutal && !isMissileArtillery(unit) &&
                         ![AttackState.FireUp, AttackState.Firing].includes(unit.attackState as any)
                         ? getInfantryCrushPoint(unit, hostiles, game.mapApi, game) : null;
                     if (crush && tick >= (this.maneuverUntil.get(unit.id) ?? 0) && this.desolatorTactics.isSafeMove(unit, crush)) {
                         this.submitActionIfNew(actionBatcher, BatchableAction.toPoint(unit.id, OrderType.Move, crush), unit, tick);
-                        this.maneuverUntil.set(unit.id, tick + 36);
+                        this.maneuverUntil.set(unit.id, tick + 12);
                         continue;
                     }
                     const airEscape = brutal && this.protectAir && !unit.isFiring && ![AttackState.FireUp, AttackState.Firing].includes(unit.attackState as any)
@@ -349,6 +365,45 @@ export class CombatSquad implements Squad {
                         this.submitActionIfNew(actionBatcher, reaction, unit, tick);
                         continue;
                     }
+                    // 1.006 Anti-Bridge-Collapse Micro (`严禁坦克群停在可炸断木桥/高架桥上对轰被一炮炸桥全军淹死；立刻退回岸上实陆凹弧反架桥口!`):
+                    if (
+                        brutal &&
+                        unit.onBridge &&
+                        unit.canMove &&
+                        (unit.type as any) === ObjectType.Vehicle &&
+                        game.mapApi?.getTile &&
+                        localHostiles.some(
+                            (h) =>
+                                ["HTNK", "MTNK", "APOC", "V3", "GTGCAN", "TESLA", "ATESLA", "GGI", "DTRUCK"].includes(h.name) &&
+                                ownPoint.distanceTo(new Vector2(h.tile.rx, h.tile.ry)) <= 8.5,
+                        )
+                    ) {
+                        const homeBank = typeof this.defendArea === "object" && this.defendArea ? this.defendArea : ownPoint;
+                        let bestShore: Vector2 | null = null;
+                        let bestShoreScore = -Infinity;
+                        for (let dx = -6; dx <= 6; dx++) {
+                            for (let dy = -6; dy <= 6; dy++) {
+                                const distStep = Math.hypot(dx, dy);
+                                if (distStep < 2 || distStep > 6.5) continue;
+                                const tx = unit.tile.rx + dx;
+                                const ty = unit.tile.ry + dy;
+                                const t = game.mapApi.getTile(tx, ty);
+                                if (!t || game.mapApi.hasBridgeOnTile?.(t)) continue;
+                                if (game.mapApi.isPassableTile && !game.mapApi.isPassableTile(t, unit.rules.speedType, false, false)) continue;
+                                const cand = new Vector2(tx, ty);
+                                const sc = -cand.distanceTo(homeBank) * 2 - distStep;
+                                if (sc > bestShoreScore) {
+                                    bestShoreScore = sc;
+                                    bestShore = cand;
+                                }
+                            }
+                        }
+                        if (bestShore) {
+                            this.submitActionIfNew(actionBatcher, BatchableAction.toPoint(unit.id, OrderType.Move, bestShore), unit, tick);
+                            this.maneuverUntil.set(unit.id, tick + 18);
+                            continue;
+                        }
+                    }
                     const retreat = brutal ? getTacticalRetreatPoint(unit, hostiles, game.mapApi,
                         point => this.desolatorTactics.isSafeMove(unit, point), game) : null;
                     if (retreat) {
@@ -387,17 +442,110 @@ export class CombatSquad implements Squad {
                     const bestUnit = brutal
                         ? chooseTacticalTarget(unit, availableTargets, committedDamage, this.lastOrderGiven[unit.id]?.targetId, game)
                         : maxBy(hostiles.filter(target => getAttackWeight(unit, target) !== null), target => getAttackWeight(unit, target));
+
+                    // 1.006 Disguised Mirage Tank `OrderType.ForceAttack` (`AI规则 §1.2 #1 & §5.3`):
+                    if (
+                        brutal &&
+                        disguisedMirages.length > 0 &&
+                        !isMissileArtillery(unit) &&
+                        unit.primaryWeapon?.projectileRules?.isAntiGround
+                    ) {
+                        const wRange = unit.primaryWeapon.maxRange ?? 5;
+                        const wDmg = Math.max(40, (unit.primaryWeapon.rules?.damage ?? 65) * (unit.primaryWeapon.rules?.burst ?? 1));
+                        const nearMirage = disguisedMirages
+                            .filter((m) => {
+                                const dm = ownPoint.distanceTo(m.pos);
+                                if (dm > wRange + 4.5) return false;
+                                if ((committedDamage.get(m.id) ?? 0) >= 210) return false;
+                                if (!bestUnit) return true;
+                                const dBest = ownPoint.distanceTo(new Vector2(bestUnit.tile.rx, bestUnit.tile.ry));
+                                return dm + 1.5 < dBest;
+                            })
+                            .sort((a, b) => ownPoint.distanceTo(a.pos) - ownPoint.distanceTo(b.pos) || a.id - b.id)[0];
+
+                        if (nearMirage) {
+                            this.submitActionIfNew(
+                                actionBatcher,
+                                BatchableAction.toTargetId(unit.id, OrderType.ForceAttack, nearMirage.id),
+                                unit,
+                                tick,
+                            );
+                            if (ownPoint.distanceTo(nearMirage.pos) <= wRange + 2.5) {
+                                committedDamage.set(nearMirage.id, (committedDamage.get(nearMirage.id) ?? 0) + wDmg);
+                            }
+                            this.debugLastTarget = `MirageForce #${nearMirage.id}`;
+                            continue;
+                        }
+                    }
+
                     if (bestUnit) {
                         const weapon = getCombatWeapon(unit, bestUnit, brutal, game);
                         const targetLocation = new Vector2(bestUnit.tile.rx, bestUnit.tile.ry);
-                        if (brutal && weapon && ownPoint.distanceTo(targetLocation) > weapon.range &&
+                        const distToBest = ownPoint.distanceTo(targetLocation);
+                        if (brutal && weapon && distToBest > weapon.range &&
                             !this.desolatorTactics.isSafeMove(unit, targetLocation)) {
                             this.submitMovement(context, unit, targetLocation, tick);
                             continue;
                         }
+
+                        // Isolated French Grand Cannon `0–3` Minimum-Range Blind-Spot Dive (`AI规则 §4.4 & §5.5`):
+                        if (
+                            brutal &&
+                            bestUnit.name === "GTGCAN" &&
+                            ["MTNK", "HTNK", "APOC"].includes(unit.name) &&
+                            distToBest >= 3.0 &&
+                            distToBest <= 8.5 &&
+                            tick >= (this.maneuverUntil.get(unit.id) ?? 0)
+                        ) {
+                            const hasInterlockingCannon = hostiles.some(
+                                (other) =>
+                                    other.id !== bestUnit.id &&
+                                    other.name === "GTGCAN" &&
+                                    new Vector2(other.tile.rx, other.tile.ry).distanceTo(targetLocation) <= 15,
+                            );
+                            if (!hasInterlockingCannon) {
+                                const diveSlot = this.computeGrandCannonBlindSpotTile(game, unit, ownPoint, targetLocation);
+                                if (diveSlot) {
+                                    this.submitActionIfNew(actionBatcher, BatchableAction.toPoint(unit.id, OrderType.Move, diveSlot), unit, tick);
+                                    this.maneuverUntil.set(unit.id, tick + 18);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // Tank-Behind-Bunker Body-Block Formation (`被进攻时地堡在前面格挡吸伤害，坦克站在地堡后面安全输出!`):
+                        if (
+                            brutal &&
+                            weapon &&
+                            ownShieldBunkers.length > 0 &&
+                            (bestUnit.type as any) === ObjectType.Vehicle &&
+                            CORE_TANK_NAMES.has(unit.name) &&
+                            tick >= (this.maneuverUntil.get(unit.id) ?? 0)
+                        ) {
+                            const shieldSlot = this.computeBehindBunkerShieldSlot(
+                                game,
+                                unit,
+                                units.filter((u) => CORE_TANK_NAMES.has(u.name)),
+                                ownShieldBunkers,
+                                targetLocation,
+                                weapon.range,
+                            );
+                            if (shieldSlot && ownPoint.distanceTo(shieldSlot) > 1.2) {
+                                const canStepBehind =
+                                    distToBest > weapon.range ||
+                                    (weapon.weapon?.cooldownTicks ?? 0) > 8 ||
+                                    distToBest < shieldSlot.distanceTo(targetLocation) - 1.2;
+                                if (canStepBehind) {
+                                    this.submitActionIfNew(actionBatcher, BatchableAction.toPoint(unit.id, OrderType.Move, shieldSlot), unit, tick);
+                                    this.maneuverUntil.set(unit.id, tick + 18);
+                                    continue;
+                                }
+                            }
+                        }
+
                         // Keep tracking a fast Terror Drone until it jumps out of the world.
                         if (bestUnit.name !== "DRON" && spreadCenter && weapon && spreaders.includes(unit) &&
-                            ownPoint.distanceTo(targetLocation) > weapon.range + 0.5 &&
+                            distToBest > weapon.range + 0.5 &&
                             tick >= (this.maneuverUntil.get(unit.id) ?? 0)) {
                             const slot = this.spreadSlot(game, unit, spreaders, spreadCenter, targetLocation, weapon.range, weapon.weapon.minRange ?? 0);
                             if (slot && ownPoint.distanceTo(slot) > 1.5) {
@@ -408,7 +556,7 @@ export class CombatSquad implements Squad {
                         const action = manageAttackMicro(unit, bestUnit);
                         this.submitActionIfNew(actionBatcher, action, unit, tick);
                         if (brutal && action.orderType === OrderType.Attack && weapon?.damageKnown &&
-                            new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(new Vector2(bestUnit.tile.rx, bestUnit.tile.ry)) <= weapon.range) {
+                            distToBest <= weapon.range + 2.5) {
                             committedDamage.set(bestUnit.id, (committedDamage.get(bestUnit.id) ?? 0) + weapon.damage);
                         }
                         this.debugLastTarget = `Unit ${bestUnit.id.toString()}`;
@@ -584,7 +732,8 @@ export class CombatSquad implements Squad {
         const preferred = new Vector2(target.x - approach.x * depth - approach.y * spread,
             target.y - approach.y * depth + approach.x * spread);
         const { mapApi } = game;
-        const onBridge = Boolean(unit.onBridge);
+        if (unit.onBridge) return null;
+        const onBridge = false;
         const xs = [...new Set([Math.floor(preferred.x), Math.ceil(preferred.x)])];
         const ys = [...new Set([Math.floor(preferred.y), Math.ceil(preferred.y)])];
         const slots = xs.flatMap(x => ys.map(y => new Vector2(x, y)))
@@ -647,6 +796,76 @@ export class CombatSquad implements Squad {
             return ownPt;
         }
         return slot;
+    }
+
+    private computeBehindBunkerShieldSlot(
+        game: GameApi,
+        unit: UnitData,
+        tankPeers: UnitData[],
+        bunkers: UnitData[],
+        enemyTarget: Vector2,
+        weaponRange: number,
+    ): Vector2 | null {
+        const ownPt = new Vector2(unit.tile.rx, unit.tile.ry);
+        const shieldBunker = bunkers
+            .filter((b) => {
+                const bp = new Vector2(b.tile.rx, b.tile.ry);
+                const dEnemy = bp.distanceTo(enemyTarget);
+                const dOwn = bp.distanceTo(ownPt);
+                return dEnemy >= 1.2 && dEnemy <= weaponRange - 1.2 && dOwn <= 7.5;
+            })
+            .sort(
+                (a, b) =>
+                    new Vector2(a.tile.rx, a.tile.ry).distanceTo(enemyTarget) -
+                        new Vector2(b.tile.rx, b.tile.ry).distanceTo(enemyTarget) || a.id - b.id,
+            )[0];
+        if (!shieldBunker) return null;
+
+        const bp = new Vector2(shieldBunker.tile.rx, shieldBunker.tile.ry);
+        const awayFromEnemy = bp.clone().sub(enemyTarget);
+        const dBunkerEnemy = awayFromEnemy.length();
+        if (dBunkerEnemy < 0.5) return null;
+        awayFromEnemy.multiplyScalar(1 / dBunkerEnemy);
+
+        const maxBehind = Math.max(1.2, Math.min(2.4, weaponRange - 0.25 - dBunkerEnemy));
+        const nearTanks = tankPeers
+            .filter((u) => new Vector2(u.tile.rx, u.tile.ry).distanceTo(bp) <= 8)
+            .sort((a, b) => a.id - b.id);
+        const rank = Math.max(0, nearTanks.findIndex((u) => u.id === unit.id));
+        const lateral = (rank - (nearTanks.length - 1) / 2) * 1.8;
+
+        const slot = new Vector2(
+            Math.round(bp.x + awayFromEnemy.x * maxBehind - awayFromEnemy.y * lateral),
+            Math.round(bp.y + awayFromEnemy.y * maxBehind + awayFromEnemy.x * lateral),
+        );
+        if (slot.distanceTo(enemyTarget) > weaponRange) return null;
+        const tile = game.mapApi.getTile(slot.x, slot.y);
+        if (!tile || tile.z !== unit.tile.z || !game.mapApi.isPassableTile(tile, unit.rules.speedType, false, false)) {
+            return null;
+        }
+        return slot;
+    }
+
+    private computeGrandCannonBlindSpotTile(
+        game: GameApi,
+        unit: UnitData,
+        ownPoint: Vector2,
+        cannonPos: Vector2,
+    ): Vector2 | null {
+        const dir = ownPoint.clone().sub(cannonPos);
+        if (dir.length() < 0.5) dir.set(1, 0);
+        else dir.multiplyScalar(1 / dir.length());
+        for (const r of [1.8, 2.2]) {
+            for (const [vx, vy] of [[dir.x, dir.y], [-dir.y, dir.x], [dir.y, -dir.x]]) {
+                const pt = new Vector2(Math.round(cannonPos.x + vx * r), Math.round(cannonPos.y + vy * r));
+                if (pt.distanceTo(cannonPos) >= 2.9 || pt.distanceTo(cannonPos) < 1.2) continue;
+                const tile = game.mapApi.getTile(pt.x, pt.y);
+                if (tile && tile.z === unit.tile.z && game.mapApi.isPassableTile(tile, unit.rules.speedType, false, false)) {
+                    return pt;
+                }
+            }
+        }
+        return null;
     }
 
     private followTankEscort(context: MissionContext, unit: UnitData, units: UnitData[], target: Vector2, tick: number, preferCoreTanks: boolean) {

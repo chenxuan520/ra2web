@@ -64,18 +64,19 @@ export class EngineerMission extends Mission {
 
         if (this.state === EngineerMissionState.Preparing) {
             const composition: UnitComposition = {};
-            switch (playerData.country!.side) {
-                case SideType.Nod:
-                    composition["SENGINEER"] = 1;
-                    composition["DOG"] = Math.max(0, this.escortLevel - 1); // 0, 1, 2
-                    composition["HTNK"] = Math.max(0, this.escortLevel - 2); // 0, 0, 1
-                    break;
-                case SideType.GDI:
-                    composition["ENGINEER"] = 1;
-                    composition["ADOG"] = Math.max(0, this.escortLevel - 1); // 0, 1, 2
-                    composition["MTNK"] = Math.max(0, this.escortLevel - 2); // 0, 0, 1
-                    break;
-            }
+        const isBrutal = context.difficulty === "brutal";
+        switch (playerData.country!.side) {
+            case SideType.Nod:
+                composition["SENGINEER"] = 1;
+                composition["DOG"] = Math.max(0, Math.min(isBrutal ? 1 : 2, this.escortLevel - 1));
+                composition["HTNK"] = isBrutal ? 0 : Math.max(0, this.escortLevel - 2);
+                break;
+            case SideType.GDI:
+                composition["ENGINEER"] = 1;
+                composition["ADOG"] = Math.max(0, Math.min(isBrutal ? 1 : 2, this.escortLevel - 1));
+                composition["MTNK"] = isBrutal ? 0 : Math.max(0, this.escortLevel - 2);
+                break;
+        }
             const missingUnits = this.getMissingUnits(game, composition);
             if (missingUnits.length > 0) {
                 return requestUnitsWithSamePriority(
@@ -189,8 +190,13 @@ export class EngineerMissionFactory {
         const startLoc = playerData.startLocation;
         const sortedTargets = isBrutal && startLoc
             ? [...eligibleTechBuildings].sort((a, b) => {
-                  const ta = game.getGameObjectData(a)?.tile;
-                  const tb = game.getGameObjectData(b)?.tile;
+                  const oa = game.getGameObjectData(a);
+                  const ob = game.getGameObjectData(b);
+                  const cashA = (oa?.rules?.produceCashAmount ?? 0) > 0 ? 1 : 0;
+                  const cashB = (ob?.rules?.produceCashAmount ?? 0) > 0 ? 1 : 0;
+                  if (cashA !== cashB) return cashB - cashA;
+                  const ta = oa?.tile;
+                  const tb = ob?.tile;
                   const da = ta ? (ta.rx - startLoc.x) ** 2 + (ta.ry - startLoc.y) ** 2 : Infinity;
                   const db = tb ? (tb.rx - startLoc.x) ** 2 + (tb.ry - startLoc.y) ** 2 : Infinity;
                   return da - db || a - b;
@@ -209,16 +215,29 @@ export class EngineerMissionFactory {
             if (isBrutal) {
                 const targetObj = game.getGameObjectData(techBuildingId);
                 if (!targetObj?.tile) return;
+                const refineries = game.getVisibleUnits(playerData.name, "self", (r) => r.refinery).length;
                 const factories = game.getVisibleUnits(playerData.name, "self", (r) => r.weaponsFactory).length;
-                if (factories < 1 && startLoc && Math.hypot(targetObj.tile.rx - startLoc.x, targetObj.tile.ry - startLoc.y) > 26) {
+                const distFromHome = startLoc ? Math.hypot(targetObj.tile.rx - startLoc.x, targetObj.tile.ry - startLoc.y) : 0;
+                // Before War Factory #1 is built, only capture close oil derricks / outposts (<= 26 tiles); once WF #1 is up, contest up to 52 tiles!
+                if (factories < 1 && distFromHome > 26) {
                     return;
                 }
-                // Do not feed unescorted $500 engineers into an enemy-camped or high-threat oil derrick
+                if (targetObj.name === "CAOUTP" && distFromHome > 24 && (tick < 8400 || playerData.credits < 1500)) {
+                    return;
+                }
+                const isCashDerrick = (targetObj.rules?.produceCashAmount ?? 0) > 0;
+                if (!isCashDerrick && tick < 12000 && distFromHome > 44) {
+                    return;
+                }
+                if ((this.lostEngineerCounts[techBuildingId] ?? 0) >= 1 && tick < 9000) {
+                    return;
+                }
+                // Never feed $500 engineers into an enemy-camped or high-threat oil derrick!
                 const camped = enemyCombatants.some(
-                    (e) => Math.hypot(e.tile.rx - targetObj.tile.rx, e.tile.ry - targetObj.tile.ry) <= 13,
+                    (e) => Math.hypot(e.tile.rx - targetObj.tile.rx, e.tile.ry - targetObj.tile.ry) <= 14,
                 );
                 const fieldSample = sampleBattlefieldAt(game, playerData.name, targetObj.tile.rx, targetObj.tile.ry);
-                if ((camped || fieldSample.enemyThreat > 25) && (this.lostEngineerCounts[techBuildingId] ?? 0) === 0) {
+                if (camped || fieldSample.enemyThreat > 25) {
                     return;
                 }
             }

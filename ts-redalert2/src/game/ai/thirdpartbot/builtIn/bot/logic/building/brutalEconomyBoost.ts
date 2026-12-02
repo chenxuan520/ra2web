@@ -3,9 +3,13 @@ import { GameApi, ObjectType, PlayerData, QueueStatus, QueueType, TechnoRules, U
 import { countCoreTanks, readStrategicSituation } from "../../strategy/nationalComposition";
 import { isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { getKnownEnemyBuildings, updateEnemyIntel } from "../common/enemyIntel";
-import { getVisibleResourcePatches } from "./baseStretchPlacement";
+import { getBrutalRefineryPlacement, getVisibleResourcePatches } from "./baseStretchPlacement";
+import { getDefaultPlacementLocation } from "./buildingRules";
+import { isDemandManagedPowerPlant } from "./powerPlant";
+import { Vector2 } from "../../../game-api";
 import { evaluateDefenseMatrixPriority, getRequiredMatrixPowerBuffer } from "../common/utilityEngine";
 import { hasActiveParasiteEmergency } from "../common/parasiteCure";
+import { evaluateOpponentDoctrine } from "../common/opponentDoctrine";
 
 const OPENING_BASE_BUILDINGS = new Set(["GAPOWR", "NAPOWR", "GAPILE", "NAHAND"]);
 
@@ -36,17 +40,18 @@ export function getProactivePowerPriority(
         return undefined;
     }
     if (!player.power) return undefined;
+    const s = readStrategicSituation(game, player);
     if (rules.name === "NANRCT") {
-        const s = readStrategicSituation(game, player);
-        if (!(s.own.NAMISL > 0 || s.own.NAIRON > 0)) return 0;
+        if ((s.own.NANRCT ?? 0) >= 1) return 0;
+        if (!((s.own.NATECH ?? 0) > 0 && s.enemy.aircraft < 3) && !(s.own.NAMISL > 0 || s.own.NAIRON > 0)) {
+            return 0;
+        }
     }
-    if (player.power.total < player.power.drain) return 100;
+    const freePower = player.power.total - player.power.drain;
+    if (player.power.isLowPower || freePower < 0) return 100;
     const requiredBuffer = getRequiredMatrixPowerBuffer(game, player);
-    if (requiredBuffer > 20 && refineries >= 2 && factories >= 1 && player.credits >= 950 && player.power.total - player.power.drain < requiredBuffer) {
+    if (requiredBuffer > 20 && refineries >= 2 && factories >= 1 && player.credits >= 950 && freePower < requiredBuffer) {
         return 58;
-    }
-    if (refineries >= 2 && factories >= 1 && player.power.total - player.power.drain <= 10) {
-        return 64;
     }
     return undefined;
 }
@@ -132,8 +137,8 @@ export function computeVisibleSafeResourcePool(game: GameApi, playerData: Player
     const mapSize = game.mapApi?.getRealMapSize?.() ?? { width: 90, height: 90 };
     const isLargeMap = Math.max(mapSize.width, mapSize.height) >= 92;
     const maxCap = isLargeMap ? 10 : 7;
-    const rawTarget = 3 + Math.floor(totalSafeValue / 2500);
-    const targetMiners = Math.max(3, Math.min(maxCap, rawTarget));
+    const rawTarget = totalSafeValue <= 0 ? 2 : Math.max(4, 2 + Math.floor(totalSafeValue / 2200));
+    const targetMiners = Math.max(2, Math.min(maxCap, rawTarget));
     byPlayer.set(playerData.name, { tick, totalSafeValue, targetMiners });
     return { totalSafeValue, targetMiners };
 }
@@ -146,6 +151,56 @@ export function computeVisibleSafeResourcePool(game: GameApi, playerData: Player
  * - Recovering from <= 2 miners with rich floating cash, OR
  * - Multiple War Factories (`>= 2`) already exist with high tank mass (`core >= 7`) and rich bank float!
  */
+export function shouldReadyUrgentSecondFactory(
+    miners: number,
+    armor: number,
+    credits: number,
+    incomePerTick: number,
+    investmentWindow: number,
+    factoryCost: number,
+): boolean {
+    return (
+        (miners >= 4 && (armor >= 2 || credits >= 1500) && (incomePerTick * investmentWindow >= factoryCost * 0.25 || credits >= 1500)) ||
+        (miners >= 3 && credits >= 2200)
+    );
+}
+
+export function shouldStreamEssentialThirdMiner(
+    game: GameApi,
+    playerData: PlayerData,
+    refineries: number,
+    factories: number,
+    harvesters: number,
+    core: number,
+    holding: boolean,
+    hasHomeThreat: boolean,
+): boolean {
+    if (!isSovietCountry(playerData.country?.name)) return false;
+    if (
+        game.getCurrentTick() < 6400 ||
+        harvesters !== 2 ||
+        refineries < 2 ||
+        factories < 1 ||
+        core < 5 ||
+        holding ||
+        hasHomeThreat ||
+        playerData.power?.isLowPower
+    ) {
+        return false;
+    }
+    // Only stream 3rd War Miner inside the Soviet-vs-Soviet mirror reserve window (`never delay Rhino rush vs Allied!`);
+    if (!game.getPlayers) return false;
+    const knownBuildings = getKnownEnemyBuildings(game, playerData.name);
+    const sawAllied =
+        knownBuildings.some((b) => b.name.startsWith("GA") || b.name === "AMRADR") ||
+        game.getVisibleUnits(playerData.name, "enemy", (r) => r.name === "MTNK" || r.name === "CMIN" || r.name.startsWith("GA")).length > 0;
+    if (sawAllied) return false;
+    const sawSoviet =
+        knownBuildings.some((b) => b.name.startsWith("NA")) ||
+        game.getVisibleUnits(playerData.name, "enemy", (r) => r.name === "HTNK" || r.name === "HARV" || r.name === "DOG" || r.name.startsWith("NA")).length > 0;
+    return sawSoviet;
+}
+
 export function getHighScalingMinerPriority(
     game: GameApi,
     playerData: PlayerData,
@@ -154,26 +209,44 @@ export function getHighScalingMinerPriority(
     core: number,
     baseUnderSiege: boolean,
     hasOreFields: boolean,
+    committed = false,
 ): number {
     if (baseUnderSiege || !hasOreFields) return 0;
     const passiveBoom = game.getCurrentTick() >= 3000 && core >= 2 && isConfirmedPassiveOpponent(game, playerData);
     const factories = game.getVisibleUnits(playerData.name, "self", (r) => r.weaponsFactory).length;
-    const { targetMiners } = computeVisibleSafeResourcePool(game, playerData);
+    const { totalSafeValue, targetMiners } = computeVisibleSafeResourcePool(game, playerData);
+    const effectiveCap = passiveBoom && totalSafeValue > 0 ? Math.max(targetMiners, 6) : targetMiners;
+    if (miners >= effectiveCap) return 0;
 
-    if (passiveBoom && miners < targetMiners) {
+    // Hysteresis / Committed Lock (`杜绝扣款跌破启动线导致反复取消矿车震荡!`):
+    if (committed && refineries >= 2) {
+        return 78;
+    }
+
+    if (passiveBoom) {
         if (miners <= 5 && refineries >= 2) return 90 - miners * 2;
         if (miners <= 8 && refineries >= 2) return 76;
     }
 
-    // Break bank-float deadlock when a harvester was lost while core < 4!
-    if (miners === 2 && refineries >= 2 && playerData.credits >= 1800) return 82;
+    // Unlock 3rd miner smoothly once we hold a clear tank lead (`core >= 5 && core >= enemyTanks + 2`), or on bank overflow!
+    const visEnemyTanks = game.getVisibleUnits(
+        playerData.name,
+        "enemy",
+        (r) => r.type === ObjectType.Vehicle && r.isSelectableCombatant && !r.harvester,
+    ).length;
+    if (
+        miners === 2 &&
+        refineries >= 2 &&
+        (playerData.credits >= 1800 || (core >= 5 && core >= visEnemyTanks + 2 && playerData.credits >= 900))
+    ) {
+        return 82;
+    }
 
-    // When 2+ War Factories (`1.25x-1.95x` speed) are online and tank line is dominant + bank is overflowing, allow supplementing!
+    // When 2+ War Factories (`1.25x-2.44x` speed) are online and tank line is dominant + bank is overflowing, allow supplementing!
     if (
         factories >= 2 &&
         refineries >= 2 &&
         miners >= 3 &&
-        miners < targetMiners &&
         core >= 8 &&
         playerData.credits >= 2200
     ) {
@@ -207,28 +280,21 @@ export function canStreamStructureQueue(
         ((unitRules.name === "GADEPT" || unitRules.name === "NADEPT") && hasActiveParasiteEmergency(game, playerData.name))
     ) {
         if (s.harvesters < 1) return false;
-        if (unitRules.weaponsFactory && factories === 1) return myCredits >= 800;
-        if (unitRules.refinery && refineries >= 2) return myCredits >= 750;
-        return myCredits >= 400;
+        if (unitRules.weaponsFactory && factories === 1) return myCredits >= 600;
+        if (unitRules.refinery && refineries >= 2) return myCredits >= 300;
+        return myCredits >= 350;
     }
 
     if (s.harvesters < 2) return false;
 
-    // 2. Steady-State Liquidity Guard (`非产钱大件需账面保有 ~$1,600+ 才启动，防止把流动资金抽干到 $0`):
     const core = countCoreTanks(s);
     if (game.getCurrentTick() >= 5400 && core >= 4) {
-        return myCredits >= Math.max(liquidityFloor, 1550);
+        return myCredits >= Math.max(liquidityFloor, 1450);
     }
 
-    return myCredits >= 1000;
+    return myCredits >= 950;
 }
 
-/**
- * Income-Matched Multi-Factory Scaling (`MultipleFactory = 0.8` -> `1 / 0.8^(n-1)` throughput!):
- * Preserves V6's safe mid-game liquidity floor for WF #2 (`economyPlan.ts` already builds WF #2 at prio 35
- * when 3 miners + 5 tanks exist), while unlocking WF #3 (`1.56x`), WF #4 (`1.95x`), and WF #5 (`2.44x`)
- * once harvester income and bank liquidity safely support them without starving frontline tank production!
- */
 export function getLateWarFloatingFactoryPriority(
     game: GameApi,
     factories: number,
@@ -237,22 +303,26 @@ export function getLateWarFloatingFactoryPriority(
     credits: number,
 ): number | undefined {
     const tick = game.getCurrentTick();
-    // Anti-Overflow Drain (`>$2,600 自动提速扩重工泄洪，防止钱太多花不出去！`) + Liquidity-Guarded Scaling:
-    if (factories === 1 && refineries >= 2 && harvesters >= 2 && credits >= 2300 && tick >= 6300) {
-        return 64;
+    if (factories === 1 && refineries >= 2) {
+        if (
+            (tick >= 4500 && harvesters >= 3 && credits >= 950) ||
+            (tick >= 6000 && harvesters >= 2 && credits >= 1950)
+        ) {
+            return 68;
+        }
     }
-    if (factories === 2 && refineries >= 2 && tick >= 8700) {
-        if ((harvesters >= 5 && credits >= 1900) || (harvesters >= 3 && credits >= 2600)) {
+    if (factories === 2 && refineries >= 2 && tick >= 6300) {
+        if ((harvesters >= 5 && credits >= 1250) || (harvesters >= 4 && credits >= 1950) || (harvesters >= 3 && credits >= 2500)) {
             return 54;
         }
     }
-    if (factories === 3 && refineries >= 2 && tick >= 9600) {
-        if ((harvesters >= 6 && credits >= 2000) || (harvesters >= 4 && credits >= 2800)) {
+    if (factories === 3 && refineries >= 2 && tick >= 8100) {
+        if ((harvesters >= 6 && credits >= 1650) || (harvesters >= 4 && credits >= 2600)) {
             return 52;
         }
     }
-    if (factories === 4 && refineries >= 2 && tick >= 11400) {
-        if ((harvesters >= 8 && credits >= 2300) || credits >= 3300) {
+    if (factories === 4 && refineries >= 2 && tick >= 9900) {
+        if ((harvesters >= 8 && credits >= 2050) || credits >= 3100) {
             return 50;
         }
     }
@@ -264,37 +334,40 @@ export function getAlliedGiSupportRequest(
     game: GameApi,
     playerData: PlayerData,
     availableInfantry: TechnoRules[],
+    committed = false,
 ): { name: string; priority: number } | undefined {
-    if (isSovietCountry(playerData.country?.name) || game.getCurrentTick() < 4800 ||
-        !availableInfantry.some(r => r.name === "E1")) return undefined;
+    if (isSovietCountry(playerData.country?.name) || !availableInfantry.some(r => r.name === "E1")) return undefined;
 
     const s = readStrategicSituation(game, playerData);
     if (isConfirmedPassiveOpponent(game, playerData)) return undefined;
-    const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
     const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
-    const core = countCoreTanks(s);
     const ownedGi = s.own.E1 ?? 0;
-    // First 3 screening GIs unlock at $500; 4th..10th GIs respect ~$1,600 steady-state liquidity band!
+
+    const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
+
+    // Emergency Anti-Infantry Flood Response (`敌方暴兵海 >= 8 时，不伤双矿前提下兵营立即出部署美国大兵机枪扫射!`):
+    if (s.enemy.infantry >= 8 && factories >= 1 && (refineries >= 2 || s.credits >= 2400) && ownedGi < 5 && (committed || s.credits >= 450)) {
+        return { name: "E1", priority: 68 };
+    }
+
+    if (game.getCurrentTick() < 4800) return undefined;
+    const core = countCoreTanks(s);
+    const maxCap = s.credits >= 2800 ? 10 : 7;
+    const cap = Math.max(5, Math.min(maxCap, Math.round(core * 0.7)));
+    if (committed && ownedGi < cap && factories >= 1) {
+        return { name: "E1", priority: 64 };
+    }
     const minCash = ownedGi < 3 || s.enemy.infantry >= 5 ? 500 : 1600;
     if (factories < 1 || refineries < 2 || s.harvesters < 2 || core < 3 || s.credits < minCash) {
         return undefined;
     }
 
-    const maxCap = s.credits >= 2800 ? 10 : 7;
-    const cap = Math.max(5, Math.min(maxCap, Math.round(core * 0.7)));
     if (ownedGi < cap) {
         return { name: "E1", priority: s.credits >= 2800 ? 66 : 62 };
     }
     return undefined;
 }
 
-/**
- * Soviet Pure-Rhino Tech Discipline & Safe Funded Allied Radar Unlock:
- * - Prevents duplicate Repair Depots (`NADEPT`/`GADEPT` > 1 wasted $1600+ and caused low-power slowdowns!).
- * - Defers `NATECH` ($2000) unless overflowing with >= $3200 cash so Soviets pump uninterrupted `HTNK` Rhino Flood!
- * - Unlocks Allied `AMRADR`/`GAAIRC` once safely funded (`tick >= 7200, harvesters >= 3, armor >= 5, credits >= 1100`)
- *   so short-map early tank clashes are never starved!
- */
 export function getBrutalMidLateRadarPriority(
     game: GameApi,
     player: PlayerData,
@@ -309,7 +382,6 @@ export function getBrutalMidLateRadarPriority(
 ): number | undefined {
     if (ruleName === "GADEPT" || ruleName === "NADEPT") {
         if (count >= 1) return 0;
-        // Emergency Service Depot (`$800`) when a friendly War Miner or Tank is internally spider-infested!
         if (
             !player.power?.isLowPower &&
             factories >= 1 &&
@@ -321,20 +393,65 @@ export function getBrutalMidLateRadarPriority(
         }
         return undefined;
     }
+
+    const doc = game.getPlayers ? evaluateOpponentDoctrine(game, player.name) : undefined;
+    const vsTurtle = doc?.doctrine === "siege_tech_vs_turtle";
+    const rushingGreed = doc?.doctrine === "rush_punish_greed";
+
     if (ruleName === "NATECH") {
         if (count > 0) return 0;
-        if (!committed && credits < 3200) return 0;
+        if (rushingGreed && armor < 8 && !committed) return 0;
+        if (
+            !player.power?.isLowPower &&
+            refineries >= 2 &&
+            factories >= 1 &&
+            ((vsTurtle && harvesters >= 3 && armor >= 5 && (committed || credits >= 1450)) ||
+                (harvesters >= 4 && factories >= 2 && armor >= 12 && (committed || credits >= 2800)))
+        ) {
+            return committed ? 56 : vsTurtle ? 49 : 46;
+        }
+        if (!committed && credits < 3500) return 0;
         return undefined;
     }
+    if (ruleName === "NAIRON" || ruleName === "GACHRO") {
+        if (count > 0) return 0;
+        if (committed) return 64;
+        if (player.power?.isLowPower || refineries < 2 || factories < 1) return 0;
+        // 1. Tactical Siege Breaker vs Fortified Turtle (`巨炮/光棱塔/磁暴阵 -> 优先出铁幕/超时空硬破阵!`)
+        if (vsTurtle && harvesters >= 3 && armor >= 5 && credits >= 1250) {
+            return 58;
+        }
+        // 2. Mid-Late Armored Finisher (`高科已出 + 4牛7坦以上 -> 出 $2,500 铁幕/超时空终结战局!`)
+        if (harvesters >= 4 && armor >= 7 && credits >= 1650) {
+            return 52;
+        }
+        return undefined;
+    }
+
     const country = player.country?.name ?? "";
     const tick = game.getCurrentTick();
-    // Fast 2-Refinery French Airforce Command (`GAAIRC`) & Korean Black Eagle (`BEAG`) national tech unlocks!
-    // Priority 46 (< 50) guarantees Refinery #2 ALWAYS finishes first so France never starves on 1 refinery!
+
+    // Allied Ore Purifier (`GAOREP`, +25% permanent ore yield on >=5 Chrono Miners & rich maps — PDF §2.2):
+    if (ruleName === "GAOREP") {
+        if (count > 0) return 0;
+        if (committed) return 46;
+        if (player.power?.isLowPower || rushingGreed || refineries < 2 || factories < 2 || harvesters < 5 || armor < 7) {
+            return 0;
+        }
+        const freePower = (player.power?.total ?? 0) - (player.power?.drain ?? 0);
+        if (freePower < 210 && credits < 2900) return 0;
+        const { totalSafeValue } = computeVisibleSafeResourcePool(game, player);
+        if (totalSafeValue >= 11000 && credits >= 2200) {
+            return 44;
+        }
+        return 0;
+    }
+
     if (ruleName === "GAAIRC" && country === "French") {
         if (count > 0) return 0;
         if (
             !player.power?.isLowPower &&
-            tick >= 4800 &&
+            tick >= 4500 &&
             refineries >= 2 &&
             factories >= 1 &&
             harvesters >= 2 &&
@@ -348,7 +465,7 @@ export function getBrutalMidLateRadarPriority(
         if (count > 0) return 0;
         if (
             !player.power?.isLowPower &&
-            tick >= 4800 &&
+            tick >= 4500 &&
             refineries >= 2 &&
             factories >= 1 &&
             harvesters >= 2 &&
@@ -358,49 +475,47 @@ export function getBrutalMidLateRadarPriority(
             return committed ? 46 : 42;
         }
     }
-    // Iraqi National Specialty Unlock (`Arabs` -> `NARADR` Soviet Radar unlocks `DESO` Desolator!):
-    // Previously `NARADR` sat at priority 18/24 and rarely completed; unlock cleanly once 3 miners & 4 Rhinos stabilize!
-    if (ruleName === "NARADR" && country === "Arabs") {
+    if (ruleName === "NARADR" && (country === "Arabs" || vsTurtle)) {
         if (count > 0) return 0;
         if (
             !player.power?.isLowPower &&
-            tick >= 5100 &&
+            tick >= (vsTurtle ? 4200 : 5100) &&
             refineries >= 2 &&
             factories >= 1 &&
             harvesters >= 2 &&
-            armor >= 4 &&
-            (committed || credits >= 950)
+            armor >= (vsTurtle ? 3 : 4) &&
+            (committed || credits >= (vsTurtle ? 700 : 950))
         ) {
-            return committed ? 50 : 45;
+            return committed ? 52 : vsTurtle ? 49 : 45;
         }
     }
-    // Smooth Allied Radar + Battle Lab (`GATECH` -> Prism/Mirage!) unlock once Dual War Factory + 3+ Chrono Miners exist
-    // so Refinery-Sell Chrono Miner booming NEVER starves Allied T3 Prism Tank tech!
     const isAllied = !isSovietCountry(country);
     if (isAllied && (ruleName === "AMRADR" || ruleName === "GAAIRC") && count === 0) {
+        if (rushingGreed && armor < 5 && !committed) return 0;
         if (
             !player.power?.isLowPower &&
-            tick >= 6600 &&
+            tick >= (vsTurtle ? 3900 : 6600) &&
             refineries >= 2 &&
-            factories >= 2 &&
-            harvesters >= 3 &&
-            armor >= 4 &&
-            (committed || credits >= 600)
+            factories >= 1 &&
+            harvesters >= (vsTurtle ? 2 : 3) &&
+            armor >= (vsTurtle ? 3 : 5) &&
+            (committed || credits >= (vsTurtle ? 600 : 1050))
         ) {
-            return committed ? 50 : 44;
+            return committed ? 52 : 45;
         }
     }
     if (isAllied && ruleName === "GATECH" && count === 0) {
+        if (rushingGreed && armor < 6 && !committed) return 0;
         if (
             !player.power?.isLowPower &&
-            tick >= 7200 &&
+            tick >= (vsTurtle ? 4500 : 5700) &&
             refineries >= 2 &&
-            factories >= 2 &&
+            factories >= 1 &&
             harvesters >= 3 &&
             armor >= 4 &&
-            (committed || credits >= 800)
+            (committed || credits >= 850)
         ) {
-            return committed ? 52 : 46;
+            return committed ? 54 : 48;
         }
     }
     if (ruleName === "GTGCAN" && country === "French") {
@@ -477,7 +592,7 @@ export function getBrutalThirdRefineryBoost(
     // Strictly obeys THREE pro competitive invariants:
     //   (a) Never double-queue a Refinery while `QueueType.Vehicles` is already building a Harvester (`prevents $3400 cash freeze!`);
     //   (b) Wait until `tick >= 7800` & `harvesters >= 3` & (`factories >= 2` or `credits >= 2000`) so the critical 1-factory tank clash is never starved;
-    //   (c) Require `credits >= 1200` liquidity buffer so War Factories NEVER stall at $0 while ConYard builds the Refinery!
+    //   (c) Require `credits >= 950..1150` liquidity buffer so War Factories NEVER stall at $0 while ConYard builds the Refinery!
     if (
         player &&
         refineries >= 2 &&
@@ -505,25 +620,19 @@ export function getBrutalThirdRefineryBoost(
             ).length;
             const visEnemyMiners = game.getVisibleUnits(player.name, "enemy", (r) => r.harvester).length;
             const visEnemyFactories = game.getVisibleUnits(player.name, "enemy", (r) => r.weaponsFactory).length;
-            // Opponent 2-Factory Low-Miner All-In Guard (`RA2 1.006 Report` Counterplay): hold extra boom until +2 tank margin!
             const enemyLowEcoAllIn = visEnemyFactories >= 2 && visEnemyMiners > 0 && visEnemyMiners <= 2 && tick < 9600;
             const requiredArmorMargin = enemyLowEcoAllIn ? visibleEnemyTanks + 2 : visibleEnemyTanks;
-            // Gate 1 (Survival Gate): home is safe and our tank force (`>= 6`) meets enemy armor margin!
             const survivalGate = !underSiege && armor >= 6 && armor >= requiredArmorMargin;
             if (survivalGate) {
                 const { totalSafeValue, targetMiners } = computeVisibleSafeResourcePool(game, player);
-                // Opponent `+1 Miner Catch-Up`: if opponent already fielded more visible miners, lower cash buffer by $200!
                 const behindOpponentEco = visEnemyMiners >= harvesters + 1;
                 const baseCashThreshold = harvesters <= 4 ? 950 : 1150;
                 const cashThreshold = behindOpponentEco ? baseCashThreshold - 200 : baseCashThreshold;
-                // Gate 2 (Marginal NPV Gate): remaining map ore supports more harvesters without starving War Factories!
                 if (harvesters < targetMiners && totalSafeValue >= 2800 && credits >= cashThreshold) {
                     const soviet = isSovietCountry(player.country?.name);
                     if (!soviet) {
                         const hasBattleLab =
                             game.getVisibleUnits(player.name, "self", (r) => r.name === "GATECH").length > 0;
-                        // Before Battle Lab (`GATECH` Prism Tanks!), cap Allied at 4 Chrono Miners (`prio 22 < AMRADR 24 / GATECH 30`);
-                        // Once `GATECH` is online, unleash full 5..10 Chrono Miner booming at prio 42!
                         if (!hasBattleLab && harvesters >= 4) return 22;
                         return 42;
                     }
@@ -609,6 +718,7 @@ export function getAlliedRocketeerSupportRequest(
     game: GameApi,
     playerData: PlayerData,
     availableInfantry: TechnoRules[],
+    committed = false,
 ): { name: string; priority: number } | undefined {
     if (isSovietCountry(playerData.country?.name)) return undefined;
     if (!availableInfantry.some((r) => r.name === "JUMPJET")) return undefined;
@@ -616,9 +726,6 @@ export function getAlliedRocketeerSupportRequest(
     const s = readStrategicSituation(game, playerData);
     if (isConfirmedPassiveOpponent(game, playerData)) return undefined;
     const basicTanks = (s.own.MTNK ?? 0) + (s.own.SREF ?? 0) + (s.own.MGTK ?? 0);
-    // Respect ~$1,650 steady-state liquidity band so $600 Rocketeers never cause $0 War Factory stalls!
-    if (s.harvesters < 3 || basicTanks < 4 || s.credits < 1650) return undefined;
-
     const enemyFlak = game.getVisibleUnits(
         playerData.name,
         "enemy",
@@ -628,6 +735,11 @@ export function getAlliedRocketeerSupportRequest(
 
     const maxRocketeers = s.credits >= 2800 ? 6 : 4;
     const cap = Math.max(2, Math.min(maxRocketeers, Math.floor(basicTanks * 0.45)));
+    if (committed && (s.own.JUMPJET ?? 0) < cap) {
+        return { name: "JUMPJET", priority: 70 };
+    }
+    if (s.harvesters < 3 || basicTanks < 4 || s.credits < 1650) return undefined;
+
     if ((s.own.JUMPJET ?? 0) < cap) {
         return { name: "JUMPJET", priority: s.credits >= 2800 ? 72 : 68 };
     }
@@ -638,35 +750,76 @@ export function getTechHeavyVehicleRequest(
     game: GameApi,
     playerData: PlayerData,
     availableVehicles: TechnoRules[],
+    activeVehicleName?: string,
 ): { name: string; priority: number } | undefined {
     const s = readStrategicSituation(game, playerData);
-    if (s.harvesters < 3) return undefined;
+    if (s.harvesters < 2) return undefined;
     if (isConfirmedPassiveOpponent(game, playerData)) return undefined;
     const basicTanks = (s.own.MTNK ?? 0) + (s.own.HTNK ?? 0);
-    if (basicTanks < 5 && s.credits < 1600) return undefined;
+    const ownedMirages = s.own.MGTK ?? 0;
+    const ownedPrisms = s.own.SREF ?? 0;
+
+    if (activeVehicleName && ["MGTK", "SREF", "HTK", "APOC"].includes(activeVehicleName)) {
+        const capCheck =
+            activeVehicleName === "MGTK"
+                ? ownedMirages < 4
+                : activeVehicleName === "SREF"
+                  ? ownedPrisms < 8
+                  : activeVehicleName === "HTK"
+                    ? (s.own.HTK ?? 0) < 4
+                    : (s.own.APOC ?? 0) < 4;
+        if (capCheck) {
+            return { name: activeVehicleName, priority: 82 };
+        }
+    }
+
+    if (s.harvesters < 3 && s.credits < 1400) return undefined;
+    if (basicTanks < 4 && s.credits < 1600) return undefined;
 
     const availSet = new Set(availableVehicles.map((v) => v.name));
     const rememberedBuildings = game.getPlayers ? getKnownEnemyBuildings(game, playerData.name) : [];
+    const doc = game.getPlayers ? evaluateOpponentDoctrine(game, playerData.name) : undefined;
     const hasHeavyEnemyTowers =
+        doc?.doctrine === "siege_tech_vs_turtle" ||
         s.enemy.defences >= 2 ||
         rememberedBuildings.some((b) => ["GTGCAN", "TESLA", "ATESLA"].includes(b.name)) ||
         rememberedBuildings.filter((b) => b.isArmedDefense).length >= 2;
 
     const lateWar = game.getCurrentTick() >= 12000 && s.harvesters >= 4;
     const richDrain = s.credits >= 2800;
-    // Allied T3 (`SREF` Prism Tank, `MGTK` Mirage Tank) proportional combined-arms + overflow cash drain:
-    if (availSet.has("SREF") && (s.own.SREF ?? 0) < (richDrain ? 8 : lateWar ? 7 : hasHeavyEnemyTowers ? 6 : 5)) {
-        return { name: "SREF", priority: hasHeavyEnemyTowers ? 82 : 78 };
+    const mirageCap = richDrain || lateWar ? 4 : 3;
+    const prismCap = richDrain ? 8 : lateWar ? 7 : hasHeavyEnemyTowers ? 6 : 4;
+
+    if (!isSovietCountry(playerData.country?.name)) {
+        if (hasHeavyEnemyTowers) {
+            if (availSet.has("MGTK") && ownedMirages < 2 && s.enemy.vehicles >= 3 && basicTanks >= 3) {
+                return { name: "MGTK", priority: 83 };
+            }
+            if (availSet.has("SREF") && ownedPrisms < prismCap) {
+                return { name: "SREF", priority: 84 };
+            }
+            if (availSet.has("MGTK") && ownedMirages < mirageCap && basicTanks >= 4) {
+                return { name: "MGTK", priority: 78 };
+            }
+        } else {
+            const firstMirageTarget = s.enemy.vehicles >= 2 ? 3 : 2;
+            if (availSet.has("MGTK") && ownedMirages < Math.min(mirageCap, firstMirageTarget) && basicTanks >= 3) {
+                return { name: "MGTK", priority: 82 };
+            }
+            if (availSet.has("SREF") && ownedPrisms < prismCap && (ownedMirages >= 2 || !availSet.has("MGTK"))) {
+                return { name: "SREF", priority: 78 };
+            }
+            if (availSet.has("MGTK") && ownedMirages < mirageCap && basicTanks >= 4) {
+                return { name: "MGTK", priority: 76 };
+            }
+        }
     }
-    if (availSet.has("MGTK") && (s.own.MGTK ?? 0) < (richDrain ? 5 : lateWar ? 4 : 3) && basicTanks >= 5) {
-        return { name: "MGTK", priority: 74 };
-    }
-    // Soviet proportional Flak Track (`HTK`) combined-arms screen (`~1:6` with Rhinos when >= $2,300) + `APOC` overflow drain:
+
     if (isSovietCountry(playerData.country?.name)) {
         if (
             availSet.has("HTK") &&
-            basicTanks >= 8 &&
-            s.credits >= 2300 &&
+            basicTanks >= 7 &&
+            s.credits >= 2100 &&
             (s.own.HTK ?? 0) < Math.min(3, Math.floor(basicTanks / 5))
         ) {
             return { name: "HTK", priority: 74 };
@@ -676,6 +829,34 @@ export function getTechHeavyVehicleRequest(
         }
     }
     return undefined;
+}
+
+export function manageSmartBuildingRepairs(
+    game: GameApi,
+    playerData: PlayerData,
+    productionApi: { getQueueData(q: QueueType): { status: QueueStatus; items: any[] } },
+    actionsApi: { toggleRepairWrench(id: number): void },
+): void {
+    if (playerData.credits <= 0) return;
+    const vehQ = productionApi.getQueueData(QueueType.Vehicles);
+    const tightCombatCash =
+        playerData.credits < 280 &&
+        (vehQ.status === QueueStatus.Active || vehQ.status === QueueStatus.OnHold);
+
+    const repairableIds = game.getVisibleUnits(playerData.name, "self", (r) => r.repairable);
+    for (const unitId of repairableIds) {
+        const unit = game.getUnitData(unitId);
+        if (!unit || !unit.hitPoints || !unit.maxHitPoints || unit.hasWrenchRepair) continue;
+        if (unit.hitPoints >= unit.maxHitPoints) continue;
+
+        const isPowerPlant = (unit.rules?.power ?? 0) > 0;
+        const isCoreSurvival =
+            isPowerPlant ||
+            Boolean(unit.rules?.constructionYard || unit.rules?.weaponsFactory || unit.rules?.refinery) ||
+            ["GTGCAN", "TESLA", "ATESLA"].includes(unit.name);
+        if (tightCombatCash && !isCoreSurvival) continue;
+        actionsApi.toggleRepairWrench(unitId);
+    }
 }
 
 const CASH_BAND_UNITS = new Map<QueueType, { names: Set<string>; priorityCutoff: number }>([
@@ -727,4 +908,337 @@ export function applyOperatingCashBandToRequests(
             if (req && req.priority < band.priorityCutoff) requests.delete(name);
         }
     }
+}
+
+export function shouldHoldBootstrapTankForDevelopment(
+    game: GameApi,
+    playerData: PlayerData,
+    intent: string,
+    hasHomeThreat: boolean,
+    incomePerTick: number,
+    structuresIdle: boolean,
+    development: string | undefined,
+    tankCost: number | undefined,
+): boolean {
+    const tick = game.getCurrentTick();
+    if ((intent !== "develop" && intent !== "press") || hasHomeThreat || playerData.power?.isLowPower || incomePerTick <= 0) {
+        return false;
+    }
+    const s = readStrategicSituation(game, playerData);
+    const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
+    if (intent === "press" && refineries >= 2) {
+        return false;
+    }
+    const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
+    const core = countCoreTanks(s);
+
+    // French Grand Cannon (`GTGCAN`) Bootstrap: once Airforce Command (`GAAIRC`) is ready and 4+ Grizzlies screen home,
+    // save cash so `GAPOWR #2` + `GTGCAN #1` (15-tile range) come online before Soviet's mid-game Rhino push!
+    if (
+        playerData.country?.name === "French" &&
+        tick >= 5800 &&
+        factories >= 1 &&
+        refineries >= 2 &&
+        (s.own.GAAIRC ?? 0) >= 1 &&
+        (s.own.GTGCAN ?? 0) < 1 &&
+        core >= 4 &&
+        playerData.credits < 2750
+    ) {
+        return true;
+    }
+
+    if (tick < 5600 || !structuresIdle) return false;
+    const hasRadar = (s.own.GAAIRC ?? 0) + (s.own.AMRADR ?? 0) + (s.own.NARADR ?? 0) > 0;
+    const hasLab = (s.own.GATECH ?? 0) + (s.own.NATECH ?? 0) > 0;
+    const factoryBottleneckedWithRichEco =
+        factories === 1 && refineries >= 2 && s.harvesters >= 4 && core >= 5 && playerData.credits >= 1700;
+    const missingSecondRefineryAfterRush =
+        refineries === 1 && factories >= 1 && s.harvesters >= 1 && core >= 4 && core >= (s.enemy.vehicles ?? 0) + 1;
+    const earlyThirdMinerSafeLead =
+        s.harvesters === 2 && refineries >= 2 && factories >= 1 && core >= 5 && core >= (s.enemy.vehicles ?? 0) + 2;
+    if (!factoryBottleneckedWithRichEco && !missingSecondRefineryAfterRush && !earlyThirdMinerSafeLead) {
+        if (tick < 7200 || factories < 1 || refineries < 2 || core < 6 || core < (s.enemy.vehicles ?? 0) + 2) return false;
+    }
+
+    const needsScaling =
+        refineries < 2 ||
+        s.harvesters < 3 ||
+        (factories === 1 && s.harvesters < 5) ||
+        (!hasRadar && s.harvesters >= 3 && core >= 6) ||
+        (!hasLab && s.harvesters >= 3 && core >= 6 && development === "tech");
+    if (!needsScaling) return false;
+
+    return playerData.credits < 2050 + (tankCost ?? 700);
+}
+
+/**
+ * Unblocks `ResourceCollectionBuilding.getMaxCount` (`which returned -100 at 2 refs / 2 miners or 3 refs / 4 miners!`)
+ * and guarantees post-rush 2nd Refinery recovery even when home ore was temporarily mined dry!
+ */
+export function injectBrutalRefineryBoomRequest(
+    game: GameApi,
+    playerData: PlayerData,
+    productionApi: {
+        getAvailableObjects(q: QueueType): TechnoRules[];
+        getQueueData(q: QueueType): { status: QueueStatus; items: any[] };
+    },
+    requests: Map<string, { priority: number; specificLocation: Vector2 | null }>,
+): void {
+    if (!game.getPlayers || game.getCurrentTick() < 10800) return;
+    const availStructs = productionApi.getAvailableObjects(QueueType.Structures);
+    const refRule = availStructs.find((r) => r.refinery);
+    if (!refRule) return;
+
+    const s = readStrategicSituation(game, playerData);
+    const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
+    const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
+    if (factories < 1) return;
+
+    const structQ = productionApi.getQueueData(QueueType.Structures);
+    const committed = structQ.items.some((i: any) => i.rules?.name === refRule.name);
+    const core = countCoreTanks(s);
+
+    // Also promote 2nd-4th War Factory (`GAWEAP`/`NAWEAP`) ahead of 4th+ Refinery once >= 3 miners are active!
+    const wfRule = availStructs.find((r) => r.weaponsFactory);
+    if (wfRule && refineries >= 2 && factories >= 1 && factories < 4 && core >= 4 && !playerData.power?.isLowPower) {
+        const wfCommitted = structQ.items.some((i: any) => i.rules?.name === wfRule.name);
+        const wantSecondWf = factories === 1 && s.harvesters >= 3;
+        const wantExtraWf = (factories === 2 && s.harvesters >= 5) || (factories === 3 && s.harvesters >= 7);
+        if (wantSecondWf || wantExtraWf || wfCommitted) {
+            const wfPrio = factories === 1 ? 68 : 54;
+            if (wfPrio > (requests.get(wfRule.name)?.priority ?? 0)) {
+                const wfLoc =
+                    requests.get(wfRule.name)?.specificLocation ??
+                    (() => {
+                        const fb = playerData.startLocation
+                            ? getDefaultPlacementLocation(game, playerData, playerData.startLocation, wfRule, false, 2) ??
+                              getDefaultPlacementLocation(game, playerData, playerData.startLocation, wfRule, false, 1)
+                            : undefined;
+                        return fb ? new Vector2(fb.rx, fb.ry) : null;
+                    })();
+                if (wfLoc) requests.set(wfRule.name, { priority: wfPrio, specificLocation: wfLoc });
+            }
+        }
+    }
+
+    let desiredPrio: number | undefined;
+    if (refineries === 1) {
+        const start = playerData.startLocation;
+        const vehIntruders =
+            start &&
+            game
+                .getVisibleUnits(playerData.name, "enemy", (r) => r.type === ObjectType.Vehicle && r.isSelectableCombatant && !r.harvester)
+                .filter((id) => {
+                    const u = game.getUnitData?.(id);
+                    return !!u?.tile && (u.tile.rx - start.x) ** 2 + (u.tile.ry - start.y) ** 2 <= 22 * 22;
+                }).length;
+        if (!vehIntruders || vehIntruders < 2 || committed) {
+            desiredPrio = 88;
+        }
+    } else if (refineries >= 2 && refineries < 5) {
+        desiredPrio = getBrutalThirdRefineryBoost(game, refineries, factories, s.harvesters, core, s.credits, committed, playerData);
+    }
+
+    if (!desiredPrio || desiredPrio <= (requests.get(refRule.name)?.priority ?? 0)) return;
+
+    const existingLoc = requests.get(refRule.name)?.specificLocation ?? null;
+    let loc = existingLoc;
+    if (!loc) {
+        const stretch = getBrutalRefineryPlacement(game, playerData, refRule);
+        const fallback =
+            stretch ??
+            (playerData.startLocation ? getDefaultPlacementLocation(game, playerData, playerData.startLocation, refRule, false, 2) : undefined) ??
+            (playerData.startLocation ? getDefaultPlacementLocation(game, playerData, playerData.startLocation, refRule, false, 1) : undefined);
+        if (!fallback) return;
+        loc = new Vector2(fallback.rx, fallback.ry);
+    }
+    requests.set(refRule.name, { priority: desiredPrio, specificLocation: loc });
+}
+
+/**
+ * Surplus-Driven `QueueType.Structures` Streamer + War-Factory-First Trickle Governor:
+ * - Breaks `e39d77b` `admitCampaignProduction`'s `$2,700-$2,900` lump-sum wall so ConYard streams
+ *   Refinery-Sell Harvester Booming (`3rd..10th` miners) and 2nd-4th War Factories!
+ */
+export function applySurplusStructureStreamAndGovernor(
+    game: GameApi,
+    playerData: PlayerData,
+    production: {
+        getAvailableObjects(q: QueueType): TechnoRules[];
+        getQueueData(q: QueueType): { status: QueueStatus; items: any[] };
+    },
+    campaign: { intent: string; homeThreat?: any },
+    queueStates: readonly { queue: QueueType; topItem?: { unit: TechnoRules; priority: number } }[],
+    requests: ReadonlyMap<string, { priority: number; specificLocation: any }>,
+    orders: Map<QueueType, { snapshot: any; decision?: { unit: TechnoRules; priority: number }; admitted: boolean; holdForFunding?: boolean }>,
+    admitted: Set<QueueType>,
+    findPlacement: (rule: TechnoRules) => { rx: number; ry: number } | undefined,
+): void {
+    if (!game.getPlayers) return;
+    const structOrder = orders.get(QueueType.Structures);
+    const vehOrder = orders.get(QueueType.Vehicles);
+    if (!structOrder || !vehOrder) return;
+
+    const tick = game.getCurrentTick();
+    const holding = campaign.intent === "defend" || campaign.intent === "recover";
+    const s = readStrategicSituation(game, playerData);
+    const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
+    const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
+    const core = countCoreTanks(s);
+    const vehActive = vehOrder.snapshot.status === QueueStatus.Active;
+    const structStatus = structOrder.snapshot.status;
+    const structItem = structOrder.snapshot.items[0];
+    const structHead = structItem?.rules as TechnoRules | undefined;
+    const structProgress = Number(structItem?.progress ?? 0);
+
+    const isSoviet = isSovietCountry(playerData.country?.name);
+
+    // 1. War-Factory-First True-Surplus Governor (`中后期 >=10800t 严守真余钱再滚矿场/重工；早中期不打断标准双牛开局与首座雷达/2重工节奏!`):
+    if (tick >= 10800 && structStatus === QueueStatus.Active && structHead) {
+        const nearlyDoneRefinery = Boolean(structHead.refinery && structProgress >= 0.8);
+        const isOptionalScaling =
+            !nearlyDoneRefinery &&
+            ((structHead.refinery && refineries >= 2) ||
+                (structHead.weaponsFactory && factories >= 1) ||
+                ["AMRADR", "GAAIRC", "NARADR", "GATECH", "NATECH", "GAOREP"].includes(structHead.name));
+        const pauseFloor = factories === 1 && s.harvesters <= 3 ? 580 : factories >= 2 && s.harvesters <= 4 ? 320 : 0;
+        if (isOptionalScaling && pauseFloor > 0 && vehActive && playerData.credits < pauseFloor) {
+            structOrder.holdForFunding = true;
+            admitted.delete(QueueType.Structures);
+            return;
+        }
+    }
+
+    if (tick >= 10800 && structStatus === QueueStatus.OnHold && structHead && !holding && !playerData.power?.isLowPower) {
+        const nearlyDoneRefinery = Boolean(structHead.refinery && structProgress >= 0.8);
+        const resumeFloor = factories === 1 && s.harvesters <= 3 ? 820 : 480;
+        const canResume = nearlyDoneRefinery || playerData.credits >= resumeFloor || !vehActive || s.harvesters >= 5;
+        if (canResume) {
+            structOrder.holdForFunding = false;
+            structOrder.decision = {
+                unit: structHead,
+                priority: Math.max(35, requests.get(structHead.name)?.priority ?? 35),
+            };
+            admitted.add(QueueType.Structures);
+        }
+        return;
+    }
+
+    // 1B. Surplus-Driven `QueueType.Armory` Superweapon Stream (`铁幕 NAIRON / 超时空 GACHRO` + 自动预补核电/电站防断电!):
+    const armoryOrder = orders.get(QueueType.Armory);
+    if (armoryOrder && !holding && !campaign.homeThreat && !playerData.power?.isLowPower && factories >= 1 && refineries >= 2) {
+        const armoryStatus = armoryOrder.snapshot.status;
+        const armoryHead = armoryOrder.snapshot.items[0]?.rules as TechnoRules | undefined;
+        if (armoryStatus === QueueStatus.Active && armoryHead && (armoryHead.name === "NAIRON" || armoryHead.name === "GACHRO")) {
+            if (vehActive && playerData.credits < 450 && s.harvesters <= 4) {
+                armoryOrder.holdForFunding = true;
+                admitted.delete(QueueType.Armory);
+            }
+        } else if (armoryStatus === QueueStatus.OnHold && armoryHead && (armoryHead.name === "NAIRON" || armoryHead.name === "GACHRO")) {
+            if (playerData.credits >= 700 || !vehActive || s.harvesters >= 5) {
+                armoryOrder.holdForFunding = false;
+                armoryOrder.decision = { unit: armoryHead, priority: 64 };
+                admitted.add(QueueType.Armory);
+            }
+        } else if (armoryStatus === QueueStatus.Idle && !admitted.has(QueueType.Armory)) {
+            const rawArmoryTop = queueStates.find((qs) => qs.queue === QueueType.Armory)?.topItem;
+            if (
+                rawArmoryTop &&
+                (rawArmoryTop.unit.name === "NAIRON" || rawArmoryTop.unit.name === "GACHRO") &&
+                rawArmoryTop.priority >= 48 &&
+                s.harvesters >= 3 &&
+                core >= 5 &&
+                playerData.credits >= 1250
+            ) {
+                const pwr = playerData.power;
+                const spareNow = (pwr?.total ?? 0) - (pwr?.drain ?? 0);
+                const swDrain = Math.max(0, -(rawArmoryTop.unit.power ?? -200));
+                if (pwr && pwr.total > 0 && spareNow < swDrain) {
+                    // Pre-build Nuclear Reactor (`NANRCT`, +1000 power) or Power Plant in `Structures` first so Iron Curtain never blacks out!
+                    if (structStatus === QueueStatus.Idle && !admitted.has(QueueType.Structures)) {
+                        const availS = production.getAvailableObjects(QueueType.Structures);
+                        const bestPlant =
+                            availS.find((p) => p.name === "NANRCT" && (s.own.NANRCT ?? 0) === 0 && !!findPlacement(p)) ??
+                            availS.find((p) => isDemandManagedPowerPlant(p) && !!findPlacement(p));
+                        if (bestPlant) {
+                            structOrder.decision = { unit: bestPlant, priority: 68 };
+                            admitted.add(QueueType.Structures);
+                            return;
+                        }
+                    }
+                } else if (findPlacement(rawArmoryTop.unit)) {
+                    armoryOrder.decision = rawArmoryTop;
+                    admitted.add(QueueType.Armory);
+                }
+            }
+        }
+    }
+
+    // 2. Surplus-Driven Stream-Start when `QueueType.Structures` is Idle (`>= 10800t` 中后期滚雪球):
+    if (tick < 10800) return;
+    if (structStatus !== QueueStatus.Idle || admitted.has(QueueType.Structures)) return;
+    if (holding || campaign.homeThreat || playerData.power?.isLowPower || factories < 1) return;
+
+    const rawTop = queueStates.find((qs) => qs.queue === QueueType.Structures)?.topItem;
+    if (!rawTop || rawTop.priority < 18) return;
+
+    const candidate = rawTop.unit;
+    if (!(candidate.refinery && refineries === 1) && tick < 9600 && playerData.credits < 1450) {
+        return;
+    }
+
+    const visEnemyTanks = game.getVisibleUnits(
+        playerData.name,
+        "enemy",
+        (r) => r.type === ObjectType.Vehicle && r.isSelectableCombatant && !r.harvester,
+    ).length;
+
+    let allowStream = false;
+    if (candidate.refinery && refineries === 1) {
+        allowStream = playerData.credits >= 420;
+    } else if (candidate.refinery && refineries >= 2 && refineries < 5) {
+        const { totalSafeValue, targetMiners } = computeVisibleSafeResourcePool(game, playerData);
+        const waitForSecondFactory = factories === 1 && s.harvesters >= 3 && playerData.credits < 1900;
+        const minCredits = refineries === 2 ? 850 : factories >= 2 ? 680 : 1100;
+        allowStream =
+            !waitForSecondFactory &&
+            s.harvesters < targetMiners &&
+            totalSafeValue >= 1800 &&
+            core >= 5 &&
+            core >= visEnemyTanks &&
+            playerData.credits >= minCredits;
+    } else if (candidate.weaponsFactory && factories >= 1 && factories < 5) {
+        const minMiners = factories === 1 ? 3 : factories === 2 ? 4 : 6;
+        const minCash = factories === 1 ? 850 : factories === 2 ? 1050 : 1450;
+        allowStream = refineries >= 2 && s.harvesters >= minMiners && core >= 5 && playerData.credits >= minCash;
+    } else if (["AMRADR", "GAAIRC", "NARADR", "GATECH", "NATECH", "GAOREP"].includes(candidate.name)) {
+        const isHeavyTech = candidate.name === "GATECH" || candidate.name === "NATECH" || candidate.name === "GAOREP";
+        allowStream =
+            refineries >= 2 &&
+            s.harvesters >= 3 &&
+            core >= 5 &&
+            playerData.credits >= (isHeavyTech ? 950 : 750);
+    }
+
+    if (!allowStream) return;
+
+    // Green-Power Pre-Check: if placing `candidate` would exceed spare power, stream a Power Plant FIRST!
+    const power = playerData.power;
+    const spare = (power?.total ?? 0) - (power?.drain ?? 0);
+    const drainNeeded = Math.max(0, -(candidate.power ?? 0));
+    if (power && power.total > 0 && drainNeeded > spare) {
+        const plant = production
+            .getAvailableObjects(QueueType.Structures)
+            .find((p) => isDemandManagedPowerPlant(p) && (p.power ?? 0) >= drainNeeded - spare && !!findPlacement(p));
+        if (plant) {
+            structOrder.decision = { unit: plant, priority: Math.max(64, rawTop.priority) };
+            admitted.add(QueueType.Structures);
+            return;
+        }
+        return;
+    }
+
+    if (!findPlacement(candidate)) return;
+    structOrder.decision = rawTop;
+    admitted.add(QueueType.Structures);
 }

@@ -1,4 +1,4 @@
-import { estimatedHealthRatio } from "../common/observedUnit";
+import { estimatedHealthRatio, isObservedLivingUnit } from "../common/observedUnit";
 import {
     GameApi,
     GameMath,
@@ -12,6 +12,89 @@ import {
 } from "../../../game-api";
 import { GlobalThreat } from "./threat";
 import { getCachedTechnoRules } from "../common/rulesCache";
+
+interface RearmingJetRecord {
+    lastSeenTick: number;
+    rx: number;
+    ry: number;
+    hpRatio: number;
+    firepower: number;
+    exitedNearShroud: boolean;
+}
+
+const REARM_JET_MEMORY_TICKS = 540; // ~36s: covers 1 full Harrier/Black Eagle pad return + reload sortie
+const rearmJetMemoryByGame = new WeakMap<GameApi, Map<string, Map<number, RearmingJetRecord>>>();
+
+function hasShroudWithinRadius(game: GameApi, playerName: string, rx: number, ry: number, radius: number): boolean {
+    if (!game.mapApi?.getTile || !game.mapApi?.isVisibleTile) return false;
+    for (let dx = -radius; dx <= radius; dx += radius) {
+        for (let dy = -radius; dy <= radius; dy += radius) {
+            if (dx === 0 && dy === 0) continue;
+            const tile = game.mapApi.getTile(rx + dx, ry + dy);
+            if (tile && !game.mapApi.isVisibleTile(tile, playerName)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function updateAndReadRearmingJetThreat(
+    game: GameApi,
+    playerName: string,
+    visibleAirUnitIds: number[],
+): number {
+    if (typeof game.getCurrentTick !== "function" || typeof game.getUnitData !== "function") {
+        return 0;
+    }
+    let byPlayer = rearmJetMemoryByGame.get(game);
+    if (!byPlayer) {
+        byPlayer = new Map();
+        rearmJetMemoryByGame.set(game, byPlayer);
+    }
+    let records = byPlayer.get(playerName);
+    if (!records) {
+        records = new Map();
+        byPlayer.set(playerName, records);
+    }
+
+    const tick = game.getCurrentTick();
+    const visibleSet = new Set<number>(visibleAirUnitIds);
+
+    for (const id of visibleAirUnitIds) {
+        const obj = game.getUnitData(id);
+        const rules = getCachedTechnoRules(game, id);
+        if (!obj || !rules || (rules.name !== "ORCA" && rules.name !== "BEAG")) continue;
+        if (!isObservedLivingUnit(obj)) {
+            records.delete(id);
+            continue;
+        }
+        const hpRatio = estimatedHealthRatio(obj, game) ?? 1;
+        if (hpRatio <= 0.35) {
+            records.delete(id);
+            continue;
+        }
+        records.set(id, {
+            lastSeenTick: tick,
+            rx: obj.tile.rx,
+            ry: obj.tile.ry,
+            hpRatio,
+            firepower: calculateFirepowerForUnit(game, obj),
+            exitedNearShroud: hasShroudWithinRadius(game, playerName, obj.tile.rx, obj.tile.ry, 4),
+        });
+    }
+
+    let rememberedThreat = 0;
+    for (const [id, rec] of records) {
+        if (visibleSet.has(id)) continue;
+        if (tick - rec.lastSeenTick > REARM_JET_MEMORY_TICKS || !rec.exitedNearShroud) {
+            records.delete(id);
+            continue;
+        }
+        rememberedThreat += rec.firepower * 0.85;
+    }
+    return rememberedThreat;
+}
 
 export function calculateGlobalThreat(game: GameApi, playerData: PlayerData, visibleAreaPercent: number, accurateWeapons = false): GlobalThreat {
     let groundUnits = game.getVisibleUnits(
@@ -43,7 +126,9 @@ export function calculateGlobalThreat(game: GameApi, playerData: PlayerData, vis
     );
 
     let observedGroundThreat = calculateFirepowerForUnits(game, groundUnits);
-    let observedAirThreat = calculateFirepowerForUnits(game, airUnits);
+    let observedAirThreat =
+        calculateFirepowerForUnits(game, airUnits) +
+        updateAndReadRearmingJetThreat(game, playerData.name, airUnits);
     let observedAntiAirThreat = calculateFirepowerForUnits(game, antiAirPower);
     let observedGroundDefence = calculateFirepowerForUnits(game, groundDefence);
 

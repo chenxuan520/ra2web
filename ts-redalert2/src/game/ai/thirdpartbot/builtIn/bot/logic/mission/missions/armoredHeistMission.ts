@@ -12,6 +12,9 @@ import { getRadiationGuardWaypoint } from "./radiationGuardMission";
 import { findBaseThreat, visibleEnemies } from "./strategicTargets";
 import { getCombatWeapon, isFiringBurst } from "./squads/tacticalTargeting";
 import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
+import { evaluateOpponentDoctrine } from "../../common/opponentDoctrine";
+import { getMultiFrontState, isMainFrontPinningEnemy, reportEnemyPulledToRear, reportHeistStatus } from "../../common/multiFrontCoordinator";
+import { planRetreatCorridor } from "../../common/tacticalPlanner";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 const BOARD_DEADLINE_TICKS = 2100;
@@ -75,7 +78,8 @@ export function isHoldingHeistBunker(game: GameApi, playerName: string, building
 export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: DebugLogger): void {
     const { game, player } = context;
     const conyardIds = game.getVisibleUnits(player.name, "self", (r) => r.constructionYard);
-    if (conyardIds.length === 0) return;
+    const factoryIds = game.getVisibleUnits(player.name, "self", (r) => r.weaponsFactory);
+    if (conyardIds.length === 0 && factoryIds.length === 0) return;
 
     const enemyEngineers = game
         .getVisibleUnits(player.name, "enemy", (r) => r.name === "ENGINEER" || r.name === "SENGINEER")
@@ -87,15 +91,41 @@ export function defendOwnConYardAgainstHeist(context: SupabotContext, logger?: D
 
     const ownAntiInfantryDefenders = game
         .getVisibleUnits(player.name, "self", (r) =>
-            ["GAPILL", "NALASR", "DOG", "ADOG", "E1", "E2", "FV", "HTK", "DRON", "MTNK", "HTNK"].includes(r.name),
+            ["GAPILL", "NALASR", "DOG", "ADOG", "E1", "E2", "FV", "HTK", "DRON", "MTNK", "HTNK", "SNIPE", "DESO"].includes(r.name),
         )
         .map((id) => game.getUnitData(id))
         .filter((u): u is UnitData => !!u && !!u.tile && u.hitPoints > 0);
 
-    const factories = game
-        .getVisibleUnits(player.name, "self", (r) => r.weaponsFactory)
+    const factories = factoryIds
         .map((id) => game.getUnitData(id))
-        .filter((u): u is UnitData => !!u && !!u.tile);
+        .filter((u): u is UnitData => !!u && !!u.tile && Number(u.buildStatus) !== BuildStatus.BuildDown);
+
+    // 1. Defend War Factories FIRST (`AI规则 §5.4`: 保护权重 重工 >= 主基地!)
+    for (const wf of factories) {
+        const wfCenter = new Vector2(wf.tile.rx + 1.5, wf.tile.ry + 1.5);
+        const nearEng = enemyEngineers.find((eng) => posOf(eng).distanceTo(wfCenter) <= 6.8);
+        if (!nearEng) continue;
+
+        const interceptors = ownAntiInfantryDefenders.filter(defender => defender.canMove && !isFiringBurst(defender) &&
+            !defender.onBridge && defender.tile.z === nearEng.tile.z &&
+            posOf(defender).distanceTo(posOf(nearEng)) <= 6.8 &&
+            getCombatWeapon(defender, nearEng, true, game));
+        if (interceptors.length) {
+            player.actions.orderUnits(interceptors.slice(0, 2).map(defender => defender.id), OrderType.Attack, nearEng.id);
+        }
+
+        const covered = ownAntiInfantryDefenders.some(g => {
+            const maxR = g.name === "DOG" || g.name === "ADOG" ? 3.8 :
+                g.name === "GAPILL" || g.name === "NALASR" ? 6.2 :
+                ["FV", "HTK", "E1", "E2", "SNIPE", "DESO"].includes(g.name) ? 5.0 : 0;
+            return maxR > 0 && posOf(g).distanceTo(posOf(nearEng)) <= maxR;
+        });
+        if (!covered && posOf(nearEng).distanceTo(wfCenter) <= 2.2 && conyardIds.length > 0 && player.actions.sellBuilding) {
+            player.actions.sellBuilding(wf.id);
+            logger?.(`AntiSteal: salvage-sold doomed War Factory #${wf.id} to deny Engineer #${nearEng.id}!`);
+            return;
+        }
+    }
 
     for (const cyId of conyardIds) {
         const cy = game.getUnitData(cyId);
@@ -447,6 +477,9 @@ export class ArmoredHeistMission extends Mission<string> {
     private recovery?: { reason: string; deadline: number; nextCheck: number };
     private wpIndex = 0;
     private lastOrder = new Map<number, { action: BatchableAction; tick: number }>();
+    private evadeUntilTick = -Infinity;
+    private retargetedOnce = false;
+    private dogClearUntilTick = -Infinity;
 
     constructor(
         name: string,
@@ -737,43 +770,193 @@ export class ArmoredHeistMission extends Mission<string> {
 
         if (this.stage === "flanking") {
             if (!transport || transport.hitPoints <= 0) return disbandMission("transport-destroyed-enroute");
+            const tPos = posOf(transport);
             // If target tile is currently visible and the target building was already destroyed, abort and save our Engineer!
             const targetCheckTile = game.mapApi.getTile(Math.round(this.plan.targetPos.x), Math.round(this.plan.targetPos.y));
             if (targetCheckTile && game.mapApi.isVisibleTile(targetCheckTile, player.name) && !isObservedLivingUnit(target)) {
-                if (posOf(transport).distanceTo(this.home) <= 5) {
+                if (tPos.distanceTo(this.home) <= 5) {
                     return this.finishOrRecover(context, transport, "target-destroyed-returned");
                 }
                 this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, this.home));
                 return noop();
             }
 
-            // Abort back home if transport drops below 35% HP before reaching the drop zone
-            if (transport.hitPoints < transport.maxHitPoints * 0.35 && posOf(transport).distanceTo(this.plan.dropTile) > 9) {
-                if (posOf(transport).distanceTo(this.home) <= 6) {
+            // Abort back home if transport drops below 45% HP before reaching the drop zone
+            if (transport.hitPoints < transport.maxHitPoints * 0.45 && tPos.distanceTo(this.plan.dropTile) > 6) {
+                if (tPos.distanceTo(this.home) <= 6) {
                     return this.finishOrRecover(context, transport, "aborted-heavy-fire");
                 }
-                this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, this.home));
+                const esc = game.getPlayers ? planRetreatCorridor(game, player.name, tPos, this.home).waypoints[0] ?? this.home : this.home;
+                this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, esc));
                 return noop();
+            }
+
+            // === 1.006 Live Chaser Evasion & Dynamic Target Re-Angle (`敌军跟上追击绝不傻送：10速甩尾变向溜坦调虎离山 / 换偷空虚建筑!`) ===
+            const liveEnemies = visibleEnemies(context);
+            const chaserVehicles = liveEnemies.filter(
+                (e) =>
+                    !e.rules?.harvester &&
+                    ((e.type as any) === ObjectType.Vehicle || e.name === "JUMPJET") &&
+                    !!getCombatWeapon(e, transport, false, game) &&
+                    posOf(e).distanceTo(tPos) <= 10.5,
+            );
+            const spiderNear = liveEnemies.find((e) => e.name === "DRON" && posOf(e).distanceTo(tPos) <= 7.5);
+            const blockingTowers = liveEnemies.filter(
+                (e) => isArmedEnemyStructure(e) && posOf(e).distanceTo(tPos) <= Math.max(6.5, estimatedDefenseRange(e, game) + 1),
+            );
+
+            if (chaserVehicles.length >= 2 && game.getPlayers) {
+                reportEnemyPulledToRear(game, player.name, 225);
+            }
+
+            const distToDropNow = tPos.distanceTo(this.plan.dropTile);
+            const dropCampedByTanksOrTowers =
+                distToDropNow <= 8 &&
+                (liveEnemies.filter(
+                    (e) =>
+                        !e.rules?.harvester &&
+                        (e.type as any) === ObjectType.Vehicle &&
+                        posOf(e).distanceTo(this.plan.dropTile) <= 7.5,
+                ).length >= 2 ||
+                    liveEnemies.some(
+                        (e) =>
+                            isArmedEnemyStructure(e) &&
+                            posOf(e).distanceTo(this.plan.dropTile) <= Math.max(6.5, estimatedDefenseRange(e, game) + 1),
+                    ));
+
+            if (spiderNear || dropCampedByTanksOrTowers || blockingTowers.length > 0 || (chaserVehicles.length >= 2 && distToDropNow > 3.2) || (chaserVehicles.length >= 1 && posOf(chaserVehicles[0]).distanceTo(tPos) <= 6.2 && distToDropNow > 4)) {
+                // Try switching once to another undefended enemy building away from the chasers (`声东击西换边偷`)!
+                if (!this.retargetedOnce && game.getPlayers) {
+                    const doc = evaluateOpponentDoctrine(game, player.name);
+                    const alt = doc.undefendedHeistTargets.find(
+                        (v) =>
+                            v.buildingId !== this.plan.targetId &&
+                            v.pos.distanceTo(tPos) >= 12 &&
+                            chaserVehicles.every((c) => posOf(c).distanceTo(v.pos) >= 13),
+                    );
+                    if (alt && game.mapApi?.getTile && game.mapApi?.isPassableTile) {
+                        const obj = game.getGameObjectData?.(alt.buildingId);
+                        if (obj?.tile) {
+                            const fw = alt.foundation.width ?? 3;
+                            const fh = alt.foundation.height ?? 3;
+                            for (const [dx, dy] of [[-1, 0], [fw, 0], [0, -1], [0, fh]]) {
+                                const dt = game.mapApi.getTile(obj.tile.rx + dx, obj.tile.ry + dy);
+                                if (dt && game.mapApi.isPassableTile(dt, SpeedType.Foot, false, true)) {
+                                    this.retargetedOnce = true;
+                                    this.plan = {
+                                        targetId: alt.buildingId,
+                                        targetPos: alt.pos.clone(),
+                                        dropTile: new Vector2(dt.rx, dt.ry),
+                                        waypoints: [new Vector2(dt.rx, dt.ry)],
+                                        isConYard: Boolean(alt.rules?.constructionYard),
+                                    };
+                                    this.wpIndex = 0;
+                                    this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, this.plan.dropTile));
+                                    return noop();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // If drop zone itself is camped or HP < 65%, extract cleanly instead of feeding $1,100!
+                if (dropCampedByTanksOrTowers || spiderNear || transport.hitPoints < transport.maxHitPoints * 0.65) {
+                    if (tPos.distanceTo(this.home) <= 6) {
+                        return this.finishOrRecover(context, transport, "evaded-enemy-interceptors");
+                    }
+                    const esc = game.getPlayers ? planRetreatCorridor(game, player.name, tPos, this.home).waypoints[0] ?? this.home : this.home;
+                    this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, esc));
+                    return noop();
+                }
+
+                // Speed-10 Tangential Juke (`利用10速切线甩开追击坦克`):
+                const threats = [...chaserVehicles, ...blockingTowers];
+                const tcx = threats.reduce((s, e) => s + e.tile.rx, 0) / threats.length;
+                const tcy = threats.reduce((s, e) => s + e.tile.ry, 0) / threats.length;
+                const away = tPos.clone().sub(new Vector2(tcx, tcy));
+                if (away.length() < 0.5) away.set(1, 0);
+                else away.multiplyScalar(1 / away.length());
+                const toGoal = this.plan.dropTile.clone().sub(tPos);
+                if (toGoal.length() > 0.5) toGoal.multiplyScalar(1 / toGoal.length());
+                const perpA = new Vector2(-away.y, away.x);
+                const perpB = new Vector2(away.y, -away.x);
+                const chosenTan = perpA.dot(toGoal) >= perpB.dot(toGoal) ? perpA : perpB;
+                const jukeDir = away.clone().multiplyScalar(0.55).add(chosenTan.multiplyScalar(0.75));
+                jukeDir.multiplyScalar(7 / Math.max(0.5, jukeDir.length()));
+                const jukePt = new Vector2(Math.round(tPos.x + jukeDir.x), Math.round(tPos.y + jukeDir.y));
+                const jukeTile = game.mapApi.getTile(jukePt.x, jukePt.y);
+                if (jukeTile && (!game.mapApi.isPassableTile || game.mapApi.isPassableTile(jukeTile, transport.rules.speedType ?? SpeedType.Wheel, false, false))) {
+                    this.evadeUntilTick = tick + 24;
+                    this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, jukePt));
+                    return noop();
+                }
             }
 
             while (
                 this.wpIndex < this.plan.waypoints.length - 1 &&
-                posOf(transport).distanceTo(this.plan.waypoints[this.wpIndex]) <= 4.5
+                tPos.distanceTo(this.plan.waypoints[this.wpIndex]) <= 4.5
             ) {
                 this.wpIndex++;
             }
 
             const currentWp = this.plan.waypoints[this.wpIndex];
-            const distToDrop = posOf(transport).distanceTo(this.plan.dropTile);
+
+            // === 1.006 Blind-Corner Drift Adjustment ("甩尾偷：动态绕到背离敌军的后墙死角1格落点") ===
+            if (distToDropNow <= 7 && isObservedLivingUnit(target) && (target as any).tile && (target as any).foundation && liveEnemies.length > 0 && game.mapApi?.getTile && game.mapApi?.isPassableTile) {
+                const bt = (target as any).tile;
+                const fw = (target as any).foundation.width ?? 3;
+                const fh = (target as any).foundation.height ?? 3;
+                let bestBlind: Vector2 | undefined;
+                let bestMinEnemyDist = -Infinity;
+                for (let dx = -1; dx <= fw; dx++) {
+                    for (let dy = -1; dy <= fh; dy++) {
+                        if (dx >= 0 && dx < fw && dy >= 0 && dy < fh) continue;
+                        const rx = bt.rx + dx;
+                        const ry = bt.ry + dy;
+                        const candT = game.mapApi.getTile(rx, ry);
+                        if (!candT || game.mapApi.hasBridgeOnTile?.(candT)) continue;
+                        if (!game.mapApi.isPassableTile(candT, SpeedType.Foot, false, true)) continue;
+                        if (!game.mapApi.isPassableTile(candT, transport.rules.speedType ?? SpeedType.Wheel, false, false)) continue;
+                        const pt = new Vector2(rx, ry);
+                        const minED = Math.min(...liveEnemies.map((e) => posOf(e).distanceTo(pt)));
+                        if (minED > bestMinEnemyDist) {
+                            bestMinEnemyDist = minED;
+                            bestBlind = pt;
+                        }
+                    }
+                }
+                if (bestBlind && bestMinEnemyDist > Math.min(...liveEnemies.map((e) => posOf(e).distanceTo(this.plan.dropTile))) + 1.5) {
+                    this.plan.dropTile = bestBlind;
+                    this.plan.waypoints[this.plan.waypoints.length - 1] = bestBlind;
+                }
+            }
+
+            const distToDrop = tPos.distanceTo(this.plan.dropTile);
 
             // Pre-build 1 offensive bunker (`GAPILL` / `NALASR`) in Armory pocket once within 28 tiles of the back door!
             if (distToDrop <= 28) {
                 this.tryPrechargeOffensiveBunker(context, tick + 240);
             }
 
+            // Pre-Drop Lone Dog Snipe (`清狗再甩尾下车：若只有1只看家狗且无敌坦，FV/HTK先开火秒狗再放工程师!`):
+            if (distToDrop <= 5.5 && chaserVehicles.length === 0 && blockingTowers.length === 0) {
+                const guardDogs = liveEnemies.filter(
+                    (e) =>
+                        (e.name === "DOG" || e.name === "ADOG") &&
+                        posOf(e).distanceTo(this.plan.dropTile) <= 5.5 &&
+                        !!getCombatWeapon(transport, e, true, game),
+                );
+                if (guardDogs.length === 1 && (this.dogClearUntilTick < 0 || tick < this.dogClearUntilTick)) {
+                    if (this.dogClearUntilTick < 0) this.dogClearUntilTick = tick + 42;
+                    this.submit(context, transport, BatchableAction.toTargetId(transport.id, OrderType.Attack, guardDogs[0].id));
+                    return noop();
+                }
+            }
+
+            const tightThreshold = game.getPlayers ? 1.65 : 2.4;
             const atDropZone =
                 this.wpIndex === this.plan.waypoints.length - 1 &&
-                distToDrop <= 2.4;
+                distToDrop <= tightThreshold;
 
             if (atDropZone) {
                 if (!isObservedLivingUnit(target)) {
@@ -804,21 +987,35 @@ export class ArmoredHeistMission extends Mission<string> {
                         tick,
                     });
                 }
-                // Escort micro: unloaded transport shoots any nearby enemy dog/infantry trying to intercept our Engineer!
+                // Escort + Empty-Car Tail-Whip Decoy (`下车后空车秒杀护院狗；若敌坦赶来则空车反向甩尾拉枪线掩护工程师进门!`):
                 if (transport && transport.hitPoints > 0 && (transport.passengerSlotCount ?? 0) === 0) {
-                    const nearDogOrGuard = game
-                        .getVisibleUnits(player.name, "enemy")
-                        .map((id) => game.getUnitData(id))
+                    const liveHostiles = visibleEnemies(context);
+                    const nearDogOrGuard = liveHostiles
                         .filter(
-                            (e): e is UnitData =>
-                                isObservedLivingUnit(e) &&
+                            (e) =>
                                 (e.type as any) === ObjectType.Infantry &&
-                                posOf(e).distanceTo(posOf(engineer)) <= 7 &&
+                                posOf(e).distanceTo(posOf(engineer)) <= 7.5 &&
                                 !!getCombatWeapon(transport, e, true, game),
                         )
                         .sort((a, b) => posOf(a).distanceTo(posOf(engineer)) - posOf(b).distanceTo(posOf(engineer)) || a.id - b.id)[0];
                     if (nearDogOrGuard) {
                         this.submit(context, transport, BatchableAction.toTargetId(transport.id, OrderType.Attack, nearDogOrGuard.id));
+                    } else {
+                        const closingTank = liveHostiles
+                            .filter((e) => (e.type as any) === ObjectType.Vehicle && !e.rules?.harvester && posOf(e).distanceTo(posOf(engineer)) <= 10)
+                            .sort((a, b) => posOf(a).distanceTo(posOf(engineer)) - posOf(b).distanceTo(posOf(engineer)))[0];
+                        if (closingTank) {
+                            const engPos = posOf(engineer);
+                            const tankPos = posOf(closingTank);
+                            const perp = new Vector2(-(tankPos.y - engPos.y), tankPos.x - engPos.x);
+                            if (perp.length() < 0.5) perp.set(1, 0);
+                            else perp.multiplyScalar(6 / perp.length());
+                            const decoyPt = new Vector2(Math.round(tankPos.x + perp.x), Math.round(tankPos.y + perp.y));
+                            const dt = game.mapApi.getTile(decoyPt.x, decoyPt.y);
+                            if (dt && (!game.mapApi.isPassableTile || game.mapApi.isPassableTile(dt, transport.rules.speedType ?? SpeedType.Wheel, false, false))) {
+                                this.submit(context, transport, BatchableAction.toPoint(transport.id, OrderType.Move, decoyPt));
+                            }
+                        }
                     }
                 }
                 return noop();
@@ -951,7 +1148,11 @@ export class ArmoredHeistMissionFactory {
         }
 
         if (context.campaign?.intent === "defend" || context.campaign?.intent === "recover") return;
-        if (tick < this.lastCheck + 90 || tick < this.nextAllowedTick || this.paidAttempts >= 2) return;
+        const multiFrontDistracting = game.getPlayers
+            ? isMainFrontPinningEnemy(game, player.name) || getMultiFrontState(game, player.name).flankRaidActive
+            : false;
+        const effectiveCooldown = multiFrontDistracting ? Math.min(this.nextAllowedTick, tick) : this.nextAllowedTick;
+        if (tick < this.lastCheck + 75 || tick < effectiveCooldown || this.paidAttempts >= 3) return;
         this.lastCheck = tick;
 
         if (
@@ -959,6 +1160,14 @@ export class ArmoredHeistMissionFactory {
             findBaseThreat(context)
         ) {
             return;
+        }
+
+        // Opponent-Centric Vulnerability Gate (`对手哪里薄弱没防偷才去偷；围墙+狗+地堡封死绝不盲送!`):
+        if (game.getPlayers) {
+            const doc = evaluateOpponentDoctrine(game, player.name);
+            if (doc.enemyBaseKnown && doc.undefendedHeistTargets.length === 0) {
+                return;
+            }
         }
 
         const playerData = game.getPlayerData(player.name);
@@ -1003,8 +1212,11 @@ export class ArmoredHeistMissionFactory {
                   )
                 : undefined;
 
-        const hasStrongCashflow = harvesters >= 3 && refineries >= 2 && coreTanks >= 4;
-        const minCashNeeded = reusableTransport ? 150 : hasStrongCashflow ? 250 : 750;
+        const needTankLeadFirst = !reusableTransport && game.getCurrentTick() < 11000;
+        if (needTankLeadFirst && (harvesters < 3 || coreTanks < 5)) return;
+
+        const hasStrongCashflow = harvesters >= 3 && refineries >= 2 && coreTanks >= 5;
+        const minCashNeeded = reusableTransport ? 150 : hasStrongCashflow ? 450 : 950;
         if (playerData.credits < minCashNeeded) return;
 
         const home = playerData.startLocation;
@@ -1036,12 +1248,14 @@ export class ArmoredHeistMissionFactory {
             donorArmy,
         ).withOnFinish((_ids, reason) => {
             logger(`ArmoredHeist target=#${plan.targetId} finished=${reason}`);
+            reportHeistStatus(game, player.name, false);
             if (reason !== "captured") {
                 clearHoldingHeistBunker(game, player.name);
                 this.paidAttempts++;
-                this.nextAllowedTick = game.getCurrentTick() + 3600;
+                this.nextAllowedTick = game.getCurrentTick() + 3000;
             }
         });
+        reportHeistStatus(game, player.name, true, plan.targetPos);
 
         if (controller.addMission(mission)) {
             // Release borrowed transport from FieldArmyMission so MissionController's specific-ID claim succeeds immediately!

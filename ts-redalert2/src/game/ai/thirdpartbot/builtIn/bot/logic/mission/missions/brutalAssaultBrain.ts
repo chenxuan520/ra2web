@@ -1,7 +1,12 @@
 import { sp } from "../../../strategy/params";
 import { GameApi, ObjectType, SpeedType, TechnoRules, UnitData, Vector2, ZoneType } from "../../../../game-api";
-import { estimatedDefenseRange, getEnemyMovementSummary, getRememberedUnseenEnemyCounts, isArmedEnemyStructure, isVectorHeadingToward, updateEnemyIntel } from "../../common/enemyIntel";
+import { estimatedDefenseRange, getEnemyMovementSummary, getKnownEnemyBuildings, getRememberedUnseenEnemyCounts, isArmedEnemyStructure, isVectorHeadingToward, updateEnemyIntel } from "../../common/enemyIntel";
 import type { RememberedEnemyBuilding } from "../../common/enemyIntel";
+import { getMultiFrontState, isDecisiveAllOutWindow, isEnemySplitByMultiFront, updateMainFrontPosture } from "../../common/multiFrontCoordinator";
+import { evaluateEngagementConfidence, planAttackCorridor, planRetreatCorridor } from "../../common/tacticalPlanner";
+import { evaluateOpponentDoctrine } from "../../common/opponentDoctrine";
+import { getVisibleResourcePatches } from "../../building/baseStretchPlacement";
+import { selectTerrainAdvantageStagingPoint } from "../../common/utilityEngine";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
 
@@ -37,11 +42,42 @@ export function canEarlyRookiePressure(
     effectiveEnemyAircraft: number,
     incomingStrikeForce: boolean,
     hasHomeThreats: boolean,
+    game?: GameApi,
+    playerName?: string,
 ): boolean {
     if (incomingStrikeForce || hasHomeThreats) return false;
-    if (armor.length < 4) return false;
     if (effectiveEnemyDefences > 0 || effectiveEnemyAircraft > 0) return false;
+
+    // Opponent-Driven Zero-Tank / Greed Punish (`对手什么坦克都没出/裸贪经济 -> 2~3辆满血坦克直接速攻压矿!`):
+    // Only block pure `< 4` Allied Grizzlies from rushing into a known Soviet Rhino base (`400 HP` Rhinos crush `< 4` `300 HP` Grizzlies);
+    // Soviet Rhinos (`14W-2L` vs Allied greed!) and Allied vs Allied greed punish immediately!
+    if (game && playerName && game.getPlayers && armor.length >= 2 && effectiveEnemyArmor <= 1) {
+        const doc = evaluateOpponentDoctrine(game, playerName);
+        if (doc.doctrine === "rush_punish_greed" && armor.length >= effectiveEnemyArmor + 2) {
+            const pureSmallGrizzlyVsSoviet =
+                armor.length < 6 &&
+                armor.every((u) => u.name === "MTNK") &&
+                (enemies.some((e) => e.name === "HTNK" || e.name === "HARV" || e.name.startsWith("NA")) ||
+                    getKnownEnemyBuildings(game, playerName).some((b) => b.name.startsWith("NA")));
+            const fresh = armor.every((u) => (u.hitPoints ?? 1) >= (u.maxHitPoints ?? 1) * 0.9);
+            if (!pureSmallGrizzlyVsSoviet && fresh && !enemies.some((e) => isArmedEnemyStructure(e))) {
+                return true;
+            }
+        }
+    }
+
+    if (armor.length < 4) return false;
     if (effectiveEnemyArmor <= 0 || armor.length < effectiveEnemyArmor + 2) return false;
+
+    // When enemy has a known active Soviet production base (`NAWEAP`/`NACNST`/`NAREFN`),
+    // never march `< 6` pure Allied Grizzly tanks (`300 HP`) across the map into continuous `400-HP` Rhino reinforcements!
+    if (game && playerName && game.getPlayers && armor.length < 6 && armor.every((u) => u.name === "MTNK")) {
+        const knownBuildings = getKnownEnemyBuildings(game, playerName);
+        const hasSovietBase =
+            enemies.some((e) => e.name === "NAWEAP" || e.name === "NACNST" || e.name === "NAREFN") ||
+            knownBuildings.some((b) => b.name === "NAWEAP" || b.name === "NACNST" || b.name === "NAREFN");
+        if (hasSovietBase) return false;
+    }
 
     // Require every own tank to have known full HP
     const allOwnFresh = armor.every(
@@ -94,13 +130,29 @@ export function shouldHoldTrickleAssault(
     freshAssault = false,
 ): boolean {
     const armorCount = armor.length;
-    if (enemyInfantry >= 8 && armorCount < 6 && !hasSiege) return true;
+    const hasEnemyVehicles = enemies.some(
+        (e) => ((e.type as any) === ObjectType.Vehicle || e.rules?.type === ObjectType.Vehicle) && !e.rules?.harvester,
+    );
+    // Tracked tanks CRUSH pure infantry swarms! Only require 6 tanks if enemy vehicles ALSO back up the infantry!
+    if (enemyInfantry >= 8 && armorCount < (hasEnemyVehicles ? 6 : 2) && !hasSiege) return true;
     if (tick >= 3600 && tick < 9000 && harvesters >= 1 && armorCount < 6 && !hasSiege) {
         if (enemies.length === 0) return true;
         if (freshAssault && armorCount >= 4 &&
             enemies.every(enemy => enemy.rules.harvester || enemy.name === "DOG" || enemy.name === "ADOG")) return true;
     }
     if (shouldHoldGrizzlyAssaultAgainstRhinos(armor, enemies, airCount, hasSiege)) return true;
+    // Also hold < 6 pure Grizzlies (`MTNK`) when `enemyIntel` remembers >= 3 Soviet Rhinos (`HTNK`/`APOC`) in shroud!
+    if (game && playerName && game.getPlayers && tick < 11500 && armorCount < 6 && !hasSiege && airCount < 2) {
+        const grizzlies = armor.filter((u) => u.name === "MTNK").length;
+        if (grizzlies > 0 && grizzlies === armorCount) {
+            const intel = updateEnemyIntel(game, playerName);
+            const visRhinos = enemies.filter((e) => e.name === "HTNK" || e.name === "APOC").length;
+            const memRhinos = [...intel.mobileUnits.values()].filter((m) => m.name === "HTNK" || m.name === "APOC").length;
+            if (Math.max(visRhinos, memRhinos) >= 3) {
+                return true;
+            }
+        }
+    }
     // Dynamic Vector Ambush: ONLY when outnumbered (`armorCount < mainArmy.count`) AND backed by own static defense
     // (`GTGCAN` / `TESLA` / `GAPILL` / `NALASR`), brace under our defensive umbrella as the enemy column approaches!
     if (game && playerName && game.getPlayers) {
@@ -167,9 +219,17 @@ export function shouldAllowBrutalSupportRequest(
     core: number,
     harvesters: number,
     credits = 0,
+    game?: GameApi,
+    playerName?: string,
 ): boolean {
     if (name === "ZEP") {
         return factories >= 1 && core >= 4 && harvesters >= 3;
+    }
+    if (name === "V3" && game && playerName && game.getPlayers) {
+        const doc = evaluateOpponentDoctrine(game, playerName);
+        if (doc.doctrine === "siege_tech_vs_turtle" && factories >= 1 && core >= 4 && harvesters >= 2 && credits >= 900) {
+            return true;
+        }
     }
     // Never dilute Soviet fast Rhino Flood (`HTNK`, speed 6) with slow kited `APOC` or interceptable `V3`!
     if (name === "V3" || name === "APOC") {
@@ -190,6 +250,19 @@ export function getBrutalEffectiveGiFloor(armorCount: number, defaultReserve: nu
     return armorCount >= 1 ? 2 : defaultReserve;
 }
 
+export function isSwarmDirectBaseAssault(homeThreatCount: number, armorCount: number): boolean {
+    return homeThreatCount >= 3 && armorCount >= 1;
+}
+
+export function scaleBrutalUnitPowerByHealth(unit: UnitData, basePower: number, difficulty?: string): number {
+    if (difficulty !== "brutal") return basePower;
+    if (typeof unit.hitPoints === "number" && typeof unit.maxHitPoints === "number" && unit.maxHitPoints > 0) {
+        const ratio = Math.max(0.05, Math.min(1, unit.hitPoints / unit.maxHitPoints));
+        return basePower * (0.4 + 0.6 * ratio);
+    }
+    return basePower;
+}
+
 /**
  * Prevent `searchUnexplored` from picking unreachable water, cliff, or off-island shroud tiles
  * (which previously trapped 20+ tanks oscillating for 13,000+ ticks on snow/water maps!).
@@ -200,16 +273,28 @@ export function isPassableGroundSearchTile(game: GameApi, tile: any, center: Vec
         return false;
     }
     if (game.mapApi?.findPath && game.mapApi?.getTile) {
-        const originTile = game.mapApi.getTile(Math.round(center.x), Math.round(center.y));
-        if (originTile && game.mapApi.isPassableTile?.(originTile, SpeedType.Track, false, false)) {
-            const path = game.mapApi.findPath(
-                SpeedType.Track,
-                { tile: originTile, onBridge: false },
-                { tile, onBridge: false },
-                { bestEffort: false, maxExpandedNodes: 4096 },
-            );
-            return path.some((n) => n.tile.rx === tile.rx && n.tile.ry === tile.ry);
+        let originTile = game.mapApi.getTile(Math.round(center.x), Math.round(center.y));
+        if (!originTile || !game.mapApi.isPassableTile?.(originTile, SpeedType.Track, false, false)) {
+            originTile = undefined;
+            for (let r = 1; r <= 3 && !originTile; r++) {
+                for (let dx = -r; dx <= r && !originTile; dx++) {
+                    for (let dy = -r; dy <= r && !originTile; dy++) {
+                        const cand = game.mapApi.getTile(Math.round(center.x) + dx, Math.round(center.y) + dy);
+                        if (cand && game.mapApi.isPassableTile?.(cand, SpeedType.Track, false, false)) {
+                            originTile = cand;
+                        }
+                    }
+                }
+            }
         }
+        if (!originTile) return false;
+        const path = game.mapApi.findPath(
+            SpeedType.Track,
+            { tile: originTile, onBridge: false },
+            { tile, onBridge: false },
+            { bestEffort: false, maxExpandedNodes: 4096, excludeNodes: () => false },
+        );
+        return path.some((n) => n.tile.rx === tile.rx && n.tile.ry === tile.ry);
     }
     return true;
 }
@@ -281,6 +366,9 @@ export function chooseBrutalStrategicObjective(
             return d >= 3 && d <= range + 1.5;
         });
 
+    const doc = game.getPlayers ? evaluateOpponentDoctrine(game, playerName) : undefined;
+    const weakSectorId = doc?.weakestAttackSector?.targetId;
+
     if (enemies.length > 0) {
         const scored = enemies.map((enemy) => {
             const pt = posOf(enemy);
@@ -311,6 +399,12 @@ export function chooseBrutalStrategicObjective(
                               ? sp(game, playerName, "assault.buildingTargetWeight")
                               : sp(game, playerName, "assault.otherTargetWeight");
 
+            if (weakSectorId !== undefined && enemy.id === weakSectorId && (doc?.weakestAttackSector?.sectorScore ?? 0) >= 85) {
+                value += 95;
+            } else if (doc?.weakestAttackSector && pt.distanceTo(doc.weakestAttackSector.focusPos) <= 8 && !isArmedDef) {
+                value += 45;
+            }
+
             const covering = countCoveringDefenses(pt, enemy.id);
 
             // Power-Cut Tactic: snipe unguarded power plants to turn off Prism/Tesla/Grand Cannon!
@@ -339,10 +433,11 @@ export function chooseBrutalStrategicObjective(
                 }
             }
 
-            // Late-war decisive finisher: crush enemy production (War Factory & Construction Yard) instead of chasing stray units!
-            if (game.getCurrentTick() >= 12000 && (forceRatio >= 1.35 || !hasEnemyCombatVehicles) && covering <= 1) {
-                if (enemy.rules.weaponsFactory) value += 55;
-                else if (enemy.rules.constructionYard) value += 50;
+            // Decisive All-Out Throat-Cut (`决战总攻号角响起或后期优势：全军集火直拆敌方重工与主基地!`):
+            const decisivePush = game.getPlayers ? isDecisiveAllOutWindow(game, playerName) : false;
+            if ((decisivePush || (game.getCurrentTick() >= 12000 && (forceRatio >= 1.35 || !hasEnemyCombatVehicles))) && covering <= 1) {
+                if (enemy.rules.weaponsFactory) value += decisivePush ? 95 : 55;
+                else if (enemy.rules.constructionYard) value += decisivePush ? 85 : 50;
             }
 
             value -= center.distanceTo(pt) * sp(game, playerName, "assault.targetDistancePenaltyFactor");
@@ -382,4 +477,263 @@ export function chooseBrutalStrategicObjective(
     }
 
     return undefined;
+}
+
+export function evaluateBrutalLanchesterPower(
+    game: GameApi,
+    playerName: string,
+    ownUnits: UnitData[],
+    visibleEnemies: UnitData[],
+    adjustedEnemy: { vehicles: number; defences: number; aircraft: number },
+    lightDefences: number,
+    enemyInfantry: number,
+): { ourPower: number; enemyPower: number; forceRatio: number } {
+    const frontScreenCount = ownUnits.filter((u) => ["HTNK", "MTNK", "APOC", "TNKD"].includes(u.name)).length;
+    const vetMult = (u: UnitData): number => {
+        const lvl = u.veteranLevel ?? 0;
+        if (lvl >= 2) return 2.15;
+        if (lvl >= 1) return 1.58;
+        return 1.0;
+    };
+
+    let ourPower = 0;
+    for (const u of ownUnits) {
+        const vm = vetMult(u);
+        const hpFactor = u.maxHitPoints > 0 ? 0.55 + 0.45 * Math.min(1, u.hitPoints / u.maxHitPoints) : 1;
+        let base = 0;
+        if (u.name === "HTNK") base = 100;
+        else if (u.name === "MTNK") base = 78;
+        else if (u.name === "MGTK") base = frontScreenCount >= 2 ? 135 : 105;
+        else if (u.name === "SREF") base = frontScreenCount >= 3 ? 132 : 72;
+        else if (u.name === "APOC") base = 185;
+        else if (u.name === "TNKD") base = 122;
+        else if (u.name === "TTNK") base = 96;
+        else if (u.name === "HTK" || u.name === "FV") base = 48;
+        else if (u.name === "JUMPJET") base = 72;
+        else if (u.name === "ZEP") base = 220;
+        else if (u.name === "DESO") base = 85;
+        else if ((u.type as any) === ObjectType.Infantry) base = u.name === "E1" ? 18 : 14;
+        ourPower += base * vm * hpFactor;
+    }
+
+    const visEnemyVehicles = visibleEnemies.filter(
+        (e) =>
+            ((e.type as any) === ObjectType.Vehicle || e.rules?.type === ObjectType.Vehicle) &&
+            e.rules?.isSelectableCombatant &&
+            !e.rules?.harvester,
+    );
+    let enemyVehPower = 0;
+    for (const ev of visEnemyVehicles) {
+        const vm = vetMult(ev);
+        if (ev.name === "HTNK") enemyVehPower += 100 * vm;
+        else if (ev.name === "MTNK") enemyVehPower += 78 * vm;
+        else if (ev.name === "APOC") enemyVehPower += 185 * vm;
+        else if (ev.name === "MGTK") enemyVehPower += 130 * vm;
+        else if (ev.name === "SREF") enemyVehPower += 120 * vm;
+        else if (ev.name === "TNKD") enemyVehPower += 120 * vm;
+        else if (ev.name === "TTNK") enemyVehPower += 95 * vm;
+        else if (ev.name === "HTK" || ev.name === "FV") enemyVehPower += 48 * vm;
+        else enemyVehPower += 85 * vm;
+    }
+    const unseenVehCount = Math.max(0, adjustedEnemy.vehicles - visEnemyVehicles.length);
+    enemyVehPower += unseenVehCount * 92;
+
+    if (game.getPlayers && isEnemySplitByMultiFront(game, playerName)) {
+        enemyVehPower *= 0.78;
+    }
+
+    const heavyDefs = Math.max(0, adjustedEnemy.defences - lightDefences);
+    const enemyPower =
+        enemyVehPower +
+        heavyDefs * sp(game, playerName, "assault.heavyDefensePower") +
+        lightDefences * sp(game, playerName, "assault.lightDefensePower") +
+        enemyInfantry * sp(game, playerName, "assault.infantryPower") +
+        adjustedEnemy.aircraft * sp(game, playerName, "assault.airUnitPower");
+
+    const forceRatio = enemyPower > 0 ? ourPower / enemyPower : sp(game, playerName, "assault.noEnemyForceRatio");
+    return { ourPower, enemyPower, forceRatio };
+}
+
+export function evaluateMainFrontStandoffAndHysteresis(
+    game: GameApi,
+    playerName: string,
+    rawAttacking: boolean,
+    defendingHome: boolean,
+    incomingStrikeForce: boolean,
+    holdingSovietReserve: boolean,
+    armor: UnitData[],
+    enemies: UnitData[],
+    armyCenter: Vector2,
+    rally: Vector2,
+    forceRatio: number,
+    fallbackDir?: Vector2,
+): { attacking: boolean; standoffTarget?: Vector2; leashRadius?: number } {
+    if (!game.getPlayers || !game.mapApi?.getTile || holdingSovietReserve) {
+        return { attacking: rawAttacking };
+    }
+
+    const tick = game.getCurrentTick();
+    const playerData = game.getPlayerData(playerName);
+    const home = playerData.startLocation ?? rally;
+
+    let wantAttack = rawAttacking;
+    if (!wantAttack && !defendingHome && !incomingStrikeForce) {
+        if (isDecisiveAllOutWindow(game, playerName)) {
+            wantAttack = true;
+        } else if (armor.length >= 6 && forceRatio >= 1.02 && isEnemySplitByMultiFront(game, playerName)) {
+            wantAttack = true;
+        }
+    }
+
+    if (defendingHome) {
+        updateMainFrontPosture(game, playerName, "defending_home", armyCenter);
+        return { attacking: wantAttack };
+    }
+
+    const visEnemyTanksNow = enemies.filter(
+        (e) => ((e.type as any) === ObjectType.Vehicle || e.rules?.type === ObjectType.Vehicle) && e.rules?.isSelectableCombatant && !e.rules?.harvester,
+    ).length;
+    // Active Military Ore-Expansion Clearing (`主页矿枯竭且有兵力优势时，派坦克把下一片富矿打下来护矿!`):
+    if (
+        !wantAttack &&
+        !incomingStrikeForce &&
+        tick >= 6600 &&
+        armor.length >= 4 &&
+        armor.length >= visEnemyTanksNow + 2 &&
+        game.mapApi?.getAllTilesResourceData
+    ) {
+        const patches = getVisibleResourcePatches(game, playerData);
+        const servedSafeOre = patches
+            .filter((p) => p.isServed && p.isSafe)
+            .reduce((sum, p) => sum + p.oreValue + p.gemValue, 0);
+        if (servedSafeOre < 2200) {
+            const bestExpansionOre = patches
+                .filter((p) => !p.isServed && p.oreValue + p.gemValue >= 1200 && p.distToStart <= 72)
+                .map((p) => ({
+                    p,
+                    conf: evaluateEngagementConfidence(game, playerName, armor, p.center, 14).winConfidence,
+                }))
+                .filter((x) => x.conf >= 0.62)
+                .sort((a, b) => (b.p.oreValue + b.p.gemValue * 1.5) - (a.p.oreValue + a.p.gemValue * 1.5) || a.p.distToStart - b.p.distToStart)[0];
+            if (bestExpansionOre) {
+                updateMainFrontPosture(game, playerName, "standoff_poke", bestExpansionOre.p.center);
+                return { attacking: false, standoffTarget: bestExpansionOre.p.center, leashRadius: 14 };
+            }
+        }
+    }
+
+    const knownBuildings = getKnownEnemyBuildings(game, playerName);
+    const moveSummary = getEnemyMovementSummary(game, playerName);
+    const hasOpeningScoutIntel =
+        knownBuildings.length > 0 ||
+        Boolean(moveSummary.mainArmy) ||
+        enemies.some(
+            (e) =>
+                (e.type as any) === ObjectType.Building ||
+                (!e.rules?.harvester && e.name !== "DOG" && e.name !== "ADOG" && e.rules?.isSelectableCombatant),
+        );
+
+    const knownEnemyCounts = getMemoryAdjustedEnemyCounts(game, playerName, visEnemyTanksNow, 0, 0);
+    const knownEnemyTanks = Math.max(visEnemyTanksNow, knownEnemyCounts.vehicles);
+
+    const canStandoffPoke =
+        !wantAttack &&
+        !incomingStrikeForce &&
+        hasOpeningScoutIntel &&
+        tick >= 7200 &&
+        armor.length >= 6 &&
+        armor.length >= knownEnemyTanks + 2 &&
+        forceRatio >= 1.15;
+
+    const desiredPosture = wantAttack ? "all_out_assault" : canStandoffPoke ? "standoff_poke" : "regrouping";
+    const lockedPosture = updateMainFrontPosture(game, playerName, desiredPosture, armyCenter);
+    const finalAttacking = lockedPosture === "all_out_assault";
+
+    if (finalAttacking) {
+        return { attacking: true };
+    }
+
+    if (lockedPosture !== "standoff_poke") {
+        if (armyCenter.distanceTo(rally) > 16 && visEnemyTanksNow >= armor.length && game.mapApi?.findPath) {
+            const escape = planRetreatCorridor(game, playerName, armyCenter, rally);
+            if (escape.waypoints.length > 0) {
+                return { attacking: false, standoffTarget: escape.waypoints[0], leashRadius: 7 };
+            }
+        }
+        return { attacking: false };
+    }
+
+    const localConf = evaluateEngagementConfidence(game, playerName, armor, armyCenter, 13);
+    if (localConf.verdict === "retreat_avoid" && armyCenter.distanceTo(rally) > 10) {
+        const escape = planRetreatCorridor(game, playerName, armyCenter, rally);
+        return { attacking: false, standoffTarget: escape.waypoints[0] ?? rally, leashRadius: 8 };
+    }
+
+    const armedTowers = [
+        ...enemies
+            .filter((e) => isArmedEnemyStructure(e))
+            .map((e) => ({ pos: posOf(e), r: Math.max(6.5, estimatedDefenseRange(e, game)) })),
+        ...knownBuildings
+            .filter((b) => b.isArmedDefense)
+            .map((b) => ({
+                pos: new Vector2(b.tile.rx, b.tile.ry),
+                r: b.name === "GTGCAN" ? 15.5 : ["TESLA", "ATESLA"].includes(b.name) ? 8.5 : 6.5,
+            })),
+    ];
+
+    const enemyFocus =
+        moveSummary.mainArmy?.centroid ??
+        (knownBuildings[0] ? new Vector2(knownBuildings[0].tile.rx, knownBuildings[0].tile.ry) : undefined) ??
+        fallbackDir;
+    if (!enemyFocus || enemyFocus.distanceTo(home) < 20) {
+        return { attacking: false };
+    }
+
+    const closeEnemyTanks = enemies.filter(
+        (e) =>
+            ((e.type as any) === ObjectType.Vehicle || e.rules?.type === ObjectType.Vehicle) &&
+            e.rules?.isSelectableCombatant &&
+            !e.rules?.harvester &&
+            posOf(e).distanceTo(armyCenter) <= 9.5,
+    );
+    if (closeEnemyTanks.length >= armor.length + 1 && forceRatio < 0.98) {
+        const escape = planRetreatCorridor(game, playerName, armyCenter, rally);
+        return { attacking: false, standoffTarget: escape.waypoints[0] ?? rally, leashRadius: 9 };
+    }
+
+    const exposedPrey = enemies
+        .filter((e) => {
+            if (e.zone === ZoneType.Air || (e.type as any) === ObjectType.Building) return false;
+            const pt = posOf(e);
+            if (pt.distanceTo(armyCenter) > 12) return false;
+            if (armedTowers.some((t) => pt.distanceTo(t.pos) <= t.r + 2.5)) return false;
+            return e.rules?.harvester || closeEnemyTanks.length <= Math.max(2, armor.length - 1);
+        })
+        .sort((a, b) => (a.rules?.harvester === b.rules?.harvester ? posOf(a).distanceTo(armyCenter) - posOf(b).distanceTo(armyCenter) : a.rules?.harvester ? -1 : 1))[0];
+    if (exposedPrey) {
+        return { attacking: false, standoffTarget: posOf(exposedPrey), leashRadius: 11 };
+    }
+
+    const axis = enemyFocus.clone().sub(home);
+    const totalDist = axis.length();
+    const dir = axis.clone().multiplyScalar(1 / totalDist);
+    let advanceDist = Math.min(totalDist * 0.62, totalDist - 13);
+    if (moveSummary.mainArmy) {
+        const distToEnemyBall = moveSummary.mainArmy.centroid.distanceTo(home);
+        advanceDist = Math.min(advanceDist, Math.max(12, distToEnemyBall - 8.5));
+    }
+    for (const t of armedTowers) {
+        const proj = (t.pos.x - home.x) * dir.x + (t.pos.y - home.y) * dir.y;
+        if (proj > 0) advanceDist = Math.min(advanceDist, Math.max(10, proj - (t.r + 3.5)));
+    }
+    advanceDist = Math.max(10, advanceDist);
+
+    const rawAnchor = new Vector2(Math.round(home.x + dir.x * advanceDist), Math.round(home.y + dir.y * advanceDist));
+    const stagedAnchor = selectTerrainAdvantageStagingPoint(game, playerData, rawAnchor);
+    const checkTile = game.mapApi.getTile(stagedAnchor.x, stagedAnchor.y);
+    if (checkTile && isPassableGroundSearchTile(game, checkTile, armyCenter)) {
+        getMultiFrontState(game, playerName).mainFrontAnchor = stagedAnchor.clone();
+        return { attacking: false, standoffTarget: stagedAnchor, leashRadius: 11 };
+    }
+    return { attacking: false };
 }

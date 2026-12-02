@@ -3,7 +3,7 @@ import { BuildStatus } from "@/game/gameobject/Building";
 import { GameApi, ObjectType, PlayerData, QueueStatus, QueueType, UnitData, Vector2, ZoneType } from "../../game-api";
 import { getVisibleResourcePatches } from "../logic/building/baseStretchPlacement";
 import { getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getHighScalingMinerPriority,
-    getLateWarFloatingFactoryPriority } from "../logic/building/brutalEconomyBoost";
+    getLateWarFloatingFactoryPriority, shouldReadyUrgentSecondFactory } from "../logic/building/brutalEconomyBoost";
 import { ResourceTransitionPlanner, type ResourceTransitionPlan } from "../logic/building/resourceTransition";
 import { CAMPAIGN_QUEUES, CASH_FORECAST_TICKS, campaignBuildTicks, canFundCampaignDevelopment,
     remainingQueueCost, type OwnQueueSnapshot } from "../logic/building/campaignProductionBudget";
@@ -212,11 +212,13 @@ export class BrutalCampaignPlanner {
             this.previousAssets = assetsKey;
         }
         if (intent !== "develop") this.pendingDevelopment = undefined;
+        const safeCoreCount = sp(game, data.name, 'economy.safeExpansionCoreCount');
         const guardedIncome = intent === "develop" && !homeThreat && !data.power?.isLowPower &&
+            ((tick >= 4800 && core.filter(unit => unit.zone === ZoneType.Ground &&
+                unit.hitPoints! >= unit.maxHitPoints! * sp(game, data.name, 'assault.lateAdvantageMinHpFraction')).length >= safeCoreCount) ||
             factories.some(factory => core.filter(unit => unit.zone === ZoneType.Ground && unit.name === tankName &&
                 unit.hitPoints! >= unit.maxHitPoints! * sp(game, data.name, 'assault.lateAdvantageMinHpFraction') &&
-                pointOf(unit).distanceTo(pointOf(factory)) <= sp(game, data.name, 'pressure.armyHomeThreatRadius')).length >=
-                    sp(game, data.name, 'economy.safeExpansionCoreCount'));
+                pointOf(unit).distanceTo(pointOf(factory)) <= sp(game, data.name, 'pressure.armyHomeThreatRadius')).length >= safeCoreCount));
         let resourceTransition = this.resources.update({
             game, player: data, miners, enemies, refineries: units.filter(unit => unit.rules.refinery),
             refineryRule: rules.find(unit => unit.refinery),
@@ -249,7 +251,8 @@ export class BrutalCampaignPlanner {
             if (!Number.isFinite(miner.harvestedOre) || !Number.isFinite(miner.harvestedGems)) continue;
             const value = miner.harvestedOre! * ore + miner.harvestedGems! * gem;
             const prior = this.previousCargo.get(miner.id);
-            if (prior && value === 0 && refineries.some(ref => pointOf(ref).distanceTo(pointOf(miner)) <= 7)) {
+            if (prior && ((value === 0 && refineries.some(ref => pointOf(ref).distanceTo(pointOf(miner)) <= 8)) ||
+                (value > 0 && value < prior && refineries.some(ref => pointOf(ref).distanceTo(pointOf(miner)) <= 14)))) {
                 this.deposits.push({ tick, value: prior });
             }
             cargo.set(miner.id, value);
@@ -290,7 +293,8 @@ export class BrutalCampaignPlanner {
         }
 
         const forecast = (operation: CampaignDevelopment, rule: UnitData["rules"]) => {
-            if (!guardedIncome || (operation !== "refinery" && operation !== "miner")) return CASH_FORECAST_TICKS;
+            const allowExtendedStructureForecast = tick >= 5600 && incomePerTick > 0 && (operation === "factory" || operation === "tech");
+            if (!guardedIncome || (operation !== "refinery" && operation !== "miner" && !allowExtendedStructureForecast)) return CASH_FORECAST_TICKS;
             const buildTicks = campaignBuildTicks(game, operation === "miner" ? factories : yards, rule.cost, rule.buildTimeMultiplier);
             return Math.max(CASH_FORECAST_TICKS, Math.min(INCOME_WINDOW, buildTicks ?? CASH_FORECAST_TICKS));
         };
@@ -325,7 +329,8 @@ export class BrutalCampaignPlanner {
         const servedValue = patches.filter(patch => patch.isServed).reduce((total, patch) => total + patch.oreValue + patch.gemValue, 0);
         const reachableExpansion = patches.some(patch => !patch.isServed && patch.distToRefinery <= 18 &&
             patch.oreValue + patch.gemValue >= (refinery?.cost ?? Infinity));
-        if (refinery && refineries < 3 &&
+        const urgentSecondFactory = !!factory && factories === 1 && miners >= 4;
+        if (!urgentSecondFactory && refinery && refineries < 3 &&
             (limits.transitionSite || refineries === 1 && servedValue >= refinery.cost ||
                 reachableExpansion && servedValue < refinery.cost * 2)) {
             const choice = offer("refinery", refinery);
@@ -337,19 +342,24 @@ export class BrutalCampaignPlanner {
         }
 
         const armoredThreat = enemies.some(enemy => enemy.name === "HTNK" || enemy.name === "APOC");
-        if (tech && !hasLab && miners >= 3 && armor >= 6 && armoredThreat) {
+        if (tech && !hasLab && miners >= 2 && armor >= 6 && armoredThreat) {
             const choice = offer("tech", tech);
             if (choice) return choice;
         }
         const supplyingArmor = vehicle.status === QueueStatus.Active && vehicle.items.some(item => CORE_ARMOR.has(item.rules.name));
-        if (factory && factories < 3 && miners >= 3 && armor >= 4 && supplyingArmor &&
-            incomePerTick * INVESTMENT_WINDOW >= factory.cost / 2) {
+        const readyForSecondFactory = !!factory && tick >= 5600 && factories === 1 && (
+            (miners >= 3 && armor >= 4 && (supplyingArmor || data.credits >= 1400) && (incomePerTick * INVESTMENT_WINDOW >= factory.cost * 0.3 || data.credits >= 1900)) ||
+            shouldReadyUrgentSecondFactory(miners, armor, data.credits, incomePerTick, INVESTMENT_WINDOW, factory.cost)
+        );
+        if (factory && factories < 3 && miners >= 3 &&
+            ((armor >= 4 && supplyingArmor && incomePerTick * INVESTMENT_WINDOW >= factory.cost / 2) || readyForSecondFactory ||
+                (tick >= 7200 && factories === 2 && miners >= 5 && armor >= 6 && data.credits >= 2500))) {
             const choice = offer("factory", factory);
             if (choice) return choice;
         }
 
         if (!limits.scaleSafely) return undefined;
-        const factoryPriority = factory && supplyingArmor && armor >= 4
+        const factoryPriority = factory && (supplyingArmor || (tick >= 5600 && factories <= 2 && data.credits >= 1500)) && (armor >= 4 || urgentSecondFactory)
             ? getLateWarFloatingFactoryPriority(game, factories, refineries, miners, data.credits) ?? 0 : 0;
         const options = [
             { operation: "tech", rule: tech, priority: tech?.name === "GATECH" && !hasLab

@@ -32,24 +32,29 @@ export function issueBrutalScoutOrder(
         return Boolean(getCombatWeapon(e, unit, false, game));
     });
 
-    // Bite isolated enemy scout dog or oil-capturing engineer if no heavy gun covers it
     if (unit.name === "DOG" || unit.name === "ADOG") {
         const prey = enemies
             .filter((e) => {
                 if (!["DOG", "ADOG", "ENGINEER", "SENGINEER", "SPY"].includes(e.name)) return false;
                 const d = origin.distanceTo(posOf(e));
-                if (d > 4.5) return false;
+                if (d > 4.6) return false;
                 const coveredByGun = dangerousEnemies.some((gun) => {
                     const gunRange = isArmedEnemyStructure(gun)
                         ? estimatedDefenseRange(gun, game)
                         : (getCombatWeapon(gun, unit, false, game)?.range ?? 5);
-                    return posOf(e).distanceTo(posOf(gun)) <= gunRange + 2.5;
+                    return posOf(e).distanceTo(posOf(gun)) <= gunRange + 2.8;
                 });
                 return !coveredByGun;
             })
             .sort((a, b) => origin.distanceTo(posOf(a)) - origin.distanceTo(posOf(b)) || a.id - b.id)[0];
 
         if (prey) {
+            const dPrey = origin.distanceTo(posOf(prey));
+            const isEnemyDog = prey.name === "DOG" || prey.name === "ADOG";
+            if (isEnemyDog && dPrey > 2.2 && dPrey <= 3.8 && !unit.isIdle) {
+                actionsApi.orderUnits([unit.id], OrderType.Stop);
+                return;
+            }
             actionsApi.orderUnits([unit.id], OrderType.Attack, prey.id);
             return;
         }

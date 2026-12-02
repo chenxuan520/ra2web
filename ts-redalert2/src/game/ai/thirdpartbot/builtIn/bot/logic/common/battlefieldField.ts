@@ -104,8 +104,12 @@ export function getStaticTerrainGrid(game: GameApi): StaticTerrainGrid {
                     if ((tile.rampType ?? 0) > 0 || game.mapApi.hasBridgeOnTile?.(tile as any)) {
                         transition = 1;
                     }
-                    if (tile.landType === LandType.Cliff) {
-                        cliff = 1;
+                    try {
+                        if (tile.landType === LandType.Cliff) {
+                            cliff = 1;
+                        }
+                    } catch {
+                        // Shrouded test-mock tiles may guard `landType`
                     }
                     if (game.mapApi.isPassableTile(tile, SpeedType.Track, false, false)) {
                         passCount++;

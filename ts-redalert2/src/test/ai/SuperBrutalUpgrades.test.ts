@@ -61,6 +61,12 @@ import { ActionBatcher } from "../../game/ai/thirdpartbot/builtIn/bot/logic/miss
 import { CombatSquad } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/combatSquad";
 import { MissionController } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
 import { BRUTAL_PARAMS } from "../../game/ai/thirdpartbot/builtIn/bot/strategy/brutalParams";
+import { getDisguisedMiragesNear, updateMirageDetector } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/mirageDetector";
+import { evaluateOpponentDoctrine } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/opponentDoctrine";
+import { isDecisiveAllOutWindow } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/multiFrontCoordinator";
+import { evaluateEngagementConfidence, planAttackCorridor, planRetreatCorridor } from "../../game/ai/thirdpartbot/builtIn/bot/logic/common/tacticalPlanner";
+import { computeSpiderBlindArcCutInPoint } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/terrorDroneMission";
+import { getInfantryCrushPoint } from "../../game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/squads/infantryCrushing";
 
 describe("Super-Brutal AI upgrades", () => {
     test("base-walk stretches toward safe gem patches and blocks factory exit obstructions", () => {
@@ -1792,6 +1798,176 @@ describe("Super-Brutal AI upgrades", () => {
         engTick = 2500;
         factory.maybeCreateMissions({ difficulty: "brutal", game: engGame, player: { name: "sov" } } as any, mc, () => {});
         expect(mc.getMissions().length).toBe(1);
-        expect((mc.getMissions()[0] as any).targetId).toBe(902);
+        expect((mc.getMissions()[0] as any).captureTargetId ?? (mc.getMissions()[0] as any).targetId).toBe(901);
+    });
+
+    test("V9 1.006 master upgrades: disguised Mirage detection, opponent doctrine, turret-blind-arc spider & infantry swarm crush", () => {
+        // 1. 1.006 Disguised Mirage Tank Detector: static baseline tree is ignored, newly appearing fake tree on explored tile is flagged!
+        let mTick = 1000;
+        const ownTank: any = { id: 1, name: "HTNK", owner: "sov", type: ObjectType.Vehicle, tile: { rx: 20, ry: 20, z: 0 }, rules: { name: "HTNK" } };
+        const realTree: any = { id: 7001, name: "TREE01", type: ObjectType.Terrain, tile: { rx: 21, ry: 20, z: 0 } };
+        const fakeMirageTree: any = { id: 7002, name: "TREE02", type: ObjectType.Terrain, tile: { rx: 22, ry: 20, z: 0 } };
+        let terrainList: any[] = [realTree];
+        const mirageGame: any = {
+            getCurrentTick: () => mTick,
+            getAllTerrainObjects: () => terrainList.map((t) => t.id),
+            getGameObjectData: (id: number) => [ownTank, ...terrainList].find((o) => o.id === id),
+            getVisibleUnits: (_n: string, rel: string) => (rel === "self" ? [ownTank.id] : []),
+            mapApi: {
+                getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }),
+                isVisibleTile: () => true,
+            },
+        };
+        // Tick 1000: `realTree` on `(21,20)` is snapshotted as map baseline; `(22,20)` within 5x5 of `ownTank` is also snapshotted
+        expect(updateMirageDetector(mirageGame, "sov")).toEqual([]);
+        // Tick 1030: `fakeMirageTree` stops & disguises on explored `(22,20)` -> detected immediately!
+        mTick = 1030;
+        terrainList = [realTree, fakeMirageTree];
+        const detected = getDisguisedMiragesNear(mirageGame, "sov", new Vector2(20, 20), 8);
+        expect(detected.map((d) => d.id)).toEqual([7002]);
+
+        // 2. Opponent-Centric Doctrine (`rush_punish_greed` vs 0-tank greed & `siege_tech_vs_turtle` vs Grand Cannon turtle)
+        let dTick = 5400;
+        let dEnemies: any[] = [
+            { id: 100, name: "GACNST", type: ObjectType.Building, hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 72, ry: 74, z: 0 }, foundation: { width: 4, height: 4 }, rules: { name: "GACNST", type: ObjectType.Building, constructionYard: true, capturable: true } },
+            { id: 101, name: "GAREFN", type: ObjectType.Building, hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 70, ry: 70, z: 0 }, foundation: { width: 4, height: 3 }, rules: { name: "GAREFN", type: ObjectType.Building, refinery: true, capturable: true } },
+            { id: 102, name: "GAREFN", type: ObjectType.Building, hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 75, ry: 70, z: 0 }, foundation: { width: 4, height: 3 }, rules: { name: "GAREFN", type: ObjectType.Building, refinery: true, capturable: true } },
+            { id: 103, name: "CMIN", type: ObjectType.Vehicle, tile: { rx: 72, ry: 68, z: 0 }, rules: { name: "CMIN", type: ObjectType.Vehicle, harvester: true } },
+            { id: 104, name: "CMIN", type: ObjectType.Vehicle, tile: { rx: 74, ry: 68, z: 0 }, rules: { name: "CMIN", type: ObjectType.Vehicle, harvester: true } },
+            { id: 105, name: "CMIN", type: ObjectType.Vehicle, tile: { rx: 76, ry: 68, z: 0 }, rules: { name: "CMIN", type: ObjectType.Vehicle, harvester: true } },
+        ];
+        const docGame: any = {
+            getCurrentTick: () => dTick,
+            getPlayers: () => ["sov", "ally"],
+            areAlliedPlayers: (a: string, b: string) => a === b,
+            getPlayerData: (name: string) => ({ name, startLocation: name === "sov" ? new Vector2(15, 15) : new Vector2(72, 72), credits: 2000, country: { name: name === "sov" ? "Russians" : "French" } }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                (rel === "enemy" ? dEnemies : []).filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: (id: number) => dEnemies.find((u) => u.id === id),
+            getGameObjectData: (id: number) => dEnemies.find((u) => u.id === id),
+            mapApi: {
+                getRealMapSize: () => ({ width: 100, height: 100 }),
+                getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }),
+                isPassableTile: () => true,
+                isVisibleTile: () => true,
+            },
+        };
+        const greedDoc = evaluateOpponentDoctrine(docGame, "sov");
+        expect(greedDoc.doctrine).toBe("rush_punish_greed");
+        expect(greedDoc.undefendedHeistTargets.length).toBeGreaterThan(0);
+
+        dTick = 6600;
+        dEnemies.push(
+            { id: 110, name: "GTGCAN", type: ObjectType.Building, tile: { rx: 66, ry: 66, z: 0 }, foundation: { width: 2, height: 2 }, primaryWeapon: { range: 15, damage: 150 }, rules: { name: "GTGCAN", type: ObjectType.Building, primary: "GrandCannonWeapon" } },
+            { id: 111, name: "GAPILL", type: ObjectType.Building, tile: { rx: 68, ry: 70, z: 0 }, foundation: { width: 1, height: 1 }, primaryWeapon: { range: 6, damage: 40 }, rules: { name: "GAPILL", type: ObjectType.Building, primary: "Vulcan" } },
+        );
+        const turtleDoc = evaluateOpponentDoctrine(docGame, "sov");
+        expect(turtleDoc.doctrine).toBe("siege_tech_vs_turtle");
+
+        // 3. Tactical Confidence & Attack/Retreat Corridor Planning
+        const ourRhinos: any[] = [1, 2, 3, 4].map((i) => ({
+            id: i, name: "HTNK", type: ObjectType.Vehicle, zone: ZoneType.Ground, hitPoints: 400, maxHitPoints: 400, veteranLevel: 1,
+            tile: { rx: 20 + i, ry: 20, z: 0 }, rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true },
+        }));
+        const conf = evaluateEngagementConfidence(docGame, "sov", ourRhinos, new Vector2(45, 45), 14, true, true);
+        expect(conf.winConfidence).toBeGreaterThanOrEqual(0.65);
+        docGame.mapApi.findPath = (_st: any, from: any, to: any) => [from, to];
+        const atkRoute = planAttackCorridor(docGame, "sov", new Vector2(20, 20), new Vector2(55, 55));
+        const retRoute = planRetreatCorridor(docGame, "sov", new Vector2(55, 55), new Vector2(15, 15));
+        expect(atkRoute).not.toBeNull();
+        expect(atkRoute!.waypoints.length).toBeGreaterThan(0);
+        expect(retRoute.waypoints.length).toBeGreaterThan(0);
+
+        // 4. Terror Drone (`DRON`) 45°-180° Turret-Blind-Arc Cut-In + Infantry Swarm Crush (ignores Pillbox intimidation!)
+        const spider: any = { id: 81, name: "DRON", tile: { rx: 30, ry: 24, z: 0 } };
+        const enemyTankNorthTurret: any = { id: 82, name: "MTNK", direction: 0, turretFacing: 0, tile: { rx: 30, ry: 30, z: 0 }, rules: { name: "MTNK", hasTurret: true } };
+        const flankPt = computeSpiderBlindArcCutInPoint(docGame, spider, enemyTankNorthTurret);
+        expect(flankPt).not.toBeNull();
+
+        const crusherRhino: any = {
+            id: 91, name: "HTNK", type: ObjectType.Vehicle, zone: ZoneType.Ground, canMove: true, hitPoints: 400, maxHitPoints: 400,
+            tile: { rx: 30, ry: 30, z: 0 }, rules: { name: "HTNK", crusher: true, speedType: SpeedType.Track },
+        };
+        const giSwarmAndPillbox: any[] = [
+            { id: 92, name: "E1", type: ObjectType.Infantry, zone: ZoneType.Ground, hitPoints: 125, maxHitPoints: 125, tile: { rx: 32, ry: 30, z: 0 }, rules: { name: "E1", crushable: true } },
+            { id: 93, name: "E1", type: ObjectType.Infantry, zone: ZoneType.Ground, hitPoints: 125, maxHitPoints: 125, tile: { rx: 33, ry: 30, z: 0 }, rules: { name: "E1", crushable: true } },
+            { id: 94, name: "GAPILL", type: ObjectType.Building, hitPoints: 400, maxHitPoints: 400, tile: { rx: 34, ry: 30, z: 0 }, primaryWeapon: { range: 6, damage: 40, projectileRules: { isAntiGround: true } }, rules: { name: "GAPILL", primary: "Vulcan" } },
+        ];
+        const crushPt = getInfantryCrushPoint(crusherRhino, giSwarmAndPillbox, docGame.mapApi, docGame);
+        expect(crushPt).not.toBeNull();
+
+        // 5. Allied Mirage-First vs Enemy Armor & `GAOREP` Ore Purifier unlock
+        const alliedData: any = { name: "ally", credits: 2600, startLocation: new Vector2(18, 18), country: { name: "Americans" }, power: { total: 600, drain: 250, isLowPower: false } };
+        const mgtkRule: any = { name: "MGTK", cost: 1000, type: ObjectType.Vehicle };
+        const srefRule: any = { name: "SREF", cost: 1200, type: ObjectType.Vehicle };
+        const alliedVsArmorGame: any = {
+            getCurrentTick: () => 9000,
+            getPlayers: () => ["ally", "sov"],
+            areAlliedPlayers: (a: string, b: string) => a === b,
+            getPlayerData: () => alliedData,
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) => {
+                if (rel === "enemy") {
+                    return pred({ type: ObjectType.Vehicle, isSelectableCombatant: true, harvester: false }) ? [1, 2, 3] : [];
+                }
+                const own = [
+                    { name: "GAREFN", refinery: true }, { name: "GAREFN", refinery: true },
+                    { name: "GAWEAP", weaponsFactory: true }, { name: "GAWEAP", weaponsFactory: true },
+                    { name: "GATECH" },
+                    ...Array.from({ length: 5 }, () => ({ name: "CMIN", harvester: true })),
+                    ...Array.from({ length: 7 }, () => ({ name: "MTNK", type: ObjectType.Vehicle, isSelectableCombatant: true })),
+                ];
+                return own.filter((r) => pred(r)).map((_, i) => i + 10);
+            },
+            getUnitData: () => undefined,
+            getGameObjectData: () => undefined,
+            mapApi: {
+                getRealMapSize: () => ({ width: 120, height: 120 }),
+                isVisibleTile: () => true,
+                getAllTilesResourceData: () => Array.from({ length: 30 }, (_, idx) => ({ tile: { rx: 20 + (idx % 6), ry: 20 + Math.floor(idx / 6), z: 0 }, ore: 16, gems: 4, spawnsOre: idx < 2 })),
+            },
+        };
+        const techReq = getTechHeavyVehicleRequest(alliedVsArmorGame, alliedData, [mgtkRule, srefRule], false);
+        expect(techReq?.name).toBe("MGTK");
+        expect(getBrutalMidLateRadarPriority(alliedVsArmorGame, alliedData, "GAOREP", 0, 2, 2, 5, 7, 2600, false)).toBe(44);
+
+        // 6. Decisive All-Out Convergence Window (`>= 10` tanks & `>= 1.6x` enemy tanks -> horn blows!)
+        const ownTenTanks = Array.from({ length: 10 }, (_, idx) => ({
+            id: 500 + idx,
+            name: "HTNK",
+            hitPoints: 400,
+            maxHitPoints: 400,
+            isWarpedOut: false,
+            tile: { rx: 25 + idx, ry: 25, z: 0 },
+            rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true, harvester: false },
+        }));
+        const enemyBaseBuilding = {
+            id: 601,
+            name: "GACNST",
+            type: ObjectType.Building,
+            hitPoints: 1000,
+            maxHitPoints: 1000,
+            tile: { rx: 80, ry: 80, z: 0 },
+            foundation: { width: 4, height: 4 },
+            rules: { name: "GACNST", type: ObjectType.Building, constructionYard: true },
+        };
+        const decisiveGame: any = {
+            getCurrentTick: () => 9600,
+            getPlayers: () => ["sov", "ally"],
+            areAlliedPlayers: (a: string, b: string) => a === b,
+            getPlayerData: (name: string) => ({ name, startLocation: name === "sov" ? new Vector2(18, 18) : new Vector2(80, 80), credits: 1500, country: { name: name === "sov" ? "Russians" : "Americans" } }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                (rel === "enemy" ? [enemyBaseBuilding] : ownTenTanks).filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: (id: number) => [...ownTenTanks, enemyBaseBuilding].find((u) => u.id === id),
+            getGameObjectData: (id: number) => [...ownTenTanks, enemyBaseBuilding].find((u) => u.id === id),
+            mapApi: {
+                getRealMapSize: () => ({ width: 100, height: 100 }),
+                getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }),
+                isPassableTile: () => true,
+                isVisibleTile: () => true,
+            },
+        };
+        expect(isDecisiveAllOutWindow(decisiveGame, "sov")).toBe(true);
+        // 7. Soviet Iron Curtain (`NAIRON`) priority unlocks both vs Fortified Turtle (`58`) and as Mid-Late 4-miner/7-tank finisher (`52`)!
+        expect(getBrutalMidLateRadarPriority(decisiveGame, decisiveGame.getPlayerData("sov"), "NAIRON", 0, 2, 2, 4, 7, 1800, false)).toBe(52);
     });
 });

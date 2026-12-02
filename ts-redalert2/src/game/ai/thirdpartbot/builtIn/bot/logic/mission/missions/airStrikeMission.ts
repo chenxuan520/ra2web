@@ -97,41 +97,56 @@ export class AirStrikeMission extends Mission {
                 }
             }
 
-            // Coordinate armed jets onto the highest-value safe ground target
             if (armedJets.length > 0) {
                 const center = posOf(armedJets[0]);
-                const target = enemies
+                const scoredCandidates = enemies
                     .filter((e) => {
                         if (e.zone === ZoneType.Air) return false;
                         if (!getCombatWeapon(armedJets[0], e, false, game)) return false;
-                        // Avoid flying 1-2 jets into lethal overlapping SAM/Flak batteries
                         const risk = aaRiskAt(posOf(e));
                         return risk <= armedJets.length * 18;
                     })
                     .map((e) => {
                         const pt = posOf(e);
                         const hpRatio = estimatedHealthRatio(e, game) ?? 1;
+                        const maxHp = e.maxHitPoints ?? e.rules.strength ?? 300;
+                        const estHp = Math.max(40, maxHp * hpRatio);
                         let score = 0;
-                        if (["V3", "SREF", "MGTK", "APOC", "TTNK"].includes(e.name)) score += 260;
-                        else if (["GTGCAN", "TESLA", "ATESLA"].includes(e.name)) score += 240;
-                        else if (e.rules.harvester) score += 220;
+                        if (["DESO", "SREF", "MGTK", "V3", "YURI"].includes(e.name)) score += 285;
+                        else if (["HTK", "FV"].includes(e.name) && aaRiskAt(pt) <= 22) score += 265;
+                        else if (["GTGCAN", "TESLA", "ATESLA"].includes(e.name)) score += 245;
+                        else if (e.rules.harvester) score += 225;
                         else if ((e.rules.produceCashAmount ?? 0) > 0) score += 195;
-                        else if (e.rules.weaponsFactory) score += 180;
-                        else if (["HTNK", "MTNK"].includes(e.name)) score += 150;
-                        else if ((e.rules.power ?? 0) > 0) score += 130;
+                        else if ((e.rules.power ?? 0) > 0) score += 185;
+                        else if (e.rules.weaponsFactory) score += 175;
+                        else if (["HTNK", "MTNK", "APOC", "TTNK"].includes(e.name)) score += 155;
                         else if (e.rules.constructionYard || e.rules.refinery) score += 120;
                         else score += 50;
 
-                        score += (1 - hpRatio) * 80;
+                        score += (1 - hpRatio) * 85;
                         score -= aaRiskAt(pt) * 4;
                         score -= center.distanceTo(pt) * 0.6;
-                        return { e, score };
+                        return { e, estHp, score };
                     })
-                    .sort((a, b) => b.score - a.score || a.e.id - b.e.id)[0]?.e;
+                    .sort((a, b) => b.score - a.score || a.e.id - b.e.id);
 
-                if (target) {
+                if (scoredCandidates.length > 0) {
+                    const committedAirDmg = new Map<number, number>();
                     for (const jet of armedJets) {
                         if (isFiringBurst(jet)) continue;
+                        const baseJetDmg = jet.name === "BEAG" ? 200 : 150;
+                        const picked =
+                            scoredCandidates.find((c) => {
+                                const assigned = committedAirDmg.get(c.e.id) ?? 0;
+                                if (assigned >= c.estHp * 1.05) return false;
+                                if ((c.e.type as any) === ObjectType.Building && c.estHp > armedJets.length * baseJetDmg * 1.15 && scoredCandidates.length > 1) {
+                                    return false;
+                                }
+                                return true;
+                            }) ?? scoredCandidates[0];
+
+                        const target = picked.e;
+                        committedAirDmg.set(target.id, (committedAirDmg.get(target.id) ?? 0) + baseJetDmg);
                         const prev = this.lastOrders.get(jet.id);
                         if (!prev || prev.order !== OrderType.Attack || prev.targetId !== target.id || (jet.isIdle && tick >= prev.tick + 30)) {
                             actionBatcher.push(BatchableAction.toTargetId(jet.id, OrderType.Attack, target.id));

@@ -72,28 +72,78 @@ export function getInfantryCrushEscapePoint(unit: UnitData, crushers: UnitData[]
     return null;
 }
 
-/** Use tracked armor against a local infantry mass instead of trading cannon shells with rifles. */
+const HEAVY_ANTI_TANK_TOWERS = new Set(["GTGCAN", "TESLA", "ATESLA"]);
+const MAIN_BATTLE_TANKS = new Set(["HTNK", "MTNK", "APOC", "MGTK", "TNKD", "TTNK", "SREF"]);
+const HIGH_VALUE_INFANTRY = new Set(["YURI", "DESO", "SNIPE", "TANY", "ENGINEER", "SENGINEER", "SPY", "CLEG", "IVAN", "TERROR"]);
+
+/**
+ * Aggressive Tracked Infantry-Swarm Crusher (`坦克遇步兵群直接开碾，无视小机枪碉堡/哨戒炮威慑!`):
+ * - Crushes high-value specialists (`YURI`, `DESO`, `ENGINEER`, `TANY`, `SNIPE`) or any `>= 2` crushable infantry cluster!
+ * - Never intimidated by Pillboxes (`GAPILL`), Sentry Guns (`NALASR`), Flak Tracks (`HTK`), or IFVs (`FV`).
+ */
 export function getInfantryCrushPoint(unit: UnitData, enemies: UnitData[], map: MapApi, game?: GameApi): Vector2 | null {
     if (!unit.rules.crusher || !unit.canMove || unit.zone === ZoneType.Air || unit.onBridge ||
-        (unit.passengerSlotCount ?? 0) > 0 || unit.hitPoints < unit.maxHitPoints * 0.55) return null;
+        (unit.passengerSlotCount ?? 0) > 0) return null;
     const origin = new Vector2(unit.tile.rx, unit.tile.ry);
     const infantry = enemies.filter(enemy => (enemy.type as any) === ObjectType.Infantry && enemy.rules.crushable &&
-        enemy.zone !== ZoneType.Air && !enemy.onBridge && origin.distanceTo(new Vector2(enemy.tile.rx, enemy.tile.ry)) <= 8);
-    if (infantry.length < 2) return null;
-    if (enemies.some(enemy => (enemy.type as any) !== ObjectType.Infantry && !enemy.rules.harvester && getCombatWeapon(enemy, unit, true, game) &&
-        origin.distanceTo(new Vector2(enemy.tile.rx, enemy.tile.ry)) <= 9)) return null;
-    const target = [...infantry].sort((a, b) => origin.distanceTo(new Vector2(a.tile.rx, a.tile.ry)) -
-        origin.distanceTo(new Vector2(b.tile.rx, b.tile.ry)) || a.id - b.id)[0];
-    const direction = new Vector2(target.tile.rx, target.tile.ry).sub(origin);
+        enemy.zone !== ZoneType.Air && !enemy.onBridge && origin.distanceTo(new Vector2(enemy.tile.rx, enemy.tile.ry)) <= 11);
+    if (infantry.length === 0) return null;
+
+    const hasSpecialist = infantry.some(inf => HIGH_VALUE_INFANTRY.has(inf.name));
+    if (infantry.length < 2 && !hasSpecialist) return null;
+
+    const heavyTowers = enemies.filter(e => (e.type as any) === ObjectType.Building && HEAVY_ANTI_TANK_TOWERS.has(e.name));
+    const enemyMbts = enemies.filter(enemy => MAIN_BATTLE_TANKS.has(enemy.name) && getCombatWeapon(enemy, unit, true, game) &&
+        origin.distanceTo(new Vector2(enemy.tile.rx, enemy.tile.ry)) <= 9);
+    const minHpFrac = infantry.length >= 6 && enemyMbts.length === 0 && heavyTowers.length === 0 ? 0.2 : 0.45;
+    if (unit.hitPoints < unit.maxHitPoints * minHpFrac) return null;
+    // Defer crushing if enemy main battle tanks are right there, UNLESS facing a massive >= 6 infantry swarm!
+    if (enemyMbts.length >= 1 && infantry.length < 6) return null;
+
+    const target = [...infantry]
+        .filter(inf => {
+            const pt = new Vector2(inf.tile.rx, inf.tile.ry);
+            return !heavyTowers.some(tw => {
+                const r = tw.name === "GTGCAN" ? 15.5 : 8.8;
+                const d = pt.distanceTo(new Vector2(tw.tile.rx, tw.tile.ry));
+                return d >= (tw.name === "GTGCAN" ? 3 : 0) && d <= r;
+            });
+        })
+        .sort((a, b) => {
+            const pa = new Vector2(a.tile.rx, a.tile.ry);
+            const pb = new Vector2(b.tile.rx, b.tile.ry);
+            const ca = infantry.filter(o => o.id !== a.id && pa.distanceTo(new Vector2(o.tile.rx, o.tile.ry)) <= 2.5).length;
+            const cb = infantry.filter(o => o.id !== b.id && pb.distanceTo(new Vector2(o.tile.rx, o.tile.ry)) <= 2.5).length;
+            const sa = (HIGH_VALUE_INFANTRY.has(a.name) ? 35 : 0) + ca * 14 - origin.distanceTo(pa) * 5;
+            const sb = (HIGH_VALUE_INFANTRY.has(b.name) ? 35 : 0) + cb * 14 - origin.distanceTo(pb) * 5;
+            return sb - sa || a.id - b.id;
+        })[0];
+    if (!target) return null;
+
+    const targetPos = new Vector2(target.tile.rx, target.tile.ry);
+    const direction = targetPos.clone().sub(origin);
     if (!direction.length()) direction.set(1, 0);
-    direction.multiplyScalar(2 / direction.length());
-    const destination = new Vector2(Math.round(target.tile.rx + direction.x), Math.round(target.tile.ry + direction.y));
-    const steps = Math.max(Math.abs(destination.x - origin.x), Math.abs(destination.y - origin.y));
-    for (let step = 1; step <= steps; step++) {
-        const tile = map.getTile(Math.round(origin.x + (destination.x - origin.x) * step / steps),
-            Math.round(origin.y + (destination.y - origin.y) * step / steps));
-        if (!tile || tile.z !== unit.tile.z || map.hasBridgeOnTile(tile) ||
-            !map.isPassableTile(tile, unit.rules.speedType, false, false)) return null;
+    else direction.multiplyScalar(1 / direction.length());
+
+    for (const overshoot of [2, 1, 0]) {
+        const destination = new Vector2(
+            Math.round(targetPos.x + direction.x * overshoot),
+            Math.round(targetPos.y + direction.y * overshoot),
+        );
+        const steps = Math.max(1, Math.max(Math.abs(destination.x - origin.x), Math.abs(destination.y - origin.y)));
+        let valid = true;
+        for (let step = 1; step <= steps; step++) {
+            const tile = map.getTile(
+                Math.round(origin.x + (destination.x - origin.x) * step / steps),
+                Math.round(origin.y + (destination.y - origin.y) * step / steps),
+            );
+            if (!tile || Math.abs((tile.z ?? 0) - (unit.tile.z ?? 0)) > 1 || map.hasBridgeOnTile?.(tile) ||
+                !map.isPassableTile(tile, unit.rules.speedType, false, false)) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid) return destination;
     }
-    return destination;
+    return null;
 }

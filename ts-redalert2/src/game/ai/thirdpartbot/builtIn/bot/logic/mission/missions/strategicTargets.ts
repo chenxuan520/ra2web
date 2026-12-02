@@ -3,6 +3,7 @@ import { GameApi, ObjectType, UnitData, Vector2, ZoneType } from "../../../../ga
 import { SupabotContext } from "../../common/context";
 import { isOwnedByNeutral } from "../../common/utils";
 import { getCombatWeapon } from "./squads/tacticalTargeting";
+import { getMultiFrontState, isDecisiveAllOutWindow, isMainFrontPinningEnemy, reportEnemyPulledToFlank, selectRaidEscortVehicle } from "../../common/multiFrontCoordinator";
 
 export const RAID_TARGET_SEPARATION = 12;
 export const RAID_SIZE = 3;
@@ -62,7 +63,7 @@ export function raidTargetIsSafe(target: UnitData, raiders: UnitData[], enemies:
     return guards <= Math.floor(raiders.length / 2);
 }
 
-export function raidUnderPressure(raiders: UnitData[], enemies: UnitData[], game?: GameApi): boolean {
+export function raidUnderPressure(raiders: UnitData[], enemies: UnitData[], game?: GameApi, playerName?: string): boolean {
     if (!raiders.length) return true;
     let nearbyFighters = 0;
     for (const enemy of enemies) {
@@ -72,9 +73,14 @@ export function raidUnderPressure(raiders: UnitData[], enemies: UnitData[], game
         const distance = Math.min(...raiders.map(raider =>
             new Vector2(raider.tile.rx, raider.tile.ry).distanceTo(new Vector2(enemy.tile.rx, enemy.tile.ry))));
         if ((enemy.type as any) === ObjectType.Building && distance <= weapon.range + 2) return true;
-        if (distance <= 10) nearbyFighters++;
+        if (distance <= 10.5) nearbyFighters++;
     }
-    return nearbyFighters > raiders.length;
+    if (nearbyFighters >= 2 && game?.getPlayers && playerName) {
+        const cx = raiders.reduce((s, r) => s + r.tile.rx, 0) / raiders.length;
+        const cy = raiders.reduce((s, r) => s + r.tile.ry, 0) / raiders.length;
+        reportEnemyPulledToFlank(game, playerName, new Vector2(cx, cy), 210);
+    }
+    return nearbyFighters >= raiders.length;
 }
 
 export function selectRaidTarget(context: SupabotContext, raiders: UnitData[], mainTargets: Vector2[]): UnitData | undefined {
@@ -104,4 +110,32 @@ export function selectRaidTarget(context: SupabotContext, raiders: UnitData[], m
             score: baseScore + weakPointBonus + (1 - (estimatedHealthRatio(target, context.game) ?? 1)) * 100 - center.distanceTo(point),
         };
     }).sort((a, b) => b.score - a.score || a.target.id - b.target.id)[0]?.target;
+}
+
+export function canLaunchSynchronizedHarassment(context: SupabotContext, mainTargets: Vector2[]): boolean {
+    if (!context.game.getPlayers) return true;
+    if (isDecisiveAllOutWindow(context.game, context.player.name)) return false;
+    const mf = getMultiFrontState(context.game, context.player.name);
+    if (mf.flankRaidActive) return false;
+    if (isMainFrontPinningEnemy(context.game, context.player.name)) return true;
+    const home = context.game.getPlayerData(context.player.name)?.startLocation;
+    if (!home) return true;
+    return mainTargets.some((pt) => pt.distanceTo(home) >= 22);
+}
+
+export function attachHarassmentEscortIds(
+    context: SupabotContext,
+    raiderIds: number[],
+    owned: UnitData[],
+    assigned: Set<number>,
+    raiders: UnitData[],
+): number[] {
+    if (!raiders.length) return raiderIds;
+    const center = new Vector2(
+        raiders.reduce((s, u) => s + u.tile.rx, 0) / raiders.length,
+        raiders.reduce((s, u) => s + u.tile.ry, 0) / raiders.length,
+    );
+    const pool = owned.filter((u) => !assigned.has(u.id));
+    const escort = selectRaidEscortVehicle(context.game, context.player.name, pool, center);
+    return escort && !raiderIds.includes(escort.id) ? [...raiderIds, escort.id] : raiderIds;
 }

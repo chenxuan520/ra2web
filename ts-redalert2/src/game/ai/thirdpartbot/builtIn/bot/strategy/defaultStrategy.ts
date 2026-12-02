@@ -22,10 +22,13 @@ import { FieldArmyMission } from "../logic/mission/missions/fieldArmyMission";
 import { DogEscortMission } from "../logic/mission/missions/dogEscortMission";
 import { HarassmentMissionFactory } from "../logic/mission/missions/harassmentMission";
 import { ensurePerimeterScout, PerimeterScoutMission } from "../logic/mission/missions/perimeterScoutMission";
+import { ensureActiveRecon } from "../logic/mission/missions/activeReconMission";
 import { ensureAirStrikeWing } from "../logic/mission/missions/airStrikeMission";
 import { ensureTerrorDrone } from "../logic/mission/missions/terrorDroneMission";
 import { ensureVehicleRepair } from "../logic/mission/missions/vehicleRepairMission";
 import { updateEnemyIntel } from "../logic/common/enemyIntel";
+import { updateMirageDetector } from "../logic/common/mirageDetector";
+import { evaluateOpponentDoctrine } from "../logic/common/opponentDoctrine";
 import { runAssetMicroDirector } from "../logic/common/assetMicroDirector";
 import { SupabotContext } from "../logic/common/context";
 import { MissionController } from "../logic/mission/missionController";
@@ -137,12 +140,15 @@ export class DefaultStrategy implements Strategy {
         const protectHome = context.campaign?.intent === "defend" || context.campaign?.intent === "recover";
         if (context.difficulty === "brutal") {
             updateEnemyIntel(context.game, context.player.name);
+            updateMirageDetector(context.game, context.player.name);
+            evaluateOpponentDoctrine(context.game, context.player.name);
             runAssetMicroDirector(context, logger);
         }
         this.paraDropSupport.onAiUpdate(context);
         this.superWeaponSupport.onAiUpdate(context);
         this.minerDefence.onAiUpdate(context);
         ensurePerimeterScout(context, missionController, logger);
+        ensureActiveRecon(context, missionController, logger);
         ensureBaseReserve(context, missionController, logger);
         ensureInfantryHome(context, missionController, logger);
         ensureAirStrikeWing(context, missionController, logger);

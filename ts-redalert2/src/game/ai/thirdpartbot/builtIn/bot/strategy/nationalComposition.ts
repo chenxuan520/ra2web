@@ -86,8 +86,12 @@ export function selectNationalComposition(
         specialist = "SNIPE";
     } else if (country === "Germans" && canSupport("TNKD") && enemy.vehicles >= 3 && enemy.vehicles >= enemy.infantry) {
         specialist = "TNKD";
-    } else if (country === "Russians" && canSupport("TTNK") && enemy.infantry + enemy.vehicles >= 4 &&
-        (situation.credits >= 1200 || mature)) {
+    } else if (
+        country === "Russians" &&
+        canSupport("TTNK") &&
+        ((enemy.infantry >= 4 && enemy.vehicles === 0) || (enemy.infantry + enemy.vehicles >= 6 && situation.credits >= 2400)) &&
+        (situation.credits >= 1200 || mature)
+    ) {
         specialist = "TTNK";
     }
     if (specialist) {

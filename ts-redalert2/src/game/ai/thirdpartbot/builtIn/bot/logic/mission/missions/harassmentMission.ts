@@ -10,7 +10,7 @@ import { MissionController } from "../missionController";
 import { getMemoryAdjustedEnemyCounts } from "./brutalAssaultBrain";
 import { CombatSquad } from "./squads/combatSquad";
 import { isFiringBurst } from "./squads/tacticalTargeting";
-import { findBaseThreat, isLivingUnit, isRaidTank, RAID_SIZE, RAID_TARGET_SEPARATION, raidTargetIsSafe, raidUnderPressure, selectRaidTarget, visibleEnemies } from "./strategicTargets";
+import { attachHarassmentEscortIds, canLaunchSynchronizedHarassment, findBaseThreat, isLivingUnit, isRaidTank, RAID_SIZE, RAID_TARGET_SEPARATION, raidTargetIsSafe, raidUnderPressure, selectRaidTarget, visibleEnemies } from "./strategicTargets";
 
 type MainForce = Mission<any> & { getAttackArea(): Vector2; isPressureCore?(id: number): boolean };
 const CHECK_INTERVAL = 30;
@@ -48,7 +48,7 @@ export class HarassmentMission extends Mission<string> {
             if (findBaseThreat(context)) this.beginReturn("base-under-attack");
             else if (tick - this.createdAt >= sp(context.game, context.player.name, 'harass.raidLifetimeTicks')) this.beginReturn("raid-timeout");
             else if (units.filter(isRaidTank).length < sp(context.game, context.player.name, 'harass.raidContinueTankCount')) this.beginReturn("insufficient-force");
-            else if (raidUnderPressure(units, enemies, context.game)) this.beginReturn("local-force-disadvantage");
+            else if (raidUnderPressure(units, enemies, context.game, context.player.name)) this.beginReturn("local-force-disadvantage");
             else if (!target) this.beginReturn("target-no-longer-visible");
             else if (this.getMainTargets().some(point => point.distanceTo(new Vector2(target.tile.rx, target.tile.ry)) < RAID_TARGET_SEPARATION)) {
                 this.beginReturn("main-force-converged");
@@ -130,9 +130,12 @@ export class HarassmentMissionFactory {
             }
             if (raiders.length < RAID_SIZE) return;
         }
-        const target = selectRaidTarget(context, raiders, main.map(({ force }) => force.getAttackArea()));
+        const mainTargetPoints = main.map(({ force }) => force.getAttackArea());
+        if (!canLaunchSynchronizedHarassment(context, mainTargetPoints)) return;
+        const target = selectRaidTarget(context, raiders, mainTargetPoints);
         if (!target) return;
-        const mission = new HarassmentMission(`harassment_${tick}`, raiders.map(unit => unit.id), target.id,
+        const claimedIds = attachHarassmentEscortIds(context, raiders.map(unit => unit.id), owned, assigned, raiders);
+        const mission = new HarassmentMission(`harassment_${tick}`, claimedIds, target.id,
             context.matchAwareness.getMainRallyPoint(), new Vector2(target.tile.rx, target.tile.ry), tick, logger,
             () => mainForces.filter(force => force.isActive()).map(force => force.getAttackArea()), context);
         if (!controller.addMission(mission)) return;
