@@ -47,6 +47,12 @@ const MAX_GATHER_RADIUS = 15;
 
 const GATHER_RATIO = 10;
 
+/** Assault convoy: if the tail of the squad trails this far behind the front, the front waits
+ * (`一个都不能少`). Measured from mirror-match losses where waves arrived in 3 groups 20-30 tiles
+ * apart and died piecemeal against a compact defender. Kept above ordinary march spread so
+ * day-to-day waves do not feel it. */
+const MARCH_CONVOY_TAIL = 24;
+
 const ATTACK_SCAN_AREA = 15;
 const CORE_TANK_NAMES = new Set(["HTNK", "MTNK", "APOC", "MGTK", "SREF"]);
 type CaptureDefense = { threats: readonly UnitData[]; deployedGiOnly?: boolean };
@@ -235,8 +241,15 @@ export class CombatSquad implements Squad {
                     ? units.filter(unit => unit.zone !== ZoneType.Air && availableToForm(unit)) : [];
                 const minMarchDist = groundMarchers.length >= 3 ? Math.min(...groundMarchers.map(marchDistance)) : 0;
                 const marchers = groundMarchers.filter(unit => marchDistance(unit) <= minMarchDist + 28);
+                const marchDistances = marchers.map(marchDistance).sort((a, b) => a - b);
                 const marchMedian = marchers.length >= 3
-                    ? marchers.map(marchDistance).sort((a, b) => a - b)[Math.floor(marchers.length / 2)] : undefined;
+                    ? marchDistances[Math.floor(marchers.length / 2)] : undefined;
+                // Assault convoy (`一个都不能少`): fronts also hold whenever the squad's trailing
+                // edge lags far behind the front, so scattered marches do not feed piecemeal into
+                // a compact defense. Marchers are already gated to assault squads (no defense area,
+                // cohesion on), so interceptions and home defense are untouched.
+                const marchConvoyFront = marchers.length >= 3
+                    ? marchDistances[marchers.length - 1] - MARCH_CONVOY_TAIL : undefined;
                 const giCoverDistance = marchCohesion && giInterception
                     ? this.getGiSupportDistance(context, units, giInterception.target, giInterception.enemies) : undefined;
                 const observations = (brutal ? [...units].sort((a, b) => a.id - b.id) : units).map(unit => {
@@ -578,7 +591,8 @@ export class CombatSquad implements Squad {
                             else if (!unit.isIdle) this.submitActionIfNew(actionBatcher, BatchableAction.noTarget(unit.id, OrderType.Stop), unit, tick);
                         } else if (marchMedian !== undefined && unit.zone !== ZoneType.Air &&
                             marchDistance(unit) > sp(game, context.player.name, 'assault.marchArrive') &&
-                            marchDistance(unit) < marchMedian - (this.marchHolding.has(unit.id) ? sp(game, context.player.name, 'assault.marchResume') : sp(game, context.player.name, 'assault.marchLead'))) {
+                            (marchDistance(unit) < marchMedian - (this.marchHolding.has(unit.id) ? sp(game, context.player.name, 'assault.marchResume') : sp(game, context.player.name, 'assault.marchLead')) ||
+                                (marchConvoyFront !== undefined && marchDistance(unit) < marchConvoyFront - (this.marchHolding.has(unit.id) ? sp(game, context.player.name, 'assault.marchResume') : sp(game, context.player.name, 'assault.marchLead'))))) {
                             this.marchHolding.add(unit.id);
                             if (!unit.isIdle) this.submitActionIfNew(actionBatcher, BatchableAction.noTarget(unit.id, OrderType.Stop), unit, tick);
                         } else {

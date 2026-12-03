@@ -562,6 +562,7 @@ export function evaluateMainFrontStandoffAndHysteresis(
     incomingStrikeForce: boolean,
     holdingSovietReserve: boolean,
     armor: UnitData[],
+    infantry: UnitData[],
     enemies: UnitData[],
     armyCenter: Vector2,
     rally: Vector2,

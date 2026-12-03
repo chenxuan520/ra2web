@@ -333,6 +333,7 @@ describe("campaign production commitments", () => {
         Object.assign(active, { creditsEach: 600, creditsSpent: 200 });
         active.rules.type = ObjectType.Infantry;
         s.run();
+        // Budget brain (v8 measured config): unpaid development does not start from the vehicle queue.
         expect(s.actions.queueForProduction).not.toHaveBeenCalled();
         expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
         expect(s.actions.pauseProduction).not.toHaveBeenCalled();
@@ -340,12 +341,14 @@ describe("campaign production commitments", () => {
         active.creditsSpent = 250;
         s.at(9024);
         s.run();
+        // Budget brain (v8 measured config): with cash short, the armor line keeps funding.
         expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1]]);
     });
 
     test("needs ready production and observed receipts before holding the tank line", () => {
         for (const s of [operatingCashScenario(1500, 0), operatingCashScenario(1500, 1, BuildStatus.BuildUp)]) {
             s.run();
+            // Budget brain (military-first): with credits below the liquidity reserve, armor keeps the line funded.
             expect(s.actions.queueForProduction.mock.calls).toEqual([[QueueType.Vehicles, "MTNK", ObjectType.Vehicle, 1]]);
         }
     });
@@ -354,6 +357,7 @@ describe("campaign production commitments", () => {
         const s = operatingCashScenario(1500);
         s.context.campaign = { ...s.context.campaign!, intent: "develop", development: "miner" };
         s.run();
+        // Budget brain (military-first): below the liquidity reserve even classified development waits for cash.
         expect(s.actions.queueForProduction).not.toHaveBeenCalled();
 
         const threatened = operatingCashScenario(1500);
@@ -555,6 +559,26 @@ describe("campaign production commitments", () => {
         expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
     });
 
+    test("dequeues an income-trickled tank head so a broken mining line can be replaced", () => {
+        const s = sovietExpansionScenario(1);
+        const tank = s.available.get(QueueType.Vehicles)!.find(rule => rule.name === "HTNK");
+        s.queues.set(QueueType.Vehicles, { type: QueueType.Vehicles, status: QueueStatus.Active, size: 1,
+            items: [{ rules: tank, quantity: 1, creditsEach: 900, creditsSpent: 300 }] });
+        s.context.campaign = { intent: "press", reserveCredits: 800, incomePerTick: 1 };
+        s.run();
+        expect(s.actions.unqueueFromProduction).toHaveBeenCalledWith(QueueType.Vehicles, "HTNK", ObjectType.Vehicle, 1);
+    });
+
+    test("never dequeues a tank head for a miner while the mining line is whole", () => {
+        const s = sovietExpansionScenario(3);
+        const tank = s.available.get(QueueType.Vehicles)!.find(rule => rule.name === "HTNK");
+        s.queues.set(QueueType.Vehicles, { type: QueueType.Vehicles, status: QueueStatus.Active, size: 1,
+            items: [{ rules: tank, quantity: 1, creditsEach: 900, creditsSpent: 300 }] });
+        s.context.campaign = { intent: "press", reserveCredits: 800, incomePerTick: 1 };
+        s.run();
+        expect(s.actions.unqueueFromProduction).not.toHaveBeenCalled();
+    });
+
     test("retains a paid miner when its ordinary production request disappears", () => {
         const s = thirdAlliedMinerScenario(1200, "brutal", 80, QueueStatus.Active);
         const item = s.queues.get(QueueType.Vehicles)!.items[0];
@@ -660,7 +684,8 @@ describe("AI production economy", () => {
         const s = sovietExpansionScenario();
         s.hostiles.push({ name: "CAOILD", type: ObjectType.Building, capturable: true, produceCashAmount: 20 });
         s.run();
-        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "HTNK", ObjectType.Vehicle, 1);
+        // Budget brain feeds the unfed second factory line with its next miner before spare armor.
+        expect(s.actions.queueForProduction).toHaveBeenCalledWith(QueueType.Vehicles, "HARV", ObjectType.Vehicle, 1);
         expect(s.refineryPriority()).toBe(0);
     });
 

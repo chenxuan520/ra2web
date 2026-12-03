@@ -1242,3 +1242,35 @@ export function applySurplusStructureStreamAndGovernor(
     structOrder.decision = rawTop;
     admitted.add(QueueType.Structures);
 }
+
+/** Enemy main-tank lead at which the base digs in behind bunkers instead of matching armor. */
+const BUNKER_LEAD_MARGIN = 1;
+const BUNKER_MAX_COUNT = 5;
+const BUNKER_COOLDOWN_TICKS = 90;
+const BUNKER_CREDIT_FLOOR = 1000;
+const BUNKER_DOWN_PRIORITY = 100;
+const bunkerTickByGame = new WeakMap<GameApi, Map<string, number>>();
+
+/**
+ * Digging in behind bunkers instead of matching a bigger armor budget (`下低保后面`):
+ * a known enemy tank lead plus an active invasion triggers up to `BUNKER_MAX_COUNT` defensive
+ * structures on a short cooldown, priced above armor so they actually land before the next tank.
+ * The return value is the build priority when bunkering is due, or `undefined` when it isn't.
+ */
+export function getBunkerDownDefensePriority(game: GameApi, player: PlayerData, ownCoreTanks: number,
+    currentDefenseCount: number, credits: number, currentTick: number, committed: boolean): number | undefined {
+    const enemyArmorKnown = evaluateOpponentDoctrine(game, player.name).enemyTankCount;
+    if (enemyArmorKnown < ownCoreTanks + BUNKER_LEAD_MARGIN) return undefined;
+    if (currentDefenseCount >= BUNKER_MAX_COUNT) return 0;
+    if (credits < BUNKER_CREDIT_FLOOR) return 0;
+    let perGame = bunkerTickByGame.get(game);
+    if (!perGame) {
+        perGame = new Map();
+        bunkerTickByGame.set(game, perGame);
+    }
+    const lastTick = perGame.get(player.name) ?? -Infinity;
+    if (currentTick < lastTick) perGame.set(player.name, -Infinity);
+    if (currentTick - (perGame.get(player.name) ?? -Infinity) < BUNKER_COOLDOWN_TICKS) return 0;
+    if (committed) perGame.set(player.name, currentTick);
+    return BUNKER_DOWN_PRIORITY;
+}

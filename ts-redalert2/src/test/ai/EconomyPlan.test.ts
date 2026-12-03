@@ -6,14 +6,33 @@ import { useLegacyAssaultDefaults } from "./legacyAssaultDefaults";
 
 useLegacyAssaultDefaults();
 
-function scenario(names: string[], credits = 5000, distance = 120, country = "Arabs") {
+function scenario(names: string[], credits = 5000, distance = 120, country = "Arabs", mirror = false) {
     const owned = names.map(name => ({ name, harvester: ["HARV", "CMIN"].includes(name) }));
     const game: any = { getCurrentTick: () => 6000,
         mapApi: { getStartingLocations: () => [{ distanceTo: () => distance }] },
-        getVisibleUnits: (_: string, relation: string, filter: any) => relation === "self" ? owned.filter(filter).map((_, i) => i) : [] };
+        getVisibleUnits: (_: string, relation: string, filter: any) => relation === "self" ? owned.filter(filter).map((_, i) => i) : [],
+        getPlayers: () => ["bot", "enemy"],
+        getPlayerData: (n: string) => ({ name: n, country: { name: country }, credits, startLocation: new Vector2() }),
+        areAlliedPlayers: () => !mirror };
     const player: any = { name: "bot", country: { name: country }, credits };
     return (name: string, extra = {}, committed = false) => getEconomyBuildingPriority(game, player, { name, ...extra } as any, committed);
 }
+
+test("mirror races hold the third refinery until miners carry the economy", () => {
+    const starving = scenario(["NAREFN", "NAREFN", "HARV", "HARV", "HTNK", "HTNK", "HTNK", "HTNK", "HTNK"], 5000, 120, "Russians", true);
+    expect(starving("NAREFN", { refinery: true })).toBe(0);
+    const fed = scenario(["NAREFN", "NAREFN", "HARV", "HARV", "HARV", "HARV", "HTNK", "HTNK", "HTNK", "HTNK", "HTNK"], 5000, 120, "Russians", true);
+    expect(fed("NAREFN", { refinery: true })).toBeGreaterThan(0);
+    const nonMirror = scenario(["NAREFN", "NAREFN", "HARV", "HARV", "HTNK", "HTNK", "HTNK", "HTNK", "HTNK"], 5000, 120, "Russians");
+    expect(nonMirror("NADEPT", {}, false) ?? 0).not.toBe(0);
+});
+
+test("mirror races hold a second war factory until miners carry the economy", () => {
+    const starving = scenario(["NAREFN", "NAREFN", "NAWEAP", "HARV", "HARV", "HTNK", "HTNK", "HTNK", "HTNK", "HTNK"], 5000, 120, "Russians", true);
+    expect(starving("NAWEAP", { weaponsFactory: true })).toBe(0);
+    const fed = scenario(["NAREFN", "NAREFN", "NAWEAP", "HARV", "HARV", "HARV", "HARV", "HTNK", "HTNK", "HTNK", "HTNK", "HTNK"], 5000, 120, "Russians", true);
+    expect(fed("NAWEAP", { weaponsFactory: true })).toBeGreaterThan(0);
+});
 
 test.each(["Americans", "Alliance", "French", "Germans", "British"])("%s funds a first factory before a new radar at nearby possible starts", country => {
     const opening = scenario(["GAREFN", "CMIN"], 5000, 65, country);
@@ -37,6 +56,7 @@ test("captured allied tech does not change a Soviet opening policy", () => {
     const soviet = scenario(["NAREFN", "HARV"], 5000, 65);
     expect(soviet("GAAIRC")).toBe(45);
 });
+
 
 test("an opening funds barracks, income and its first factory before optional Soviet tech", () => {
     const empty = scenario([]);

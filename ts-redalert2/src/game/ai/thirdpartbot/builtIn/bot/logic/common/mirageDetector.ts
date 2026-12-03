@@ -9,6 +9,8 @@ export interface SuspectedMirageTarget {
 
 interface MirageWatchState {
     lastUpdatedTick: number;
+    /** Last tick on which the expensive world-wide terrain scan ran */
+    lastScanTick: number;
     /** Tiles whose initial static terrain objects have already been snapshotted on first reveal */
     snapshottedTiles: Set<string>;
     /** Terrain object IDs that were present on the very first tick their tile became visible (real map trees) */
@@ -23,6 +25,11 @@ interface MirageWatchState {
 
 const mirageStateByGame = new WeakMap<GameApi, Map<string, MirageWatchState>>();
 
+/** Terrain scan cadence while no enemy Mirage is known (~2s at 15 ticks/s). */
+const MIRAGE_SCAN_INTERVAL_TICKS = 30;
+/** Faster cadence once a Mirage is known, so its disguise/reveal transitions are tracked closely. */
+const MIRAGE_FAST_SCAN_INTERVAL_TICKS = 6;
+
 function getMirageState(game: GameApi, playerName: string): MirageWatchState {
     let byPlayer = mirageStateByGame.get(game);
     if (!byPlayer) {
@@ -34,6 +41,7 @@ function getMirageState(game: GameApi, playerName: string): MirageWatchState {
     if (!st || tick < st.lastUpdatedTick) {
         st = {
             lastUpdatedTick: -1,
+            lastScanTick: -1,
             snapshottedTiles: new Set(),
             baselineTerrainIds: new Set(),
             baselineTerrainTileById: new Map(),
@@ -74,6 +82,15 @@ export function updateMirageDetector(game: GameApi, playerName: string): Suspect
         return [...st.activeDisguisedMirages.values()];
     }
     st.lastUpdatedTick = tick;
+
+    // The scan below walks every world object and is by far the expensive part. Run it on a fixed
+    // cadence, faster only once a Mirage is actually known, and reuse the last result in between.
+    const hasMirageIntel = st.knownMirageUnitIds.size > 0 || st.activeDisguisedMirages.size > 0;
+    const scanInterval = hasMirageIntel ? MIRAGE_FAST_SCAN_INTERVAL_TICKS : MIRAGE_SCAN_INTERVAL_TICKS;
+    if (st.lastScanTick >= 0 && tick - st.lastScanTick < scanInterval) {
+        return [...st.activeDisguisedMirages.values()];
+    }
+    st.lastScanTick = tick;
 
     // Step 1: Record any currently undisguised enemy Mirage Tanks (`MGTK` moving or firing)
     const visibleEnemyMirages = game.getVisibleUnits(playerName, "enemy", (r) => r.name === "MGTK");

@@ -49,7 +49,7 @@ bun run test:ai --candidate-ref 3497729 --baseline-ref 3497729 \
 
 先检验同版本自对打是否按换边镜像，再看不同版本胜/平/负与产能、战损。单个种子、单一地图或只有低资金时间改善，都不足以证明普遍胜率提升。
 
-已完成的对战与局限见 [评估报告](../../docs/ai-evaluation.md)，策略来源见 [研究记录](../../docs/ai-research.md)。完整参数使用 `bun run test:ai --help` 查看。
+已完成的对战与局限见 [评估报告](../../docs/ai-evaluation.md)，策略来源见 [研究记录](../../docs/ai-research.md)，面向日常迭代与 Agent 的多核标准矩阵、9 类特化陪练流派及牛车/重工/出坦遥测提取方法见 [AI 实战评测与诊断指南](../../docs/ai-benchmark-guide.md)。完整参数使用 `bun run test:ai --help` 查看。
 
 ## 全国家交叉赛程
 

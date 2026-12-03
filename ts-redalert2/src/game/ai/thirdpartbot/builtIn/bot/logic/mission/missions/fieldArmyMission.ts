@@ -288,7 +288,7 @@ export class FieldArmyMission extends Mission {
             }
         }
         const frontPlan = context.difficulty === "brutal" && !protectedIntent
-            ? evaluateMainFrontStandoffAndHysteresis(game, player.name, this.attacking, shouldDefendHomeThreat, incomingStrikeForce, holdingSovietReserve, armor, enemies, center, rally, forceRatio, enemyDir)
+            ? evaluateMainFrontStandoffAndHysteresis(game, player.name, this.attacking, shouldDefendHomeThreat, incomingStrikeForce, holdingSovietReserve, armor, infantry, enemies, center, rally, forceRatio, enemyDir)
             : undefined;
         if (frontPlan) this.attacking = frontPlan.attacking;
         if (!this.attacking) this.pressure = undefined;

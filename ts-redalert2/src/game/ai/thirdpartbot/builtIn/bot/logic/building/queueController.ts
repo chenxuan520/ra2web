@@ -26,6 +26,7 @@ import { applyOperatingCashBandToRequests, applySurplusStructureStreamAndGoverno
     isConfirmedPassiveOpponent, isOperatingCashBandActive, manageSmartBuildingRepairs, shouldCapMidGameDogs, shouldHoldBootstrapTankForDevelopment, shouldStreamEssentialThirdMiner } from "./brutalEconomyBoost";
 import { admitCampaignProduction, CAMPAIGN_QUEUES, canFundCampaignDevelopment, isImminentCampaignContact, remainingQueueCost, shouldSwitchCampaignVehicle, type CampaignQueueSpend, type OwnQueueSnapshot } from "./campaignProductionBudget";
 import { isDemandManagedPowerPlant } from "./powerPlant";
+import { BUDGET_PRIORITY, computeBrutalBudget, type BrutalBudgetPlan } from "../../strategy/brutalBudgetPlanner";
 
 export const QUEUES = CAMPAIGN_QUEUES;
 
@@ -64,6 +65,8 @@ interface CampaignQueueOrder {
     decision?: TechnoRulesWithPriority;
     admitted: boolean;
     replaceForDefense: boolean;
+    /** Budget-brain miner shortfall: dequeue the income-trickled active head so the replacement miner can start. */
+    replaceForBudgetMiner?: boolean;
     holdForFunding?: boolean;
 }
 
@@ -93,6 +96,7 @@ function getQueuePlacementFallback(game: GameApi, player: PlayerData, building: 
 export class QueueController {
     private queueStates: QueueState[] = [];
     private recoverySupportHeld = false;
+    private lastVehicleStartName?: string;
     private lastRepairCheckAt = 0;
     private lastEmergencySaleAt = -9999;
     private airResponseUntil = -Infinity;
@@ -205,6 +209,11 @@ export class QueueController {
                 }
                 const minerCommitted = productionApi.getQueueData(QueueType.Vehicles).items.some(item => item.rules.name === option.name);
                 minerPriority = Math.max(minerPriority, getHighScalingMinerPriority(game, playerData, miners, refineries, core, baseUnderSiege, hasOreFields, minerCommitted));
+                // Allied miner booms donate the first-clash tank race in same-faction mirror games
+                // (measured: the side that queues CMIN #3 at 3-5 tanks loses its armor, then the game).
+                // Against any other opponent the tuned far/passive boom stays tuned on; replacement
+                // miners (below 2) and Soviets (their boom is a measured win) keep their priority.
+                if (this.alliedMirrorMinerHoldback(game, playerData)) minerPriority = 0;
                 if (minerPriority > 0) {
                     priority = Math.max(priority, minerPriority);
                 }
@@ -277,6 +286,19 @@ export class QueueController {
             }
             if (!campaign) applyOperatingCashBandToRequests(game, playerData, productionApi, requests);
         }
+        // Central budget brain (`发展发展和发展`): owns the next structure/vehicle start while
+        // no defense is being scheduled, pausing discretionary armor so miner/building gaps get fed.
+        const budgetPlan = context.difficulty === "brutal" ? computeBrutalBudget(context, campaign, { lastVehicleStartName: this.lastVehicleStartName }) : undefined;
+        if (budgetPlan?.vehiclesName) {
+            // Never pre-empt a live non-budget build; the request lands exactly when the line frees up.
+            const head = productionApi.getQueueData(QueueType.Vehicles).items[0];
+            if (productionApi.getQueueData(QueueType.Vehicles).status === QueueStatus.Idle || head?.rules.name === budgetPlan.vehiclesName) {
+                requests.set(budgetPlan.vehiclesName, { priority: BUDGET_PRIORITY, specificLocation: null });
+            }
+        }
+        if (budgetPlan?.structuresName) {
+            requests.set(budgetPlan.structuresName, { priority: BUDGET_PRIORITY, specificLocation: null });
+        }
         this.queueStates = QUEUES.map((queueType) => {
             const options = productionApi.getAvailableObjects(queueType);
             const items = QueueController.getPrioritiesForBuildingOptions(options, requests);
@@ -295,7 +317,7 @@ export class QueueController {
             .map((decision) => decision.topItem?.unit.cost ?? 0)
             .reduce((pV, cV) => pV + cV, 0);
         const reserveRecruit = this.getSovietReserveRecruit(context, playerData, unitTypeRequests.get("E2"));
-        const campaignOrders = campaign && this.planCampaignQueues(context, campaign, playerData, vehicleOptions, requests, reserveRecruit);
+        const campaignOrders = campaign && this.planCampaignQueues(context, campaign, playerData, vehicleOptions, requests, reserveRecruit, budgetPlan);
 
         this.queueStates.forEach((decision) => {
             const campaignOrder = campaignOrders?.get(decision.queue);
@@ -355,15 +377,31 @@ export class QueueController {
         }
     }
 
+    /** Allied miner booms donate the first-clash tank race in same-faction mirror games
+     * (measured: the side that queues CMIN #3 at 3-5 tanks loses its armor, then the game).
+     * Mirrors of any other faction, replacement miners (below 2) and every Soviet boom stay on.
+     * After the first-clash window the boom unlocks again: staying at two miners loses mirrors
+     * to the baseline's ungated boom in the long war of attrition (measured big-map autopsy). */
+    private alliedMirrorMinerHoldback(game: GameApi, playerData: PlayerData): boolean {
+        return !isSovietCountry(playerData.country?.name) &&
+            game.getCurrentTick() < sp(game, playerData.name, 'assault.lateGameTick') &&
+            !!game.getPlayers?.()?.some(name => name !== playerData.name &&
+                !game.areAlliedPlayers(playerData.name, name) && !isSovietCountry(game.getPlayerData(name).country?.name)) &&
+            readStrategicSituation(game, playerData).harvesters >= sp(game, playerData.name, 'economy.secondMinerCount') &&
+            countCoreTanks(readStrategicSituation(game, playerData)) < sp(game, playerData.name, 'economy.fourthMinerCoreCount');
+    }
+
     private planCampaignQueues(
         context: SupabotContext, campaign: BrutalCampaignPlan, playerData: PlayerData,
         vehicleOptions: TechnoRules[], requests: ReadonlyMap<string, UnitRequest>, reserveRecruit?: TechnoRulesWithPriority,
+        budgetPlan?: BrutalBudgetPlan,
     ): Map<QueueType, CampaignQueueOrder> {
         const { game, player } = context;
         const situation = readStrategicSituation(game, playerData);
         const refineries = (situation.own.GAREFN ?? 0) + (situation.own.NAREFN ?? 0);
         const factories = (situation.own.GAWEAP ?? 0) + (situation.own.NAWEAP ?? 0);
         const soviet = isSovietCountry(situation.country);
+        const alliedMirrorMinerHoldback = this.alliedMirrorMinerHoldback(game, playerData);
         const tankName = soviet ? "HTNK" : "MTNK";
         const tank = vehicleOptions.find(rule => rule.name === tankName);
         const tankPriority = tank ? requests.get(tank.name)?.priority ?? 0 : 0;
@@ -457,14 +495,17 @@ export class QueueController {
                 decision = { unit: head, priority: requests.get(head.name)!.priority };
             } else if (queue === QueueType.Vehicles && !head && !holding && campaign.development === "miner") {
                 const miner = vehicleOptions.find(rule => rule.name === (soviet ? "HARV" : "CMIN"));
-                if (miner && situation.harvesters >= 2) decision = { unit: miner, priority: sp(game, player.name, 'economy.thirdMinerPriority') };
+                if (miner && situation.harvesters >= 2 && !alliedMirrorMinerHoldback) decision = { unit: miner, priority: sp(game, player.name, 'economy.thirdMinerPriority') };
             }
 
             const development = decision && developmentOf(decision.unit);
             const blockSecondMinerUnderAttack = !head && queue === QueueType.Vehicles && !!decision?.unit.harvester &&
                 situation.harvesters >= 1 && holding && !!fallbackTank;
             if ((!head && development && (holding || development !== campaign.development)) || blockSecondMinerUnderAttack) {
-                decision = queue === QueueType.Vehicles ? fallbackTank : undefined;
+                // A unit the budget brain just ordered stays committed; only free decisions fall back to defense.
+                const budgetForced = budgetPlan && decision && (decision.unit.name === budgetPlan.vehiclesName ||
+                    decision.unit.name === budgetPlan.structuresName) ? decision : undefined;
+                decision = budgetForced ?? (queue === QueueType.Vehicles ? fallbackTank : undefined);
             }
             const unit = head ?? decision?.unit;
             const recoveryAirDefense = rebuildingFactory && queue === QueueType.Infantry && contact && contact.air > localCounters &&
@@ -473,7 +514,8 @@ export class QueueController {
             const imminentDefense = recoveryAirDefense || !!emergency && queue === QueueType.Vehicles && (!head || replaceForDefense || !!emergencyRole?.has(head.name)) ||
                 queue === QueueType.Armory && !!contact && (decision?.priority ?? 0) >= emergencyPriority;
             const essential = unit && (CORE_VEHICLES.has(unit.name) || unit.harvester && (situation.harvesters < 2 || unlockThirdMinerStream) ||
-                unit.refinery && (!refineries || (refineries < 2 && factories > 0)) || unit.weaponsFactory && !factories || unit.power > 0 && playerData.power?.isLowPower);
+                unit.refinery && (!refineries || (refineries < 2 && factories > 0)) || unit.weaponsFactory && !factories || unit.power > 0 && playerData.power?.isLowPower ||
+                budgetPlan !== undefined && (unit.name === budgetPlan.structuresName || unit.name === budgetPlan.vehiclesName));
             const tier = imminentDefense ? "emergency" : essential ? "essential" : unit && developmentOf(unit) ? "development" : "support";
             const defer = cashBand && snapshot.status === QueueStatus.Idle && !imminentDefense && decision &&
                 isCashBandDiscretionaryOrder(queue, decision.unit.name, decision.priority);
@@ -482,11 +524,29 @@ export class QueueController {
                 developmentForecastTicks: development === campaign.development ? campaign.developmentForecastTicks : undefined };
             if (!head && tier === "development" && queue === QueueType.Vehicles && fallbackTank) chosenMiner = spend;
             spends.push(spend);
-            orders.set(queue, { snapshot, decision, admitted: false, replaceForDefense });
+            // Broke games trickle-pay an active tank for hundreds of ticks, so a budget-forced
+            // replacement miner (`矿车断粮优先补`) can never see the queue idle. Dequeueing the
+            // trickled head refunds what was paid and the idle queue starts the miner next cycle.
+            const replaceForBudgetMiner = queue === QueueType.Vehicles && !!head && !!budgetPlan?.vehiclesName &&
+                head.name !== budgetPlan.vehiclesName &&
+                vehicleOptions.some(option => option.name === budgetPlan.vehiclesName && option.harvester) &&
+                situation.harvesters < Math.max(2, refineries);
+            orders.set(queue, { snapshot, decision, admitted: false, replaceForDefense, replaceForBudgetMiner });
         }
         const reserve = Math.max(campaign.reserveCredits, tank?.cost ?? 0, firstArmorReserve);
         let admitted = admitCampaignProduction(spends, playerData.credits, campaign.incomePerTick, reserve);
-        if (chosenMiner && fallbackTank && !admitted.has(QueueType.Vehicles) &&
+        // A replacement miner for a broken mining line (<2 harvesters) is essential survival
+        // spending: swapping it for the next tank keeps the line unfunded forever. Let its
+        // essential tier finance from the income stream instead of the tank reserve.
+        // The same applies to a mirror mining line exhausted below the third ladder count in
+        // the long attrition war (`衰竭的镜像矿线`).
+        const exhaustedMirrorMinerLine = !isSovietCountry(playerData.country?.name) &&
+            game.getCurrentTick() >= sp(game, playerData.name, 'assault.lateGameTick') &&
+            !!game.getPlayers?.()?.some(name => name !== player.name && !game.areAlliedPlayers(player.name, name) &&
+                !isSovietCountry(game.getPlayerData(name).country?.name)) &&
+            situation.harvesters <= sp(game, playerData.name, 'economy.thirdMinerPreviousCount');
+        const replacingBrokenMiner = (situation.harvesters < 2 || exhaustedMirrorMinerLine) && !!orders.get(QueueType.Vehicles)?.decision?.unit.harvester;
+        if (chosenMiner && fallbackTank && !admitted.has(QueueType.Vehicles) && !replacingBrokenMiner &&
             (!cashBand || !isCashBandDiscretionaryOrder(QueueType.Vehicles, fallbackTank.unit.name, fallbackTank.priority))) {
             // Keep the next tank available when the selected investment cannot pay its floor.
             chosenMiner.priority = fallbackTank.priority;
@@ -660,9 +720,9 @@ export class QueueController {
             actionsApi.unqueueFromProduction(queueType, currentItem.rules.name, currentItem.rules.type, currentItem.quantity);
             return;
         }
-        if (decision && currentItem && campaignOrder?.replaceForDefense &&
+        if (decision && currentItem && (campaignOrder?.replaceForDefense || campaignOrder?.replaceForBudgetMiner) &&
             (queueData.status === QueueStatus.Active || queueData.status === QueueStatus.OnHold)) {
-            logger(`Dequeueing queue ${queueTypeToName(queueData.type)} unit ${currentItem.rules.name} because ${decision.unit.name} is the earlier funded defense response.`);
+            logger(`Dequeueing queue ${queueTypeToName(queueData.type)} unit ${currentItem.rules.name} because ${decision.unit.name} is the earlier funded ${campaignOrder?.replaceForDefense ? "defense response" : "miner shortfall replacement"}.`);
             actionsApi.unqueueFromProduction(queueType, currentItem.rules.name, currentItem.rules.type, 1);
             return;
         }
@@ -682,6 +742,7 @@ export class QueueController {
                 canAffordBuilding || canStreamBuilding || !(totalCostAcrossQueues > myCredits && decision.priority < minimumPriority))) {
                 logger(`Decision (${queueTypeToName(queueType)}): ${decision.unit.name}`);
                 actionsApi.queueForProduction(queueType, decision.unit.name, decision.unit.type, 1);
+                if (queueType === QueueType.Vehicles) this.lastVehicleStartName = decision.unit.name;
             }
         } else if (queueData.status == QueueStatus.Ready && queueData.items.length > 0) {
             if (isBuildingQueue(queueType)) {

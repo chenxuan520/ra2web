@@ -1,10 +1,20 @@
 import { sp } from "../../strategy/params";
 import { GameApi, ObjectType, PlayerData, TechnoRules, UnitData } from "../../../game-api";
-import { readStrategicSituation } from "../../strategy/nationalComposition";
+import { countCoreTanks, readStrategicSituation } from "../../strategy/nationalComposition";
+import { isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
-import { getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getLateWarFloatingFactoryPriority, getProactivePowerPriority, isConfirmedPassiveOpponent, shouldDeferTechForPassiveBoom } from "./brutalEconomyBoost";
+import { evaluateOpponentDoctrine } from "../common/opponentDoctrine";
+import { getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getLateWarFloatingFactoryPriority, getProactivePowerPriority, isConfirmedPassiveOpponent, shouldDeferTechForPassiveBoom, getBunkerDownDefensePriority } from "./brutalEconomyBoost";
 
 const lastDefenseBuiltTick = new WeakMap<GameApi, Map<string, number>>();
+
+/** Same-faction razor race (`势均力敌时不眨眼`): optional structures queued before the mining
+ * lines carry the economy are measured as tanks missing from the mirror clash. */
+function isMirrorRace(game: GameApi, player: PlayerData): boolean {
+    const soviet = isSovietCountry(player.country?.name);
+    return !!game.getPlayers?.()?.some(name => name !== player.name &&
+        !game.areAlliedPlayers(player.name, name) && isSovietCountry(game.getPlayerData(name).country?.name) === soviet);
+}
 
 /** Fund income before duplicating production capacity that the miners cannot supply. */
 export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, rules: TechnoRules, committed: boolean): number | undefined {
@@ -41,6 +51,10 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
             if (intruders.length >= sp(game, player.name, 'economy.secondRefineryIntruderCount')) return 0;
         }
         const curArmor = (s.own.MTNK ?? 0) + (s.own.HTNK ?? 0) + (s.own.MGTK ?? 0) + (s.own.APOC ?? 0) + (s.own.SREF ?? 0);
+        // Mirror race: a third refinery before miners carry the feed costs the clash; queued/comitted work and
+        // economies already past the valve keep streaming.
+        if (!committed && isMirrorRace(game, player) &&
+            s.harvesters < sp(game, player.name, 'economy.fourthMinerPreviousCount') + 1) return 0;
         const thirdRefBoost = getBrutalThirdRefineryBoost(game, refineries, factories, s.harvesters, curArmor, s.credits, committed, player);
         if (thirdRefBoost !== undefined) return thirdRefBoost;
         const passiveRefineryBoom = isConfirmedPassiveOpponent(game, player) && s.harvesters >= refineries;
@@ -64,7 +78,10 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
     if (rules.name === "NATECH" && !count && s.harvesters >= sp(game, player.name, 'economy.techMinHarvesters') && armor >= sp(game, player.name, 'economy.techMinArmor')) return sp(game, player.name, 'economy.techPriority');
     // Preserve the priority of an existing project. New Allied labs go through strategic investment admission.
     if (rules.name === "GATECH" && committed && !count && s.harvesters >= sp(game, player.name, 'economy.techMinHarvesters') && armor >= sp(game, player.name, 'economy.techMinArmor')) return sp(game, player.name, 'economy.techPriority');
-    if (rules.name === "GADEPT" || rules.name === "NADEPT") return s.credits >= sp(game, player.name, 'economy.depotMinCredits') && armor >= sp(game, player.name, 'economy.depotMinArmor') ? 1 : 0;
+    if (rules.name === "GADEPT" || rules.name === "NADEPT") {
+        if (isMirrorRace(game, player) && s.harvesters < sp(game, player.name, 'economy.fourthMinerPreviousCount') + 1) return 0;
+        return s.credits >= sp(game, player.name, 'economy.depotMinCredits') && armor >= sp(game, player.name, 'economy.depotMinArmor') ? 1 : 0;
+    }
     if (["GAAIRC", "AMRADR", "NARADR"].includes(rules.name) &&
         (!factories || s.harvesters < sp(game, player.name, 'economy.radarIncomeFloor') || (s.harvesters < sp(game, player.name, 'economy.radarMinHarvesters') && armor < sp(game, player.name, 'economy.radarMinArmor')))) return 0;
     if (rules.name === "GAPILL" || rules.name === "NALASR") {
@@ -88,8 +105,12 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
                 (unit.tile.rx - start.x) ** 2 + (unit.tile.ry - start.y) ** 2 <= sp(game, player.name, 'economy.defenseStartRadius') ** 2 ||
                 anchors.some(a => (unit.tile.rx - a.tile.rx) ** 2 + (unit.tile.ry - a.tile.ry) ** 2 <= sp(game, player.name, 'economy.defenseAnchorRadius') ** 2)
             ));
-        // Only build defensively when enemy combatants are actively invading the base!
         const hasVehicleIntruder = intruders.some(u => (u.type as any) === ObjectType.Vehicle);
+        const bunkerDown = intruders.length >= 1 && hasVehicleIntruder && game.getPlayers
+            ? getBunkerDownDefensePriority(game, player, countCoreTanks(s), count, s.credits, currentTick, committed)
+            : undefined;
+        if (bunkerDown !== undefined) return bunkerDown;
+        // Only build defensively when enemy combatants are actively invading the base!
         if (intruders.length >= sp(game, player.name, 'economy.defenseInfantryIntruders') || (intruders.length >= 1 && hasVehicleIntruder)) {
             if (committed) playerCooldowns.set(player.name, currentTick);
             return sp(game, player.name, 'economy.defensePriority');
@@ -118,6 +139,11 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
                 return sp(game, player.name, 'assault.tankOpeningFactoryPriority');
             return rules.name === "NAWEAP" ? sp(game, player.name, 'economy.firstFactoryPrioritySoviet') : sp(game, player.name, 'economy.firstFactoryPriorityAllied');
         }
+        // Mirror race valve: a second war factory before the mining lines carry the feed is a tank
+        // missing from the clash (measured big-map A:A autopsy: second factory queued at 2 miners
+        // never returns in time). Committed work and economies past the valve keep streaming.
+        if (!committed && isMirrorRace(game, player) &&
+            s.harvesters < sp(game, player.name, 'economy.fourthMinerPreviousCount') + 1) return 0;
         const lateFloatPrio = getLateWarFloatingFactoryPriority(game, factories, refineries, s.harvesters, s.credits);
         if (lateFloatPrio !== undefined) return lateFloatPrio;
         if (factories === 1) {

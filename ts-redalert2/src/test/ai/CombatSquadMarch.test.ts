@@ -73,6 +73,17 @@ test("F1 on: defensive radius disables march waiting", () => withCohesion(1, () 
     expect(f.ids(OrderType.AttackMove)).toEqual([1, 2, 3, 4, 5]);
 }));
 
+test("F1 on: assault convoy makes the front wait when the tail trails far behind", () => withCohesion(1, () => {
+    const f = fixture();
+    f.units[0].tile.rx = 30; // tail: 70 from the objective, front stays at 40 → convoy hold
+    f.step();
+    expect(f.ids(OrderType.Stop)).toEqual([5]);
+    expect(f.ids(OrderType.AttackMove)).toEqual([1, 2, 3, 4]);
+    // Without the trailing tail the same spread marches freely.
+    const f2 = fixture(); f2.step();
+    expect(f2.ids(OrderType.Stop)).toEqual([5]);
+}));
+
 function giInterceptionFixture() {
     const f = fixture();
     for (const unit of f.units) {
