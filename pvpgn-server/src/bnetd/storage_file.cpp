@@ -27,13 +27,18 @@
 #include <ctime>
 #include <cstdlib>
 
+#ifdef WIN32
+# include <windows.h>
+# include <system_error>
+#endif
+
 #ifdef HAVE_UNISTD_H
 # include <unistd.h>
 #endif
 
+#include "compat/access.h"
 #include "compat/strcasecmp.h"
 #include "compat/pdir.h"
-#include "compat/rename.h"
 #include "common/eventlog.h"
 #include "common/list.h"
 #include "common/tag.h"
@@ -228,6 +233,9 @@ namespace pvpgn
 			{
 				char const *safename;
 
+				if (strcasecmp(username, BNETD_ACCOUNT_TMP) == 0)
+					return NULL;
+
 				if (!std::strcmp(username, defacct))
 				{
 					eventlog(eventlog_level_error, __FUNCTION__, "username as defacct not allowed");
@@ -284,9 +292,21 @@ namespace pvpgn
 				return -1;
 			}
 
-			if (p_rename(tempname, (const char *)info) < 0)
+			const char *filename = static_cast<const char *>(info);
+			// Replace the account atomically without removing its previous file.
+#ifdef WIN32
+			const bool replaced = MoveFileExA(tempname, filename, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+			const bool replaced = std::rename(tempname, filename) == 0;
+#endif
+			if (!replaced)
 			{
-				eventlog(eventlog_level_error, __FUNCTION__, "could not std::rename account file to \"{}\" (std::rename: {})", (char *)info, std::strerror(errno));
+#ifdef WIN32
+				const auto error = std::system_category().message(GetLastError());
+#else
+				const char *error = std::strerror(errno);
+#endif
+				eventlog(eventlog_level_error, __FUNCTION__, "could not replace account file \"{}\": {}", filename, error);
 				xfree(tempname);
 				return -1;
 			}
@@ -389,6 +409,9 @@ namespace pvpgn
 
 				char const *dentry;
 				while ((dentry = accdir.read())) {
+					// Only the renamed account file is committed.
+					if (strcasecmp(dentry, BNETD_ACCOUNT_TMP) == 0)
+						continue;
 					std::ostringstream ostr;
 					ostr << accountsdir << '/' << dentry;
 
@@ -416,7 +439,7 @@ namespace pvpgn
 			/* ONLY if requesting for a username and if savebyname() is true
 			 * PS: yes its kind of a hack, we will make a proper index file
 			 */
-			if (accname && prefs_get_savebyname()) {
+			if (accname && prefs_get_savebyname() && strcasecmp(accname, BNETD_ACCOUNT_TMP) != 0) {
 				pathname = (char*)xmalloc(std::strlen(accountsdir) + 1 + std::strlen(accname) + 1);	/* dir + / + file + NUL */
 				std::sprintf(pathname, "%s/%s", accountsdir, accname);
 				if (access(pathname, F_OK))	/* if it doesn't exist */

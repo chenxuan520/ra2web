@@ -83,8 +83,6 @@ namespace pvpgn
 					}
 				}
 				else eventlog(eventlog_level_error, __FUNCTION__, "could not save attribute key=\"{}\"", attr_get_key(attr));
-
-				attr_clear_dirty(attr);
 			}
 
 			if (cdb_make_finish(&cdbm) < 0) {
@@ -93,7 +91,7 @@ namespace pvpgn
 				return -1;
 			}
 
-			if (std::fclose(cdbfile) < 0) {
+			if (std::fclose(cdbfile) != 0) {
 				eventlog(eventlog_level_error, __FUNCTION__, "got error on std::fclose()");
 				return -1;
 			}

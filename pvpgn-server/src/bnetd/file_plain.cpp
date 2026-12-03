@@ -62,6 +62,7 @@ namespace pvpgn
 				return -1;
 			}
 
+			bool write_failed = false;
 			hlist_for_each(curr, attributes) {
 				attr = hlist_entry(curr, t_attr, link);
 
@@ -85,7 +86,10 @@ namespace pvpgn
 					}
 					else {
 						eventlog(eventlog_level_debug, __FUNCTION__, "saving attribute key=\"{}\" val=\"{}\"", key, val);
-						std::fprintf(accountfile, "\"%s\"=\"%s\"\n", key, val);
+						if (std::fprintf(accountfile, "\"%s\"=\"%s\"\n", key, val) < 0) {
+							eventlog(eventlog_level_error, __FUNCTION__, "could not write account file \"{}\" (std::fprintf: {})", filename, std::strerror(errno));
+							write_failed = true;
+						}
 					}
 				}
 				else eventlog(eventlog_level_debug, __FUNCTION__, "could not save attribute key=\"{}\"", key ? key : "NULL");
@@ -93,15 +97,16 @@ namespace pvpgn
 				if (key) xfree((void *)key); /* avoid warning */
 				if (val) xfree((void *)val); /* avoid warning */
 
-				attr_clear_dirty(attr);
+				if (write_failed) break;
 			}
 
-			if (std::fclose(accountfile) < 0) {
+			write_failed = write_failed || std::ferror(accountfile);
+			if (std::fclose(accountfile) != 0) {
 				eventlog(eventlog_level_error, __FUNCTION__, "could not close account file \"{}\" after writing (std::fclose: {})", filename, std::strerror(errno));
 				return -1;
 			}
 
-			return 0;
+			return write_failed ? -1 : 0;
 		}
 
 		static int plain_read_attrs(const char *filename, t_read_attr_func cb, void *data)

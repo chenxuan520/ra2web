@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { createServer } from 'node:net';
-import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGateway, validateLaunch, validateRoomState, validateActionData } from './gateway';
 import { roomConfigSignature } from '../src/network/online/roomConfigSignature';
 import { OnlineSession } from '../src/network/online/OnlineSession';
-import { parseIrc, wolHash } from './pvpgn';
+import { parseIrc, PvpgnConnection, wolHash } from './pvpgn';
 import type { LanLaunchDescriptor, LanRoomState } from '../src/network/lan/LanRoomSession';
 import type { OnlineRoom, OnlineServerMessage } from '../src/network/online/OnlineProtocol';
 
@@ -218,32 +218,83 @@ test('does not reinsert a client closed immediately after join ACK', async () =>
 const prefix = process.env.PVPGN_TEST_PREFIX;
 (prefix ? describe : describe.skip)('gateway with real PvPGN', () => {
     let directory: string;
+    let port: number;
     let daemon: ReturnType<typeof Bun.spawn>;
     let gateway: ReturnType<typeof createGateway>;
     const browsers: BrowserClient[] = [];
+
+    async function waitUntil(probe: () => Promise<boolean>, failure: string) {
+        const deadline = Date.now() + 5000;
+        while (!await probe()) {
+            if (Date.now() > deadline) throw new Error(failure);
+            await Bun.sleep(25);
+        }
+    }
+
+    function startDaemon() {
+        daemon = Bun.spawn([join(prefix!, 'sbin/bnetd'), '-f', '-c', join(directory, 'bnetd.conf')], { stdout: 'ignore', stderr: 'ignore' });
+    }
+
+    async function waitForDaemon(failure: string) {
+        await waitUntil(async () => {
+            const health = await fetch(new URL('/healthz', gateway.server.url), { signal: AbortSignal.timeout(3000) });
+            await health.arrayBuffer();
+            return health.ok;
+        }, failure);
+    }
+
+    function waitForDaemonLog(matches: (line: string) => boolean, failure: string) {
+        return waitUntil(async () => {
+            const log = await readFile(join(directory, 'pvpgn', 'bnetd.log'), 'utf8');
+            return log.split('\n').some(matches);
+        }, failure);
+    }
+
+    function waitForRejectedAccountWrite(path: string) {
+        return waitForDaemonLog(line => line.includes(path) && /(?:replace|rename) account file/.test(line),
+            'PvPGN did not attempt to replace the blocked account file');
+    }
+
+    async function restartDaemon() {
+        daemon.kill('SIGQUIT');
+        expect(await daemon.exited).toBe(0);
+        startDaemon();
+        await waitForDaemon('PvPGN restart failed');
+    }
+
+    async function connectWol(user: string, pass: string) {
+        const connection = new PvpgnConnection('127.0.0.1', port, 3000, () => {}, () => {});
+        try {
+            await connection.connected;
+            await connection.exchange(['CVERS 0 16640', `APGAR ${wolHash(pass)}`, `NICK ${user}`, `USER ${user} 0 * :${user}`],
+                message => message.command === '376');
+            return connection;
+        }
+        catch (error) {
+            connection.destroy();
+            throw error;
+        }
+    }
+
     beforeAll(async () => {
         directory = await mkdtemp(join(tmpdir(), 'ra2web-gateway-'));
         const portServer = createServer();
         await new Promise<void>(resolve => portServer.listen(0, '127.0.0.1', resolve));
-        const port = (portServer.address() as { port: number }).port;
+        port = (portServer.address() as { port: number }).port;
         await new Promise<void>((resolve, reject) => portServer.close(error => error ? reject(error) : resolve()));
         const state = join(directory, 'pvpgn');
         await cp(join(prefix!, 'var/pvpgn'), state, { recursive: true });
         let config = (await readFile(join(prefix!, 'etc/pvpgn/bnetd.conf'), 'utf8')).replaceAll(join(prefix!, 'var/pvpgn'), state);
-        for (const [key, value] of Object.entries({ servaddrs: '""', w3routeaddr: '""', wolv1addrs: '""', wolv2addrs: `"127.0.0.1:${port}"`, ircaddrs: '""', telnetaddrs: '""', apiregaddrs: '""', wgameresaddrs: '""', track: '0', loglevels: 'fatal,error,warn,info', quota_min_games: '0', quota_min_acc_age: '0', quota_lines: '20', quota_dobae: '30', quota_wrapline: '200', quota_maxline: '200', quota_time: '5', shutdown_delay: '0', sync_on_logoff: 'true' })) {
+        for (const [key, value] of Object.entries({ servaddrs: '""', w3routeaddr: '""', wolv1addrs: '""', wolv2addrs: `"127.0.0.1:${port}"`, ircaddrs: '""', telnetaddrs: '""', apiregaddrs: '""', wgameresaddrs: '""', track: '0', loglevels: 'fatal,error,warn,info', quota_min_games: '0', quota_min_acc_age: '0', quota_lines: '20', quota_dobae: '30', quota_wrapline: '200', quota_maxline: '200', quota_time: '5', shutdown_delay: '0', sync_on_logoff: 'true', usersync: '2', savebyname: 'true' })) {
             config = config.replace(new RegExp(`^\\s*${key}\\s*=.*$`, 'gm'), '') + `\n${key} = ${value}\n`;
         }
         await writeFile(join(directory, 'bnetd.conf'), config);
-        daemon = Bun.spawn([join(prefix!, 'sbin/bnetd'), '-f', '-c', join(directory, 'bnetd.conf')], { stdout: 'ignore', stderr: 'ignore' });
+        startDaemon();
         const staticDir = join(directory, 'web');
         await mkdir(staticDir);
         await writeFile(join(staticDir, 'index.html'), '<!doctype html><title>RA2WEB</title>');
         gateway = createGateway({ hostname: '127.0.0.1', port: 0, pvpgnPort: port, staticDir });
-        const deadline = Date.now() + 5000;
-        while (!(await fetch(new URL('/healthz', gateway.server.url))).ok) {
-            if (Date.now() > deadline) throw new Error('PvPGN startup failed');
-            await Bun.sleep(50);
-        }
+        await waitForDaemon('PvPGN startup failed');
     });
     afterAll(async () => {
         const bounded = async (operation: Promise<unknown>, label: string) => {
@@ -478,15 +529,8 @@ const prefix = process.env.PVPGN_TEST_PREFIX;
             expect(offline.error).toContain('PvPGN connection failed');
         }
         finally { clearTimeout(timer!); }
-        daemon = Bun.spawn([join(prefix!, 'sbin/bnetd'), '-f', '-c', join(directory, 'bnetd.conf')], { stdout: 'ignore', stderr: 'ignore' });
-        const deadline = Date.now() + 5000;
-        while (true) {
-            const health = await fetch(new URL('/healthz', base), { signal: AbortSignal.timeout(3000) });
-            await health.arrayBuffer();
-            if (health.ok) break;
-            if (Date.now() > deadline) throw new Error('PvPGN restart failed');
-            await Bun.sleep(50);
-        }
+        startDaemon();
+        await waitForDaemon('PvPGN restart failed');
         const rejected = await retry.request('login', { user, pass: 'badpass' });
         expect(rejected.ok).toBe(false);
         expect(rejected.error).toContain('378');
@@ -495,4 +539,99 @@ const prefix = process.env.PVPGN_TEST_PREFIX;
         expect((await retry.request('leave-room')).ok).toBe(true);
         await retry.close();
     }, 15000);
+
+    test('rejects an account that cannot be saved, then permits a same-name retry with a new password', async () => {
+        const endpoint = new URL('/ws', gateway.server.url).toString().replace('http:', 'ws:');
+        const browser = await BrowserClient.connect(endpoint);
+        browsers.push(browser);
+        const user = `write${crypto.randomUUID().replaceAll('-', '').slice(0, 8)}`;
+        const account = join(directory, 'pvpgn', 'users', user);
+        // An empty directory at the final path makes the atomic replacement fail even for root.
+        await mkdir(account);
+        try {
+            const rejected = await browser.request('login', { user, pass: 'lostpass' });
+            await waitForRejectedAccountWrite(account);
+            expect(rejected).toMatchObject({ ok: false, error: 'PvPGN 378: Invalid username or password' });
+        }
+        finally { await rmdir(account); }
+
+        expect(await browser.request('login', { user, pass: 'keptpass' })).toMatchObject({ ok: true, data: { id: user, name: user } });
+        expect(await readFile(account, 'utf8')).toContain(`apgar"="${wolHash('keptpass')}"`);
+        await browser.close();
+        await restartDaemon();
+
+        const reconnect = await BrowserClient.connect(endpoint);
+        browsers.push(reconnect);
+        expect(await reconnect.request('login', { user, pass: 'lostpass' })).toMatchObject({ ok: false });
+        expect(await reconnect.request('login', { user, pass: 'keptpass' })).toMatchObject({ ok: true, data: { id: user, name: user } });
+        await reconnect.close();
+    }, 20000);
+
+    test('does not load the temporary account from a failed replacement at startup', async () => {
+        const user = `stage${crypto.randomUUID().replaceAll('-', '').slice(0, 8)}`;
+        const account = join(directory, 'pvpgn', 'users', user);
+        await mkdir(account);
+        try {
+            await expect(connectWol(user, 'lostpass')).rejects.toThrow('PvPGN 378');
+            await waitForRejectedAccountWrite(account);
+        }
+        finally { await rmdir(account); }
+
+        await restartDaemon();
+        const created = await connectWol(user, 'keptpass');
+        try { expect(await readFile(account, 'utf8')).toContain(`apgar"="${wolHash('keptpass')}"`); }
+        finally { created.destroy(); }
+    }, 15000);
+
+    test('retries dirty account data after a write failure and reloads it after restart', async () => {
+        const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 8);
+        const user = `dirty${suffix}`;
+        const pass = 'testpass';
+        const account = join(directory, 'pvpgn', 'users', user);
+        const initialLocale = 1033;
+        const locale = 2057;
+        const savedLocale = new RegExp(`acct[^\n]*locale"\\s*=\\s*"${locale}"`);
+
+        const otherUser = `spare${suffix}`;
+        const other = await connectWol(otherUser, pass);
+        try {
+            await other.exchange([`SETLOCALE ${initialLocale}`], message => message.command === '310');
+            // Give the periodic save loop a turn before logoff synchronizes this account.
+            await other.exchange([`GETLOCALE ${otherUser}`], message => message.command === '309');
+        }
+        finally { other.destroy(); }
+        await waitForDaemonLog(line => line.includes(`"${otherUser}" logged out`), 'PvPGN did not release the other account');
+
+        const existing = await connectWol(user, pass);
+        try {
+            await existing.exchange([`SETLOCALE ${initialLocale}`], message => message.command === '310');
+        }
+        finally { existing.destroy(); }
+        await waitForDaemonLog(line => line.includes(`"${user}" logged out`), 'PvPGN did not release the existing account');
+        await waitUntil(async () => (await readFile(account, 'utf8')).includes(`locale"="${initialLocale}"`),
+            'PvPGN did not persist the existing account before the write failure');
+        // Reopen an account that already exists, then block its next commit.
+        const modifying = await connectWol(user, pass);
+        try {
+            await rename(account, join(directory, `${user}.saved`));
+            await mkdir(account);
+            try {
+                await modifying.exchange([`SETLOCALE ${locale}`], message => message.command === '310');
+                modifying.destroy();
+                await waitForRejectedAccountWrite(account);
+            }
+            finally { await rmdir(account); }
+        }
+        finally { modifying.destroy(); }
+
+        await waitUntil(async () => await Bun.file(account).exists() && savedLocale.test(await readFile(account, 'utf8')),
+            'PvPGN did not retry saving the changed locale');
+        await restartDaemon();
+        const reloaded = await connectWol(user, pass);
+        try {
+            const reply = await reloaded.exchange([`GETLOCALE ${user}`], message => message.command === '309');
+            expect(reply.trailing ?? reply.params.at(-1)).toBe(`${user}\`${locale}`);
+        }
+        finally { reloaded.destroy(); }
+    }, 20000);
 });

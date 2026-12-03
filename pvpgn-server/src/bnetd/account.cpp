@@ -74,7 +74,7 @@ namespace pvpgn
 		static t_account * account_load(t_attrgroup *);
 		static int account_load_friends(t_account * account);
 		static int account_unload_friends(t_account * account);
-		static void account_destroy(t_account * account);
+		static void account_destroy(t_account * account, bool save = true);
 		static t_account * accountlist_add_account(t_account * account);
 
 		static unsigned int account_hash(char const *username)
@@ -172,18 +172,18 @@ namespace pvpgn
 			return account;
 
 		err:
-			account_destroy(account);
+			account_destroy(account, false);
 			return NULL;
 		}
 
-		static void account_destroy(t_account * account)
+		static void account_destroy(t_account * account, bool save)
 		{
 			assert(account);
 
 			friendlist_close(account->friends);
 			teams_destroy(account->teams);
 			if (account->attrgroup)
-				attrgroup_destroy(account->attrgroup);
+				attrgroup_destroy(account->attrgroup, save);
 			if (account->name)
 				xfree(account->name);
 
@@ -634,10 +634,6 @@ namespace pvpgn
 			account->namehash = account_hash(username);
 			account->uid = uid;
 
-			/* FIXME: this check actually (with the new attr system) happens too late
-			 * we already have created the attrgroup here which is "dirty" and refusing
-			 * an account here will trigger attrgroup_destroy which will "sync" the
-			 * bad data to the storage! The codes should make sure we don't fail here */
 			/* mini version of accountlist_find_account(username) || accountlist_find_account(uid)  */
 			{
 				t_entry *    curr;
@@ -677,6 +673,7 @@ namespace pvpgn
 			}
 
 			if (hashtable_insert_data(accountlist_uid_head, account, uid)<0) {
+				hashtable_remove_data(accountlist_head, account, account->namehash);
 				eventlog(eventlog_level_error, __FUNCTION__, "could not add account to list");
 				return NULL;
 			}
@@ -689,7 +686,7 @@ namespace pvpgn
 			return account;
 		}
 
-		extern t_account * accountlist_create_account(const char *username, const char *passhash1)
+		extern t_account * accountlist_create_account(const char *username, const char *passhash1, const char *wol_apgar)
 		{
 			t_account *res;
 
@@ -699,12 +696,25 @@ namespace pvpgn
 			res = account_create(username, passhash1);
 			if (!res) return NULL; /* eventlog reported ealier */
 
+			if (wol_apgar && account_set_wol_apgar(res, wol_apgar) < 0) {
+				account_destroy(res, false);
+				return NULL;
+			}
+
+			const unsigned int previous_maxuserid = maxuserid;
 			if (!accountlist_add_account(res)) {
-				account_destroy(res);
+				account_destroy(res, false);
 				return NULL; /* eventlog reported earlier */
 			}
 
-			account_save(res, FS_FORCE); /* sync new account to storage */
+			if (account_save(res, FS_FORCE) < 0) {
+				eventlog(eventlog_level_error, __FUNCTION__, "could not save new account");
+				hashtable_remove_data(accountlist_head, res, res->namehash);
+				hashtable_remove_data(accountlist_uid_head, res, res->uid);
+				maxuserid = previous_maxuserid;
+				account_destroy(res, false);
+				return NULL;
+			}
 
 			return res;
 		}

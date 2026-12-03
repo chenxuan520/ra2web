@@ -108,7 +108,7 @@ namespace pvpgn
 		extern t_account * accountlist_find_account_by_uid(unsigned int uid);
 		extern char const *accountlist_find_vague_account(t_account * account, char const *vague_username);
 		extern int accountlist_allow_add(void);
-		extern t_account * accountlist_create_account(const char *username, const char *passhash1);
+		extern t_account * accountlist_create_account(const char *username, const char *passhash1, const char *wol_apgar = NULL);
 
 		/* names and passwords */
 		extern char const * account_get_name_real(t_account * account, char const * fn, unsigned int ln);

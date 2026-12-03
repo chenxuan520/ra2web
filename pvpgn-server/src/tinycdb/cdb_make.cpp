@@ -40,7 +40,7 @@ ewrite(std::FILE *fd, const char *buf, int len)
 {
   while(len) {
     int l = std::fwrite(buf, 1, len, fd);
-    if (l < 0 && errno != EINTR)
+    if (l == 0 || std::ferror(fd))
       return -1;
     len -= l;
     buf += l;
@@ -148,7 +148,8 @@ cdb_make_finish_internal(struct cdb_make *cdbmp)
     cdb_pack(hpos[t], p + (t << 3));
     cdb_pack(hcnt[t], p + (t << 3) + 4);
   }
-  std::rewind(cdbmp->cdb_fd);
+  if (std::fseek(cdbmp->cdb_fd, 0, SEEK_SET) != 0)
+    return -1;
   if (ewrite(cdbmp->cdb_fd, (char*)p, 2048) != 0)
     return -1;
 

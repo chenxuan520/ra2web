@@ -37,6 +37,8 @@ namespace pvpgn
 
 		static DECLARE_ELIST_INIT(loadedlist);
 		static DECLARE_ELIST_INIT(dirtylist);
+		static t_elist *loaded_cursor = &loadedlist;
+		static t_elist *dirty_cursor = &dirtylist;
 		std::vector<const char*> loadedtabs;
 
 		static int attrlayer_unload_default(void);
@@ -45,6 +47,8 @@ namespace pvpgn
 		{
 			elist_init(&loadedlist);
 			elist_init(&dirtylist);
+			loaded_cursor = &loadedlist;
+			dirty_cursor = &dirtylist;
 			attrlayer_load_default();
 
 			return 0;
@@ -83,26 +87,23 @@ namespace pvpgn
 
 		extern int attrlayer_flush(int flags)
 		{
-			static t_elist *curr = &loadedlist;
-			static t_elist *next = NULL;
-			t_attrgroup *attrgroup;
 			unsigned int fcount;
 			unsigned int tcount;
 
 			fcount = tcount = 0;
-			if (curr == &loadedlist || FLAG_ISSET(flags, FS_ALL)) {
-				curr = elist_next(&loadedlist);
-				next = elist_next(curr);
-			}
+			if (loaded_cursor == &loadedlist || FLAG_ISSET(flags, FS_ALL))
+				loaded_cursor = elist_next(&loadedlist);
 
-			/* elist_for_each_safe splitted into separate startup for userstep function */
-			for (; curr != &loadedlist; curr = next, next = elist_next(curr)) {
+			while (loaded_cursor != &loadedlist) {
 				if (!FLAG_ISSET(flags, FS_ALL) && tcount >= prefs_get_user_step()) break;
 
-				attrgroup = elist_entry(curr, t_attrgroup, loadedlist);
+				t_elist *curr = loaded_cursor;
+				loaded_cursor = elist_next(curr);
+				t_attrgroup *attrgroup = elist_entry(curr, t_attrgroup, loadedlist);
 				switch (attrgroup_flush(attrgroup, flags)) {
 				case 0:
 					/* stop on the first account not flushed (ie accessed too early) */
+					loaded_cursor = curr;
 					goto loopout;
 				case 1:
 					fcount++;
@@ -120,33 +121,30 @@ namespace pvpgn
 			if (fcount > 0)
 				eventlog(eventlog_level_debug, __FUNCTION__, "flushed {} user accounts", fcount);
 
-			if (!FLAG_ISSET(flags, FS_ALL) && curr != &loadedlist) return 1;
+			if (!FLAG_ISSET(flags, FS_ALL) && loaded_cursor != &loadedlist) return 1;
 
 			return 0;
 		}
 
 		extern int attrlayer_save(int flags)
 		{
-			static t_elist *curr = &dirtylist;
-			static t_elist *next = NULL;
-			t_attrgroup *attrgroup;
 			unsigned int scount;
 			unsigned int tcount;
 
 			scount = tcount = 0;
-			if (curr == &dirtylist || FLAG_ISSET(flags, FS_ALL)) {
-				curr = elist_next(&dirtylist);
-				next = elist_next(curr);
-			}
+			if (dirty_cursor == &dirtylist || FLAG_ISSET(flags, FS_ALL))
+				dirty_cursor = elist_next(&dirtylist);
 
-			/* elist_for_each_safe splitted into separate startup for userstep function */
-			for (; curr != &dirtylist; curr = next, next = elist_next(curr)) {
+			while (dirty_cursor != &dirtylist) {
 				if (!FLAG_ISSET(flags, FS_ALL) && tcount >= prefs_get_user_step()) break;
 
-				attrgroup = elist_entry(curr, t_attrgroup, dirtylist);
+				t_elist *curr = dirty_cursor;
+				dirty_cursor = elist_next(curr);
+				t_attrgroup *attrgroup = elist_entry(curr, t_attrgroup, dirtylist);
 				switch (attrgroup_save(attrgroup, flags)) {
 				case 0:
 					/* stop on the first account not saved (ie dirty too early) */
+					dirty_cursor = curr;
 					goto loopout;
 				case 1:
 					scount++;
@@ -164,7 +162,7 @@ namespace pvpgn
 			if (scount > 0)
 				eventlog(eventlog_level_debug, __FUNCTION__, "saved {} user accounts", scount);
 
-			if (!FLAG_ISSET(flags, FS_ALL) && curr != &dirtylist) return 1;
+			if (!FLAG_ISSET(flags, FS_ALL) && dirty_cursor != &dirtylist) return 1;
 
 			return 0;
 		}
@@ -176,6 +174,8 @@ namespace pvpgn
 
 		extern void attrlayer_del_loadedlist(t_elist *what)
 		{
+			if (loaded_cursor == what)
+				loaded_cursor = elist_next(what);
 			elist_del(what);
 		}
 
@@ -186,6 +186,8 @@ namespace pvpgn
 
 		extern void attrlayer_del_dirtylist(t_elist *what)
 		{
+			if (dirty_cursor == what)
+				dirty_cursor = elist_next(what);
 			elist_del(what);
 		}
 
@@ -197,8 +199,8 @@ namespace pvpgn
 		extern void attrlayer_accessed(t_attrgroup* attrgroup)
 		{
 			/* move the attrgroup at the end of loaded list for the "flush" loop */
-			elist_del(&attrgroup->loadedlist);
-			elist_add_tail(&loadedlist, &attrgroup->loadedlist);
+			attrlayer_del_loadedlist(&attrgroup->loadedlist);
+			attrlayer_add_loadedlist(&attrgroup->loadedlist);
 		}
 
 	}

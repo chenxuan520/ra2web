@@ -35,6 +35,7 @@
 #define ATTRGROUP_FLAG_LOADED	1
 #define ATTRGROUP_FLAG_ACCESSED	2
 #define ATTRGROUP_FLAG_DIRTY	4
+#define ATTRGROUP_FLAG_SAVE_RETRY	8
 
 namespace pvpgn
 {
@@ -66,7 +67,7 @@ namespace pvpgn
 		extern t_attrgroup *attrgroup_create_storage(t_storage_info *storage);
 		extern t_attrgroup *attrgroup_create_newuser(const char *name);
 		extern t_attrgroup *attrgroup_create_nameuid(const char *name, unsigned uid);
-		extern int attrgroup_destroy(t_attrgroup *attrgroup);
+		extern int attrgroup_destroy(t_attrgroup *attrgroup, bool save = true);
 		extern int attrgroup_load(t_attrgroup *attrgroup, const char *tab);
 		extern int attrgroup_unload(t_attrgroup *attrgroup);
 		extern int attrgroup_read_accounts(int flag, t_attr_cb cb, void *data);

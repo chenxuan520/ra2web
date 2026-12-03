@@ -356,13 +356,18 @@ namespace pvpgn
 
 					t_account * tempacct;
 					t_hash pass_hash;
-					char * pass = xstrdup(conn_wol_get_apgar(conn)); /* FIXME: Do not use bnet passhash when we have wol passhash */
+					const char *apgar = conn_wol_get_apgar(conn);
+					if (!apgar || !*apgar) {
+						irc_send(conn, RPL_BAD_LOGIN, ":Account creating failed");
+						return 0;
+					}
+					char * pass = xstrdup(apgar); /* FIXME: Do not use bnet passhash when we have wol passhash */
 					strtolower(pass);
 
 					bnet_hash(&pass_hash, std::strlen(pass), pass);
 					xfree((void *)pass);
 
-					tempacct = accountlist_create_account(user, hash_get_str(pass_hash));
+					tempacct = accountlist_create_account(user, hash_get_str(pass_hash), apgar);
 					if (!tempacct) {
 						/* FIXME: Send real ERROR code/message */
 						irc_send(conn, RPL_BAD_LOGIN, ":Account creating failed");

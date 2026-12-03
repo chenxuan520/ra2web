@@ -71,7 +71,7 @@ namespace pvpgn
 		{
 			if (!FLAG_ISSET(attrgroup->flags, ATTRGROUP_FLAG_DIRTY)) return;
 
-			FLAG_CLEAR(&attrgroup->flags, ATTRGROUP_FLAG_DIRTY);
+			FLAG_CLEAR(&attrgroup->flags, (ATTRGROUP_FLAG_DIRTY | ATTRGROUP_FLAG_SAVE_RETRY));
 			attrlayer_del_dirtylist(&attrgroup->dirtylist);
 
 			t_attr *attr;
@@ -173,18 +173,32 @@ namespace pvpgn
 			return attrgroup;
 		}
 
-		extern int attrgroup_destroy(t_attrgroup *attrgroup)
+		static void attrgroup_discard(t_attrgroup *attrgroup)
+		{
+			t_hlist *curr, *next;
+			attrgroup_clear_loaded(attrgroup);
+			hlist_for_each_safe(curr, &attrgroup->list, next) {
+				attr_destroy(hlist_entry(curr, t_attr, link));
+			}
+			hlist_init(&attrgroup->list);
+		}
+
+		extern int attrgroup_destroy(t_attrgroup *attrgroup, bool save)
 		{
 			if (!attrgroup) {
 				eventlog(eventlog_level_error, __FUNCTION__, "got NULL attrgroup");
 				return -1;
 			}
 
-			attrgroup_unload(attrgroup);
+			const int result = save ? attrgroup_unload(attrgroup) : 0;
+			attrgroup_discard(attrgroup);
 			if (attrgroup->storage) storage->free_info(attrgroup->storage);
+#ifdef WITH_SQL
+			delete attrgroup->loadedtabs;
+#endif
 			xfree(attrgroup);
 
-			return 0;
+			return result;
 		}
 
 		extern int attrgroup_save(t_attrgroup *attrgroup, int flags)
@@ -205,7 +219,16 @@ namespace pvpgn
 
 			assert(attrgroup->storage);
 
-			storage->write_attrs(attrgroup->storage, &attrgroup->list);
+			if (storage->write_attrs(attrgroup->storage, &attrgroup->list) != 0) {
+				if (!FLAG_ISSET(flags, FS_ALL)) {
+					// Retry after usersync without delaying older pending accounts.
+					FLAG_SET(&attrgroup->flags, ATTRGROUP_FLAG_SAVE_RETRY);
+					attrgroup->dirtytime = now;
+					attrlayer_del_dirtylist(&attrgroup->dirtylist);
+					attrlayer_add_dirtylist(&attrgroup->dirtylist);
+				}
+				return -1;
+			}
 			attrgroup_clear_dirty(attrgroup);
 
 			return 1;
@@ -213,9 +236,6 @@ namespace pvpgn
 
 		extern int attrgroup_flush(t_attrgroup *attrgroup, int flags)
 		{
-			t_attr *attr;
-			t_hlist *curr, *save;
-
 			if (!attrgroup) {
 				eventlog(eventlog_level_error, __FUNCTION__, "got NULL attrgroup");
 				return -1;
@@ -269,19 +289,14 @@ namespace pvpgn
 					}
 			}
 
-			/* sync data to disk if dirty */
-			attrgroup_save(attrgroup, FS_FORCE);
-
-			hlist_for_each_safe(curr, &attrgroup->list, save) {
-				attr = hlist_entry(curr, t_attr, link);
-				attr_destroy(attr);
-			}
-			hlist_init(&attrgroup->list);	/* reset list */
-
-			attrgroup_clear_loaded(attrgroup);
-
 			storage->free_info(defacct);
-
+			// Ordinary eviction saves immediately, but must respect a failed write's delay.
+			const int save_flags = FLAG_ISSET(attrgroup->flags, ATTRGROUP_FLAG_SAVE_RETRY) ? flags : flags | FS_FORCE;
+			if (attrgroup_save(attrgroup, save_flags) < 0)
+				return -1;
+			if (FLAG_ISSET(attrgroup->flags, ATTRGROUP_FLAG_DIRTY))
+				return 2;
+			attrgroup_discard(attrgroup);
 			return 1;
 		}
 
@@ -349,8 +364,8 @@ namespace pvpgn
 
 		extern int attrgroup_unload(t_attrgroup *attrgroup)
 		{
-			attrgroup_flush(attrgroup, FS_FORCE);
-
+			if (attrgroup_flush(attrgroup, FS_FORCE) < 0)
+				return -1;
 			return 0;
 		}
 
