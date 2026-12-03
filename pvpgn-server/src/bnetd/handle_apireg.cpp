@@ -864,15 +864,13 @@ namespace pvpgn
 						bnet_hash(&bnet_pass_hash, std::strlen(newpass), newpass);
 						wol_hash(&wol_pass_hash, std::strlen(newpass), newpass);
 
-						tempacct = accountlist_create_account(newnick, hash_get_str(bnet_pass_hash));
+						tempacct = accountlist_create_account(newnick, hash_get_str(bnet_pass_hash), wol_pass_hash);
 
 						if (!tempacct) {
-							// ERROR: Account is not created! - Why? :)
-							return 0;
+							std::snprintf(message, sizeof(message), "Account creation failed. Please try again.");
+							std::snprintf(hresult, sizeof(hresult), "-2147221248");
 						}
 						else {
-							eventlog(eventlog_level_debug, __FUNCTION__, "WOLHASH: {}", wol_pass_hash);
-							account_set_wol_apgar(tempacct, wol_pass_hash);
 							if (apiregmember_get_email(apiregmember))
 								account_set_email(tempacct, apiregmember_get_email(apiregmember));
 							std::snprintf(message, sizeof(message), "Welcome in the amazing world of PvPGN! Your login can be used for all PvPGN Supported games!");

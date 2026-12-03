@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { cp, mkdtemp, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -219,6 +219,7 @@ const prefix = process.env.PVPGN_TEST_PREFIX;
 (prefix ? describe : describe.skip)('gateway with real PvPGN', () => {
     let directory: string;
     let port: number;
+    let apiRegPort: number;
     let daemon: ReturnType<typeof Bun.spawn>;
     let gateway: ReturnType<typeof createGateway>;
     const browsers: BrowserClient[] = [];
@@ -276,16 +277,37 @@ const prefix = process.env.PVPGN_TEST_PREFIX;
         }
     }
 
+    async function getApiRegNick(user: string, pass: string) {
+        const socket = createConnection({ host: '127.0.0.1', port: apiRegPort });
+        socket.setTimeout(3000, () => socket.destroy(new Error('APIREG reply timed out')));
+        try {
+            socket.write(`Request=apireg_getnick\nNewNick=${user}\nNewPass=${pass}\nEND\n`);
+            let reply = '';
+            for await (const chunk of socket) {
+                reply += chunk.toString();
+                const end = reply.indexOf('\nEND\r');
+                if (end < 0) continue;
+                return Object.fromEntries(reply.slice(0, end).split('\n').map(line => {
+                    const equals = line.indexOf('=');
+                    return [line.slice(0, equals), line.slice(equals + 1)];
+                }));
+            }
+            throw new Error('APIREG closed without a complete reply');
+        }
+        finally { socket.destroy(); }
+    }
+
     beforeAll(async () => {
         directory = await mkdtemp(join(tmpdir(), 'ra2web-gateway-'));
-        const portServer = createServer();
-        await new Promise<void>(resolve => portServer.listen(0, '127.0.0.1', resolve));
-        port = (portServer.address() as { port: number }).port;
-        await new Promise<void>((resolve, reject) => portServer.close(error => error ? reject(error) : resolve()));
+        const listeners = [createServer(), createServer()];
+        await Promise.all(listeners.map(server => new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))));
+        [port, apiRegPort] = listeners.map(server => (server.address() as { port: number }).port);
+        await Promise.all(listeners.map(server => new Promise<void>((resolve, reject) =>
+            server.close(error => error ? reject(error) : resolve()))));
         const state = join(directory, 'pvpgn');
         await cp(join(prefix!, 'var/pvpgn'), state, { recursive: true });
         let config = (await readFile(join(prefix!, 'etc/pvpgn/bnetd.conf'), 'utf8')).replaceAll(join(prefix!, 'var/pvpgn'), state);
-        for (const [key, value] of Object.entries({ servaddrs: '""', w3routeaddr: '""', wolv1addrs: '""', wolv2addrs: `"127.0.0.1:${port}"`, ircaddrs: '""', telnetaddrs: '""', apiregaddrs: '""', wgameresaddrs: '""', track: '0', loglevels: 'fatal,error,warn,info', quota_min_games: '0', quota_min_acc_age: '0', quota_lines: '20', quota_dobae: '30', quota_wrapline: '200', quota_maxline: '200', quota_time: '5', shutdown_delay: '0', sync_on_logoff: 'true', usersync: '2', savebyname: 'true' })) {
+        for (const [key, value] of Object.entries({ servaddrs: '""', w3routeaddr: '""', wolv1addrs: '""', wolv2addrs: `"127.0.0.1:${port}"`, ircaddrs: '""', telnetaddrs: '""', apiregaddrs: `"127.0.0.1:${apiRegPort}"`, wgameresaddrs: '""', track: '0', loglevels: 'fatal,error,warn,info', quota_min_games: '0', quota_min_acc_age: '0', quota_lines: '20', quota_dobae: '30', quota_wrapline: '200', quota_maxline: '200', quota_time: '5', shutdown_delay: '0', sync_on_logoff: 'true', usersync: '2', savebyname: 'true' })) {
             config = config.replace(new RegExp(`^\\s*${key}\\s*=.*$`, 'gm'), '') + `\n${key} = ${value}\n`;
         }
         await writeFile(join(directory, 'bnetd.conf'), config);
@@ -581,6 +603,26 @@ const prefix = process.env.PVPGN_TEST_PREFIX;
         const created = await connectWol(user, 'keptpass');
         try { expect(await readFile(account, 'utf8')).toContain(`apgar"="${wolHash('keptpass')}"`); }
         finally { created.destroy(); }
+    }, 15000);
+
+    test('APIREG GETNICK reports a storage failure and persists new credentials on retry', async () => {
+        const user = `reg${crypto.randomUUID().replaceAll('-', '').slice(0, 8)}`;
+        const account = join(directory, 'pvpgn', 'users', user);
+        const failedPass = 'before1';
+        const retryPass = 'after123';
+
+        await mkdir(account);
+        try {
+            const failed = await getApiRegNick(user, failedPass);
+            await waitForRejectedAccountWrite(account);
+            expect(failed).toMatchObject({ HRESULT: '-2147221248', Message: 'Account creation failed. Please try again.', NewNick: user });
+        }
+        finally { await rmdir(account); }
+
+        expect(await getApiRegNick(user, retryPass)).toMatchObject({ HRESULT: '0', NewNick: user });
+        const saved = await readFile(account, 'utf8');
+        expect(saved).toContain(`apgar"="${wolHash(retryPass)}"`);
+        expect(saved).not.toContain(`apgar"="${wolHash(failedPass)}"`);
     }, 15000);
 
     test('retries dirty account data after a write failure and reloads it after restart', async () => {
