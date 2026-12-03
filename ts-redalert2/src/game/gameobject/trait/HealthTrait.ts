@@ -7,6 +7,7 @@ import { HealthLevel } from '@/game/gameobject/unit/HealthLevel';
 import { NotifyTick } from './interface/NotifyTick';
 import { HealthChangeEvent } from '@/game/event/HealthChangeEvent';
 import { GameObject } from '@/game/gameobject/GameObject';
+import { NotifyHealthChange as NotifyWorldHealthChange } from '@/game/trait/interface/NotifyHealthChange';
 import { World } from '@/game/World';
 export class HealthTrait {
     private maxHitPoints: number;
@@ -98,9 +99,9 @@ export class HealthTrait {
         this.setHitPoints(value);
         if (oldHealth !== this.health) {
             world.traits
-                .filter(NotifyHealthChange)
+                .filter(NotifyWorldHealthChange)
                 .forEach((trait) => {
-                trait[NotifyHealthChange.onChange](this.gameObject, world, oldHealth);
+                trait[NotifyWorldHealthChange.onChange](this.gameObject, world, oldHealth);
             });
             this.gameObject.traits
                 .filter(NotifyHealthChange)

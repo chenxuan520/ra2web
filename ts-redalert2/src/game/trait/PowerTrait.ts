@@ -20,12 +20,13 @@ export class PowerTrait {
             entity.owner.powerTrait?.updateFrom(entity, "remove", timestamp);
         }
     }
-    [NotifyHealthChange.onChange](entity: any, timestamp: number): void {
-        if (entity.isTechno() &&
-            entity.rules.power &&
+    [NotifyHealthChange.onChange](entity: any, game: any): void {
+        if (entity.isSpawned &&
+            entity.isTechno() &&
+            entity.rules.power > 0 &&
             !entity.warpedOutTrait.isActive() &&
             !this.isCapturablePower(entity, entity.owner)) {
-            entity.owner.powerTrait?.updateFrom(entity, "update", timestamp);
+            entity.owner.powerTrait?.updateFrom(entity, "update", game);
         }
     }
     [NotifyOwnerChange.onChange](entity: any, oldOwner: any, timestamp: number): void {
