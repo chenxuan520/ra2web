@@ -54,10 +54,12 @@ export class SuperWeaponsTrait {
         });
     }
     [NotifyPower.onPowerChange](e: any, t: any) { }
-    [NotifyWarpChange.onChange](e: any, t: any) {
-        const i = e.superWeaponTrait?.getSuperWeapon(e);
-        if (e.owner.powerTrait && e.isBuilding() && e.superWeaponTrait && i) {
-            this.updateTimer(i, !e.owner.powerTrait.isLowPower());
+    [NotifyWarpChange.onChange](building: any) {
+        if (!building.isBuilding()) return;
+        const weapon = building.superWeaponTrait?.getSuperWeapon(building);
+        const power = building.owner.powerTrait;
+        if (weapon?.rules.isPowered && power) {
+            this.updateTimer(weapon, !power.isLowPower());
         }
     }
     private updateTimer(e: any, t: boolean) {

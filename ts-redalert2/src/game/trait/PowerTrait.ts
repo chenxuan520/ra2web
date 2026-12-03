@@ -8,6 +8,7 @@ export class PowerTrait {
     [NotifySpawn.onSpawn](entity: any, timestamp: number): void {
         if (entity.isTechno() &&
             entity.rules.power &&
+            !entity.warpedOutTrait.isActive() &&
             !this.isCapturablePower(entity, entity.owner)) {
             entity.owner.powerTrait?.updateFrom(entity, "add", timestamp);
         }
@@ -30,7 +31,7 @@ export class PowerTrait {
         }
     }
     [NotifyOwnerChange.onChange](entity: any, oldOwner: any, timestamp: number): void {
-        if (entity.rules.power && !entity.warpedOutTrait.isActive()) {
+        if (entity.isSpawned && entity.rules.power && !entity.warpedOutTrait.isActive()) {
             if (!this.isCapturablePower(entity, oldOwner)) {
                 oldOwner.powerTrait?.updateFrom(entity, "remove", timestamp);
             }
@@ -40,7 +41,7 @@ export class PowerTrait {
         }
     }
     [NotifyWarpChange.onChange](entity: any, timestamp: number, isWarping: boolean): void {
-        if (entity.rules.power && !this.isCapturablePower(entity, entity.owner)) {
+        if (entity.isTechno() && entity.rules.power && !this.isCapturablePower(entity, entity.owner)) {
             entity.owner.powerTrait?.updateFrom(entity, isWarping ? "remove" : "add", timestamp);
         }
     }

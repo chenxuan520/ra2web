@@ -123,7 +123,7 @@ export class ProductionTrait implements NotifyTick, NotifySpawn, NotifyUnspawn, 
         }
     }
     private computeLowPowerBuildSpeedModifier(power: number, drain: number): number {
-        const powerRatio = 1 - Math.min(1, power / drain);
+        const powerRatio = drain > 0 ? 1 - Math.min(1, power / drain) : 0;
         const generalRules = this.rules.general;
         const penaltyModifier = (0.3 * generalRules.lowPowerPenaltyModifier * powerRatio) / 0.15;
         return clamp(1 - penaltyModifier, generalRules.minLowPowerProductionSpeed, generalRules.maxLowPowerProductionSpeed);

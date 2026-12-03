@@ -1,5 +1,6 @@
 import { NotifyWarpChange } from "@/game/gameobject/trait/interface/NotifyWarpChange";
 import { NotifyTick } from "@/game/gameobject/trait/interface/NotifyTick";
+import { NotifyWarpChange as NotifyWorldWarpChange } from "@/game/trait/interface/NotifyWarpChange";
 export class WarpedOutTrait implements NotifyTick {
     private gameObject: any;
     private ticksWhenWarpedOut: boolean = true;
@@ -12,33 +13,39 @@ export class WarpedOutTrait implements NotifyTick {
         return this.remainingTicks > 0;
     }
     setActive(active: boolean, invulnerable: boolean, context: any): void {
+        const wasWarpedOut = this.isActive();
         this.remainingTicks = active ? Number.POSITIVE_INFINITY : 0;
         this.invulnerable = invulnerable;
-        this.notifyChange(active, context);
+        this.notifyChange(wasWarpedOut, context);
     }
     setTimed(ticks: number, invulnerable: boolean, context: any): void {
+        const wasWarpedOut = this.isActive();
         this.remainingTicks = ticks;
         this.invulnerable = invulnerable;
-        this.notifyChange(true, context);
+        this.notifyChange(wasWarpedOut, context);
     }
     debugSetActive(active: boolean): void {
         this.remainingTicks = active ? Number.POSITIVE_INFINITY : 0;
     }
-    private notifyChange(isWarpedOut: boolean, context: any): void {
-        context.traits
-            .filter(NotifyWarpChange)
-            .forEach(trait => {
-            trait[NotifyWarpChange.onChange](this.gameObject, context, isWarpedOut);
-        });
+    private notifyChange(wasWarpedOut: boolean, context: any): void {
+        const isWarpedOut = this.isActive();
+        if (isWarpedOut !== wasWarpedOut && this.gameObject.isSpawned) {
+            context.traits
+                .filter(NotifyWorldWarpChange)
+                .forEach(trait => {
+                    trait[NotifyWorldWarpChange.onChange](this.gameObject, context, isWarpedOut);
+                });
+        }
         this.gameObject.traits
             .filter(NotifyWarpChange)
             .forEach(trait => {
-            trait[NotifyWarpChange.onChange](this.gameObject, context, isWarpedOut);
-        });
+                trait[NotifyWarpChange.onChange](this.gameObject, context, isWarpedOut);
+            });
     }
     expire(context: any): void {
+        const wasWarpedOut = this.isActive();
         this.remainingTicks = 0;
-        this.notifyChange(false, context);
+        this.notifyChange(wasWarpedOut, context);
     }
     isInvulnerable(): boolean {
         return this.isActive() && this.invulnerable;
@@ -47,7 +54,7 @@ export class WarpedOutTrait implements NotifyTick {
         if (this.remainingTicks > 0) {
             this.remainingTicks--;
             if (this.remainingTicks <= 0) {
-                this.notifyChange(false, context);
+                this.notifyChange(true, context);
             }
         }
     }
