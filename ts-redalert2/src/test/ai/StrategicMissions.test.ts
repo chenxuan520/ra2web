@@ -74,8 +74,8 @@ function addInfantryToMain(f: ReturnType<typeof fixture>, name = 'E1') {
     }
 }
 
-function addEnemyTanks(f: ReturnType<typeof fixture>, count: number, name = 'HTNK') {
-    for (let i = 0; i < count; i++) f.unit(2100 + i, name, 'enemy', 59 + i, 0);
+function addEnemyTanks(f: ReturnType<typeof fixture>, count: number, name = 'HTNK', x = 59) {
+    for (let i = 0; i < count; i++) f.unit(2100 + i, name, 'enemy', x + i, 0);
 }
 
 describe('surplus armor harassment', () => {
@@ -116,21 +116,28 @@ describe('surplus armor harassment', () => {
         expect(free.main.getUnitIds()).toHaveLength(6);
     });
 
-    test('keeps Allied field tanks together when donors would leave them outnumbered', () => {
-        const f = fixture(6, 0);
-        addInfantryToMain(f);
-        addEnemyTanks(f, 5);
-        f.launch();
-        expect(f.raids()).toHaveLength(0);
-        expect(f.main.getUnitIds()).toHaveLength(9);
+    test('holds the Allied raid only while the enemy ball is projected inbound at the doorstep', () => {
+        const far = fixture(6, 0);
+        addInfantryToMain(far);
+        addEnemyTanks(far, 5);
+        far.launch();
+        expect(far.raids()).toHaveLength(1);
+        expect(far.main.getUnitIds()).toHaveLength(6);
+
+        const close = fixture(6, 0);
+        addInfantryToMain(close);
+        addEnemyTanks(close, 5, 'HTNK', 10);
+        close.launch();
+        expect(close.raids()).toHaveLength(0);
+        expect(close.main.getUnitIds()).toHaveLength(9);
     });
 
-    test('protects the Allied field against recently seen tank strength until it expires', () => {
+    test('protects the Allied field from a doorstep ball using remembered tank strength until it expires', () => {
         const f = fixture(6, 0);
         addInfantryToMain(f);
-        addEnemyTanks(f, 5);
+        addEnemyTanks(f, 5, 'HTNK', 10);
         updateEnemyIntel(f.context.game, 'bot');
-        for (const id of [2102, 2103, 2104]) f.objects.delete(id);
+        for (const id of [2100, 2101, 2102]) f.objects.delete(id);
         f.context.game.mapApi.isVisibleTile = () => false;
         f.launch(30);
         expect(f.raids()).toHaveLength(0);

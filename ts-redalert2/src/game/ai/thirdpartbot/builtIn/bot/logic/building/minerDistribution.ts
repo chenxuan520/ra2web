@@ -15,6 +15,8 @@ export type MinerOrderMemory = Map<number, {
 const ORE_MIGRATION_TICK = 6000;
 const PATCH_ORDER_COOLDOWN = 450;
 const MAX_LOCAL_ROUTE_CANDIDATES = 4;
+/** A patch feeds at most this many miners — overflow finds the next patch (`一个矿区3台矿车最多了`). */
+const MAX_MINERS_PER_PATCH = 3;
 
 const lastCashBridgeDumpTickByPlayer = new WeakMap<GameApi, Map<string, number>>();
 const minerIdleWatchByGame = new WeakMap<GameApi, Map<string, Map<number, { rx: number; ry: number; bails: number; sinceTick: number; lastRescueTick: number }>>>();
@@ -204,6 +206,11 @@ export function distributeBrutalMiners(
             return !resource || (resource.ore === 0 && resource.gems === 0);
         });
         const destinations = ore.slice(0, MAX_LOCAL_ROUTE_CANDIDATES).flatMap(route => {
+            // Patch saturation bound: assignments stop once a patch already feeds its cap
+            // (`一个矿区3台矿车最多了`). Nearby-site assignees count both standing and intended.
+            const assigned = miners.filter(m => distance(m.tile, route.tile) <= 3).length +
+                [...orderMemory.values()].filter(mem => mem.localOre && sameTile(mem.localOre.tile, route.tile)).length;
+            if (assigned >= MAX_MINERS_PER_PATCH) return [];
             const close = available.filter(m => distance(m.tile, route.tile) < maxPathLength);
             return close.length ? [{ route, close }] : [];
         });

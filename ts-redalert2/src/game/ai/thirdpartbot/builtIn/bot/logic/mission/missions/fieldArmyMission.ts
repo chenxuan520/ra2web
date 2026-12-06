@@ -16,7 +16,7 @@ import {
     canCleanupCrippledEnemy, canEarlyRookiePressure, chooseBrutalStrategicObjective, evaluateBrutalLanchesterPower,
     evaluateMainFrontStandoffAndHysteresis, getBrutalEffectiveGiFloor, getBrutalFirstKirovPriority,
     getMemoryAdjustedEnemyCounts, isPassableGroundSearchTile, isSwarmDirectBaseAssault, observedSovietRecoveryEndTick,
-    scaleBrutalUnitPowerByHealth, shouldAllowBrutalSupportRequest, shouldHoldGrizzlyAssaultAgainstRhinos, shouldHoldTrickleAssault,
+    scaleBrutalUnitPowerByHealth, shouldAllowBrutalSupportRequest, shouldHoldGrizzlyAssaultAgainstRhinos, shouldHoldGrizzlyRazorBrawl, shouldHoldTrickleAssault,
     shouldKeepBrutalAirAssaultWhenDecimated, shouldLiftAirPlanTankCap, SOVIET_RECOVERY_ARMOR_COUNT,
 } from "./brutalAssaultBrain";
 import { isArmedEnemyStructure } from "../../common/enemyIntel";
@@ -159,7 +159,12 @@ export class FieldArmyMission extends Mission {
         const holdTrickle = context.difficulty === "brutal" &&
             !earlyRookiePressure &&
             shouldHoldTrickleAssault(tick, s.harvesters, armor, enemies, enemyInfantry, air.length, hasSiege, game, player.name, !this.attacking);
-        const canAssault = !holdTrickle && (earlyRookiePressure || (defenseReady && (
+        // Razor brawl ledger (`火力账不过不动手`): pure grizzly lines never march into a known
+        // rhino wall unless live unit-rules math says the line wins — the 1:4 parity feeds stop here.
+        const razorBrawlHold = context.difficulty === "brutal" &&
+            !earlyRookiePressure && !hasSiege && air.length < 2 &&
+            shouldHoldGrizzlyRazorBrawl(armor, enemies, game, player.name);
+        const canAssault = !holdTrickle && !razorBrawlHold && (earlyRookiePressure || (defenseReady && (
             lateArmorAdvantage || (enemyArmor === 0
                 ? armor.length >= minArmor && forceRatio >= sp(game, player.name, 'assault.emptyFieldForceRatio')
                 : armor.length >= sp(game, player.name, 'assault.assaultMinArmor') && (armor.length >= enemyArmor + sp(game, player.name, 'assault.assaultArmorLead') || armor.length >= sp(game, player.name, 'assault.assaultArmorCap')) && forceRatio >= sp(game, player.name, 'assault.assaultForceRatio')
@@ -291,6 +296,10 @@ export class FieldArmyMission extends Mission {
             ? evaluateMainFrontStandoffAndHysteresis(game, player.name, this.attacking, shouldDefendHomeThreat, incomingStrikeForce, holdingSovietReserve, armor, infantry, enemies, center, rally, forceRatio, enemyDir)
             : undefined;
         if (frontPlan) this.attacking = frontPlan.attacking;
+        // Razor brawl ledger is a hard veto, not a soft launch gate: a losing grizzly brawl gets
+        // unlatched every frame until the line actually wins (book-keeping, hysteresis and stale
+        // march targets cannot keep the feed alive). Home defense fights are untouched.
+        if (razorBrawlHold && !shouldDefendHomeThreat) this.attacking = false;
         if (!this.attacking) this.pressure = undefined;
         if (canUpdateTarget) {
             this.nextTargetCheck = tick + TARGET_UPDATE_INTERVAL;

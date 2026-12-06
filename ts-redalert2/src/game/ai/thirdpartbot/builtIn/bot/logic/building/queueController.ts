@@ -17,6 +17,9 @@ import { SupabotContext } from "../common/context";
 import { isObservedLivingUnit } from "../common/observedUnit";
 import { UnitRequest } from "../mission/missionController";
 import { countCoreTanks, hasEstablishedEconomy, NATIONAL_SUPPORT_LIMITS, readStrategicSituation } from "../../strategy/nationalComposition";
+import { evaluateOpponentDoctrine } from "../common/opponentDoctrine";
+import { getEnemyMovementSummary } from "../common/enemyIntel";
+import { isMirrorRace } from "./economyPlan";
 import { BASE_RESERVE_CONSCRIPT_PRIORITY, getBasicInfantryBudget, isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { isHoldingHeistBunker } from "../mission/missions/armoredHeistMission";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
@@ -298,6 +301,28 @@ export class QueueController {
         }
         if (budgetPlan?.structuresName) {
             requests.set(budgetPlan.structuresName, { priority: BUDGET_PRIORITY, specificLocation: null });
+        }
+        // Allied-vs-Soviet prism line (`敌多一台, 光棱来兜`): once known enemy armor exceeds ours and
+        // their main ball is rolling toward us, build the prism tower through the armory stream —
+        // since rhinos out-punch grizzlies, the only fight we win is the one from behind the wall.
+        // Mirrors never fund this (measured: attrition games starve the mirror tank line dry).
+        {
+            const sovietSelf = isSovietCountry(playerData.country?.name);
+            const mirrorRace = isMirrorRace(game, playerData);
+            const ownNow = readStrategicSituation(game, playerData);
+            const radarOwned = ((ownNow.own.AMRADR ?? 0) + (ownNow.own.GAAIRC ?? 0) + (ownNow.own.GASPYSAT ?? 0)) > 0;
+            const prismAdvanceBall = !mirrorRace && !!playerData.startLocation && !!game.getPlayers &&
+                ((): boolean => {
+                    const ball = getEnemyMovementSummary(game, player.name).mainArmy;
+                    return !!ball && ball.count >= 2 &&
+                        ball.projectedPos.distanceTo(playerData.startLocation!) <= sp(game, player.name, 'pressure.armyApproachRadius');
+                })();
+            const enemyArmorKnown = game.getPlayers
+                ? evaluateOpponentDoctrine(game, player.name).enemyTankCount
+                : (ownNow.enemy.vehicles ?? 0);
+            if (!sovietSelf && radarOwned && enemyArmorKnown >= countCoreTanks(ownNow) + 1 && prismAdvanceBall) {
+                requests.set("ATESLA", { priority: Math.max(sp(game, player.name, 'economy.teslaPriority'), BUDGET_PRIORITY), specificLocation: null });
+            }
         }
         this.queueStates = QUEUES.map((queueType) => {
             const options = productionApi.getAvailableObjects(queueType);

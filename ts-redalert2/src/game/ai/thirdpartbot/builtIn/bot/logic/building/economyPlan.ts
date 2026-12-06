@@ -4,13 +4,14 @@ import { countCoreTanks, readStrategicSituation } from "../../strategy/nationalC
 import { isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
 import { evaluateOpponentDoctrine } from "../common/opponentDoctrine";
+import { getEnemyMovementSummary } from "../common/enemyIntel";
 import { getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getLateWarFloatingFactoryPriority, getProactivePowerPriority, isConfirmedPassiveOpponent, shouldDeferTechForPassiveBoom, getBunkerDownDefensePriority } from "./brutalEconomyBoost";
 
 const lastDefenseBuiltTick = new WeakMap<GameApi, Map<string, number>>();
 
 /** Same-faction razor race (`势均力敌时不眨眼`): optional structures queued before the mining
  * lines carry the economy are measured as tanks missing from the mirror clash. */
-function isMirrorRace(game: GameApi, player: PlayerData): boolean {
+export function isMirrorRace(game: GameApi, player: PlayerData): boolean {
     const soviet = isSovietCountry(player.country?.name);
     return !!game.getPlayers?.()?.some(name => name !== player.name &&
         !game.areAlliedPlayers(player.name, name) && isSovietCountry(game.getPlayerData(name).country?.name) === soviet);
@@ -85,7 +86,6 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
     if (["GAAIRC", "AMRADR", "NARADR"].includes(rules.name) &&
         (!factories || s.harvesters < sp(game, player.name, 'economy.radarIncomeFloor') || (s.harvesters < sp(game, player.name, 'economy.radarMinHarvesters') && armor < sp(game, player.name, 'economy.radarMinArmor')))) return 0;
     if (rules.name === "GAPILL" || rules.name === "NALASR") {
-        if (count >= sp(game, player.name, 'economy.defenseMaxCount') || s.credits < sp(game, player.name, 'economy.defenseMinCredits')) return 0;
         const currentTick = game.getCurrentTick();
         let playerCooldowns = lastDefenseBuiltTick.get(game);
         if (!playerCooldowns) {
@@ -95,6 +95,22 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
         const lastTick = playerCooldowns.get(player.name) ?? -Infinity;
         if (currentTick < lastTick) playerCooldowns.set(player.name, -Infinity); // game reset
         if (currentTick - (playerCooldowns.get(player.name) ?? -Infinity) < sp(game, player.name, 'economy.defenseCooldownTicks')) return 0;
+
+        // Spider-at-the-dump doctrine (`矿场倒矿附近插哨戒炮`): Soviet miners die to enemy spiders at
+        // $1400 a latch while a $500 sentry denies it — bypass the defense reserve for SOVIET dumps
+        // only (allied razor rushes are priced per-tank and measured: the window must not move).
+        if (isSovietCountry(player.country?.name)) {
+            const enemyDroneAlive = game.getVisibleUnits(player.name, "enemy", r => r.name === "DRON" || r.name === "TERROR").length > 0;
+            const infected = game.getVisibleUnits(player.name, "self", r => r.refinery || r.harvester)
+                .map(id => (game.getUnitData?.(id) ?? game.getGameObjectData?.(id)) as UnitData)
+                .some(u => !!u && u.hasActiveParasite === true);
+            if ((enemyDroneAlive || infected) && count < sp(game, player.name, 'economy.defenseMaxCount')) {
+                if (committed) playerCooldowns.set(player.name, currentTick);
+                return sp(game, player.name, 'economy.defensePriority');
+            }
+        }
+
+        if (count >= sp(game, player.name, 'economy.defenseMaxCount') || s.credits < sp(game, player.name, 'economy.defenseMinCredits')) return 0;
 
         const anchors = game.getVisibleUnits(player.name, "self", r =>
             r.constructionYard || r.refinery || r.weaponsFactory)
@@ -119,14 +135,32 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
     }
     if (rules.name === "TESLA" || rules.name === "ATESLA") {
         // High-tech static defenses cost $1500 and drain huge power.
-        // Never build unless base has massive surplus economy and active vehicle assault.
+        // Only the measured doctrine intercept keeps it from being free armor (`敌多一台, 光棱来兜`).
         const powerMargin = (player.power?.total ?? 0) - (player.power?.drain ?? 0);
-        if (powerMargin < sp(game, player.name, 'economy.teslaMinPowerMargin') || player.power?.isLowPower || count >= sp(game, player.name, 'economy.teslaMaxCount')) return 0;
+        if (player.power?.isLowPower || count >= sp(game, player.name, 'economy.teslaMaxCount')) return 0;
         const start = player.startLocation;
         const intruders = game.getVisibleUnits(player.name, "enemy", option => option.isSelectableCombatant && !option.harvester)
             .map(id => (game.getUnitData?.(id) ?? game.getGameObjectData?.(id)) as UnitData).filter(unit => unit &&
                 (unit.tile.rx - start.x) ** 2 + (unit.tile.ry - start.y) ** 2 <= sp(game, player.name, 'economy.teslaRadius') ** 2);
         const hasVehicleIntruder = intruders.some(u => (u.type as any) === ObjectType.Vehicle);
+        // Allied-vs-Soviet prism line (`敌多一台, 光棱来兜`): since 灰熊压不过犀牛, the tower fights
+        // from behind the wall where rhino range advantage dies before it opens — trigger it when
+        // enemy armor is rolling toward us, radar is up, and our own armor is still a line.
+        const enemyArmorKnown = evaluateOpponentDoctrine(game, player.name).enemyTankCount;
+        const enemyAdvance = !!start && !!game.getPlayers &&
+            ((): boolean => {
+                const ball = getEnemyMovementSummary(game, player.name).mainArmy;
+                return !!ball && ball.count >= 2 && ball.projectedPos.distanceTo(start) <= sp(game, player.name, 'pressure.armyApproachRadius');
+            })();
+        if (rules.name === "ATESLA" && !isSovietCountry(player.country?.name) && !isMirrorRace(game, player) &&
+            ((s.own.AMRADR ?? 0) + (s.own.GAAIRC ?? 0) + (s.own.GASPYSAT ?? 0)) > 0 &&
+            enemyArmorKnown >= armor + 1 &&
+            armor >= sp(game, player.name, 'economy.thirdMinerDualRefineryCoreCount') &&
+            s.credits >= sp(game, player.name, 'economy.defenseMinCredits') &&
+            enemyAdvance) {
+            return sp(game, player.name, 'economy.teslaPriority');
+        }
+        if (powerMargin < sp(game, player.name, 'economy.teslaMinPowerMargin')) return 0;
         if (hasVehicleIntruder && s.credits >= sp(game, player.name, 'economy.teslaMinCredits') && armor >= sp(game, player.name, 'economy.teslaMinArmor')) {
             return sp(game, player.name, 'economy.teslaPriority');
         }

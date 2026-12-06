@@ -6,6 +6,7 @@ import { getMultiFrontState, isDecisiveAllOutWindow, isEnemySplitByMultiFront, u
 import { evaluateEngagementConfidence, planAttackCorridor, planRetreatCorridor } from "../../common/tacticalPlanner";
 import { evaluateOpponentDoctrine } from "../../common/opponentDoctrine";
 import { getVisibleResourcePatches } from "../../building/baseStretchPlacement";
+import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
 import { selectTerrainAdvantageStagingPoint } from "../../common/utilityEngine";
 
 const posOf = (u: { tile: { rx: number; ry: number } }) => new Vector2(u.tile.rx, u.tile.ry);
@@ -186,6 +187,46 @@ export function shouldHoldGrizzlyAssaultAgainstRhinos(armor: UnitData[], enemies
     const grizzlies = armor.filter((u) => u.name === "MTNK").length;
     const enemyRhinos = enemies.filter((e) => e.name === "HTNK" || e.name === "APOC").length;
     return grizzlies > 0 && grizzlies === armor.length && enemyRhinos >= 3 && !hasSiege && airCount < 2 && armor.length < 6 && armor.length < enemyRhinos + 3;
+}
+
+/**
+ * Razor brawl ledger (`灰熊压不过犀牛, 火力账不过不动手`): a pure grizzly line marched into a known
+ * rhino-class wall feeds at unit-design rates (measured: local numeric leads died 1:4 anyway).
+ * Every coefficient is derived live from unit rules (maxHitPoints × weapon damage), so grizzly-less
+ * lines and rhino-less opponents never trigger it. Hold while the ledger is not strictly won.
+ * Mirror extension (`打不还手, 还手必赢`): against same-faction armor the same ledger holds at parity —
+ * their tuned pressure still marches at +N leads into our intact defense, feeds itself, and lifts
+ * the hold for the counter when its armor dies.
+ */
+export function shouldHoldGrizzlyRazorBrawl(armor: UnitData[], enemies: UnitData[], game: GameApi | undefined, playerName: string | undefined): boolean {
+    if (!game || !playerName || !game.getPlayers) return false;
+    if (armor.length === 0 || !armor.every((u) => u.name === "MTNK" || u.name === "HTNK")) return false;
+    const ourSoviet = isSovietCountry(game.getPlayerData(playerName).country?.name);
+    let enemySoviet = false;
+    let enemySameSide = false;
+    for (const name of game.getPlayers()) {
+        if (name === playerName || game.areAlliedPlayers(playerName, name)) continue;
+        const side = isSovietCountry(game.getPlayerData(name).country?.name);
+        enemySoviet ||= side;
+        enemySameSide ||= side === ourSoviet;
+    }
+    if (!enemySoviet && !enemySameSide) return false;
+    const enemyTankName = enemySoviet ? "HTNK" : "MTNK";
+    const visRhinos = enemies.filter((e) => e.name === enemyTankName || e.name === "APOC").length;
+    const intel = updateEnemyIntel(game, playerName);
+    const memRhinos = [...intel.mobileUnits.values()].filter((m) => m.name === enemyTankName || m.name === "APOC").length;
+    const doctrineTanks = evaluateOpponentDoctrine(game, playerName).enemyTankCount;
+    const knownRhinos = Math.max(visRhinos, memRhinos, doctrineTanks);
+    if (knownRhinos <= 2) return false;
+    const rhinoRules = game.rulesApi?.vehicleRules?.get?.(enemyTankName);
+    const rhinoWeapon = rhinoRules?.primary ? game.rulesApi?.getWeapon?.(rhinoRules.primary) : undefined;
+    if (!rhinoRules?.strength || !rhinoWeapon?.damage) return false;
+    const armedOurs = armor.filter((u) => !!u.primaryWeapon?.rules?.damage);
+    if (armedOurs.length === 0) return false;
+    const ourPower = armedOurs.reduce((sum, u) => sum + (u.maxHitPoints || u.hitPoints), 0) *
+        armedOurs.reduce((sum, u) => sum + u.primaryWeapon!.rules.damage, 0);
+    const theirPower = knownRhinos * rhinoRules.strength * (knownRhinos * rhinoWeapon.damage);
+    return ourPower <= theirPower;
 }
 
 export function shouldKeepBrutalAirAssaultWhenDecimated(

@@ -554,12 +554,19 @@ export function evaluateMcvRelocationPlan(
     if (refineries < 2 || factories < 1 || s.harvesters < 2 || core < 3 || s.credits < 200) {
         return undefined;
     }
-    // Never pack up our sole Construction Yard during an active tank war when enemy armor matches or exceeds ours!
-    if ((s.enemy.vehicles ?? 0) >= 4 && core < (s.enemy.vehicles ?? 0) + 2) {
-        return undefined;
+    // A mining relocation is a dominance move per doctrine (`劣势不拉`): pack up only after the
+    // first shear of the clash is over, while own armor is not outnumbered, in a calm home —
+    // except when the local field is nearly exhausted and the next resource cycle depends on it
+    // (`矿区即将耗尽时`, doctrine BO-X02 window).
+    const curPos0 = new Vector2(conyard.tile.rx, conyard.tile.ry);
+    if ((s.enemy.vehicles ?? 0) >= 3 && core < (s.enemy.vehicles ?? 0)) {
+        const localOreLeft = getVisibleResourcePatches(game, player)
+            .filter((p) => p.center.distanceTo(curPos0) <= 15)
+            .reduce((acc, p) => acc + p.oreValue + p.gemValue, 0);
+        if (localOreLeft >= 400) return undefined;
     }
 
-    const curPos = new Vector2(conyard.tile.rx, conyard.tile.ry);
+    const curPos = curPos0;
     const curSample = sampleBattlefieldAt(game, player.name, curPos.x, curPos.y);
     if (curSample.enemyThreat > 0 || curSample.enemyMomentum > 10) return undefined;
 
@@ -649,26 +656,38 @@ export function evaluateMcvRelocationPlan(
     const best = candidates[0];
     if (!best || best.gain < 28) return undefined;
 
+    let travel = best;
     if (game.mapApi?.findPath && game.mapApi?.getTile) {
-        const startTile = game.mapApi.getTile(Math.round(curPos.x + 1), Math.round(curPos.y + 1));
-        const endTile = game.mapApi.getTile(Math.round(best.center.x), Math.round(best.center.y));
-        if (!startTile || !endTile) return undefined;
-        const path = game.mapApi.findPath(
-            SpeedType.Track,
-            { tile: startTile, onBridge: false },
-            { tile: endTile, onBridge: false },
-            { bestEffort: false, maxExpandedNodes: 8000 },
-        );
-        if (path.length === 0 || path.length > 78 || !path.some((n) => n.tile.rx === endTile.rx && n.tile.ry === endTile.ry)) {
-            return undefined;
-        }
+        // The +1/+1 offset lands inside the occupied 4x4 ConYard footprint — walkable starts
+        // must come from the courtyard ring (`从基地围墙外圈起步找路`).
+        const startCandidates = [[-1, 5], [5, -1], [5, 5], [-1, -1], [-2, 5], [5, -2], [-2, -2], [-2, 6], [6, -2]]
+            .map(([dx, dy]) => game.mapApi!.getTile(Math.round(curPos.x + dx), Math.round(curPos.y + dy)))
+            .filter((t): t is NonNullable<typeof t> => !!t &&
+                game.mapApi!.isPassableTile(t, SpeedType.Track, false));
+        const startTile = startCandidates[0] ?? game.mapApi.getTile(Math.round(curPos.x + 1), Math.round(curPos.y + 1));
+        if (!startTile) return undefined;
+        const route = candidates.map((candidate) => {
+            const endTile = game.mapApi!.getTile(Math.round(candidate.center.x), Math.round(candidate.center.y));
+            if (!endTile) return { candidate, path: [] as { tile: { rx: number; ry: number } }[] };
+            const path = game.mapApi!.findPath(
+                SpeedType.Track,
+                { tile: startTile, onBridge: false },
+                { tile: endTile, onBridge: false },
+                { bestEffort: false, maxExpandedNodes: 8000 },
+            );
+            return { candidate, path };
+        });
+        const reachable = route.filter((r) => r.path.length > 0 && r.path.length <= 78 &&
+            r.path.some((n) => Math.abs(n.tile.rx - Math.round(r.candidate.center.x)) <= 1 && Math.abs(n.tile.ry - Math.round(r.candidate.center.y)) <= 1));
+        if (!startTile || reachable.length === 0) return undefined;
+        travel = reachable[0].candidate;
     }
 
     return {
         conyardId: conyard.id,
-        deployOrigin: best.origin,
-        deployCenter: best.center,
-        utilityGain: best.gain,
-        reason: best.reason,
+        deployOrigin: travel.origin,
+        deployCenter: travel.center,
+        utilityGain: travel.gain,
+        reason: travel.reason,
     };
 }

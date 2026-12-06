@@ -1,13 +1,14 @@
-import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
-import { readStrategicSituation } from "../../../strategy/nationalComposition";
 import { sp } from "../../../strategy/params";
 import { OrderType, UnitData, Vector2 } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
 import { DebugLogger } from "../../common/utils";
 import { BatchableAction } from "../actionBatcher";
 import { Mission, MissionAction, disbandMission, noop, requestSpecificUnits } from "../mission";
+import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
+import { readStrategicSituation } from "../../../strategy/nationalComposition";
 import { MissionController } from "../missionController";
 import { getMemoryAdjustedEnemyCounts } from "./brutalAssaultBrain";
+import { getEnemyMovementSummary } from "../../common/enemyIntel";
 import { CombatSquad } from "./squads/combatSquad";
 import { isFiringBurst } from "./squads/tacticalTargeting";
 import { attachHarassmentEscortIds, canLaunchSynchronizedHarassment, findBaseThreat, isLivingUnit, isRaidTank, RAID_SIZE, RAID_TARGET_SEPARATION, raidTargetIsSafe, raidUnderPressure, selectRaidTarget, visibleEnemies } from "./strategicTargets";
@@ -114,7 +115,15 @@ export class HarassmentMissionFactory {
             if (!isSovietCountry(playerData.country?.name)) {
                 const { enemy } = readStrategicSituation(game, playerData);
                 const knownEnemy = getMemoryAdjustedEnemyCounts(game, player.name, enemy.vehicles, enemy.defences, enemy.aircraft);
-                mainTankFloor = Math.max(mainTankFloor, knownEnemy.vehicles);
+                // Allied razor raids were parity-gated out of existence (`敌多就不扰` ⇒ zero allied raids
+                // observed while enemy harassment decided razor games). Gate that caution on an actual
+                // inbound ball projected at our doorstep instead of on headcount parity.
+                const start = playerData.startLocation;
+                const ball = start ? getEnemyMovementSummary(game, player.name).mainArmy : null;
+                const invading = !!ball && ball.projectedPos.distanceTo(new Vector2(start.x, start.y)) <= sp(game, player.name, 'pressure.armyApproachRadius');
+                if (invading) {
+                    mainTankFloor = Math.max(mainTankFloor, knownEnemy.vehicles);
+                }
             }
             for (const donor of main) {
                 const availableTanks = donor.tanks.filter(unit => !donor.force.isPressureCore?.(unit.id));

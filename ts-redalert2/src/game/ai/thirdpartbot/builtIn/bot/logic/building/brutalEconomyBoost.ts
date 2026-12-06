@@ -101,6 +101,13 @@ export function getSpySatBuildingPriority(
     return 0;
 }
 
+/** Mirror races never fund the prism line (kept local to avoid the economyPlan import cycle). */
+function isMirrorRaceBoost(game: GameApi, playerData: PlayerData): boolean {
+    const soviet = isSovietCountry(playerData.country?.name);
+    return !!game.getPlayers?.()?.some(name => name !== playerData.name &&
+        !game.areAlliedPlayers(playerData.name, name) && isSovietCountry(game.getPlayerData(name).country?.name) === soviet);
+}
+
 type ResourcePoolCache = { tick: number; totalSafeValue: number; targetMiners: number };
 const resourcePoolByGame = new WeakMap<GameApi, Map<string, ResourcePoolCache>>();
 
@@ -1142,9 +1149,14 @@ export function applySurplusStructureStreamAndGovernor(
             }
         } else if (armoryStatus === QueueStatus.Idle && !admitted.has(QueueType.Armory)) {
             const rawArmoryTop = queueStates.find((qs) => qs.queue === QueueType.Armory)?.topItem;
+            // Prism tower line for allied-vs-Soviet armor floods (`敌多一台, 光棱来兜`):
+            // streams through the armory surplus gates, same discipline as the superweapons.
+            const ateslaStreamable = !isSoviet && !isMirrorRaceBoost(game, playerData) && !!rawArmoryTop && rawArmoryTop.unit.name === "ATESLA" &&
+                ((s.own.AMRADR ?? 0) + (s.own.GAAIRC ?? 0) + (s.own.GASPYSAT ?? 0)) > 0 &&
+                evaluateOpponentDoctrine(game, playerData.name).enemyTankCount >= core + 1;
             if (
                 rawArmoryTop &&
-                (rawArmoryTop.unit.name === "NAIRON" || rawArmoryTop.unit.name === "GACHRO") &&
+                (rawArmoryTop.unit.name === "NAIRON" || rawArmoryTop.unit.name === "GACHRO" || ateslaStreamable) &&
                 rawArmoryTop.priority >= 48 &&
                 s.harvesters >= 3 &&
                 core >= 5 &&
