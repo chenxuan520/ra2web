@@ -1212,6 +1212,27 @@ export class ArmoredHeistMissionFactory {
                   )
                 : undefined;
 
+        if (game.getPlayers) {
+            const hostiles = game
+                .getPlayers()
+                .filter((n) => n !== player.name && !game.areAlliedPlayers(player.name, n) && game.getPlayerData(n).isCombatant);
+            const allHostilesSoviet =
+                hostiles.length > 0 && hostiles.every((n) => isSovietCountry(game.getPlayerData(n).country?.name));
+            if (allHostilesSoviet) {
+                const sovietMinCash = reusableTransport ? 1200 : 2200;
+                if (
+                    this.paidAttempts >= 1 ||
+                    tick < 12000 ||
+                    harvesters < 5 ||
+                    factories < 2 ||
+                    coreTanks < 8 ||
+                    playerData.credits < sovietMinCash
+                ) {
+                    return;
+                }
+            }
+        }
+
         const needTankLeadFirst = !reusableTransport && game.getCurrentTick() < 11000;
         if (needTankLeadFirst && (harvesters < 3 || coreTanks < 5)) return;
 

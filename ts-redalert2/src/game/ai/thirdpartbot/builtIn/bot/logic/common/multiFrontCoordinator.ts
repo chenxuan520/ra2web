@@ -250,8 +250,11 @@ export function isDecisiveAllOutWindow(game: GameApi, playerName: string): boole
 
     const enemyTanks = doc.enemyTankCount;
 
-    // 1. Overwhelming Armored Mass (`>= 10` tanks & `>= 1.6x` enemy tanks with `+4` lead)
-    if (ownCore >= 10 && ownCore >= Math.max(Math.ceil(enemyTanks * 1.6), enemyTanks + 4)) {
+    // 1. Overwhelming Armored Mass (`>= 10` tanks & `>= 1.6x`, or `>= 8` tanks & `>= 1.75x` enemy tanks with `+4` lead)
+    if (
+        (ownCore >= 10 && ownCore >= Math.max(Math.ceil(enemyTanks * 1.6), enemyTanks + 4)) ||
+        (ownCore >= 8 && ownCore >= Math.max(Math.ceil(enemyTanks * 1.75), enemyTanks + 4))
+    ) {
         if (doc.enemyHeavyTowerCount >= 2 && !hasSiege && ownCore < 14) return false;
         return true;
     }

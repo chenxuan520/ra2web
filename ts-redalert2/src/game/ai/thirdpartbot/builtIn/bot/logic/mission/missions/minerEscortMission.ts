@@ -26,6 +26,7 @@ type HazardMarker = { x: number; y: number; tick: number; intensity: number };
 const minerDamageByGame = new WeakMap<GameApi, Map<string, MinerDamageState>>();
 const minerHazardsByGame = new WeakMap<GameApi, Map<string, HazardMarker[]>>();
 const lastChronoPurgeTick = new WeakMap<GameApi, Map<number, number>>();
+const lastHarvDroneAttackTick = new WeakMap<GameApi, Map<number, { targetId: number; tick: number }>>();
 
 const HAZARD_DECAY_TICKS = 675; // 45s ambush memory on raided ore/gem patches
 
@@ -162,13 +163,51 @@ export function evacuateLiveDamagedMiners(
             }
         }
 
+        const takingLiveFire = activelyDamaged.has(miner.id) && miner.hitPoints < miner.maxHitPoints * 0.85;
+        if (miner.name === "HARV" && !infestedIds.has(miner.id) && miner.hitPoints >= miner.maxHitPoints * 0.55) {
+            const hasNonSpiderThreatNear = enemies.some(
+                (e) =>
+                    e.name !== "DRON" &&
+                    e.name !== "TERROR" &&
+                    !e.rules.harvester &&
+                    !!getCombatWeapon(e, miner, true, game) &&
+                    posOf(e).distanceTo(minerPosition) <= Math.max(9, retreatThreatRadius),
+            );
+            if (!hasNonSpiderThreatNear) {
+                const closingDrone = enemies
+                    .filter(
+                        (e) =>
+                            (e.name === "DRON" || e.name === "TERROR") &&
+                            posOf(e).distanceTo(minerPosition) <= 7.5 &&
+                            !!getCombatWeapon(miner, e, true, game),
+                    )
+                    .sort((a, b) => posOf(a).distanceToSquared(minerPosition) - posOf(b).distanceToSquared(minerPosition) || a.id - b.id)[0];
+                if (closingDrone) {
+                    threatened.add(miner.id);
+                    let atkMap = lastHarvDroneAttackTick.get(game);
+                    if (!atkMap) {
+                        atkMap = new Map();
+                        lastHarvDroneAttackTick.set(game, atkMap);
+                    }
+                    const prevAtk = atkMap.get(miner.id);
+                    if (!prevAtk || prevAtk.targetId !== closingDrone.id || tick < prevAtk.tick || tick - prevAtk.tick >= 24) {
+                        actions.orderUnits([miner.id], OrderType.Attack, closingDrone.id);
+                        atkMap.set(miner.id, { targetId: closingDrone.id, tick });
+                    }
+                    continue;
+                }
+                if (!takingLiveFire && miner.hitPoints >= miner.maxHitPoints * retreatHpRatio) {
+                    continue;
+                }
+            }
+        }
+
         const spiderClosing =
             enemies.some((enemy) => (enemy.name === "DRON" || enemy.name === "TERROR") &&
                 posOf(enemy).distanceTo(minerPosition) <= 14) ||
             Boolean(game.getPlayers && predictIncomingThreatsToPoint(game, playerName, minerPosition, 14, 24, 10)
                 .some((enemy) => enemy.name === "DRON" || enemy.name === "TERROR"));
 
-        const takingLiveFire = activelyDamaged.has(miner.id) && miner.hitPoints < miner.maxHitPoints * 0.85;
         if (!spiderClosing && !takingLiveFire && miner.hitPoints >= miner.maxHitPoints * retreatHpRatio) continue;
         const armed = enemies.filter((enemy) => !enemy.rules.harvester &&
             (enemy.name === "DRON" || enemy.name === "TERROR" || getCombatWeapon(enemy, miner, true, game)));

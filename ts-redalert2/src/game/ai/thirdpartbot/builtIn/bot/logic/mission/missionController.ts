@@ -66,8 +66,18 @@ export class MissionController {
     }
 
     public onAiUpdate(context: SupabotContext) {
-        // Remove inactive missions.
-        this.missions = this.missions.filter((missions) => missions.isActive());
+        if (context.difficulty === "brutal") {
+            this.missions = this.missions.filter((mission) => {
+                if (mission.isActive() && mission.getUniqueName().startsWith("pack-up-")) {
+                    mission.endMission("superseded-by-brutal-relocate");
+                    return false;
+                }
+                return mission.isActive();
+            });
+        } else {
+            // Remove inactive missions.
+            this.missions = this.missions.filter((missions) => missions.isActive());
+        }
 
         this.updateUnitIds(context);
 

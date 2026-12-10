@@ -78,6 +78,18 @@ export function canEarlyRookiePressure(
             enemies.some((e) => e.name === "NAWEAP" || e.name === "NACNST" || e.name === "NAREFN") ||
             knownBuildings.some((b) => b.name === "NAWEAP" || b.name === "NACNST" || b.name === "NAREFN");
         if (hasSovietBase) return false;
+        const start = game.getPlayerData(playerName)?.startLocation;
+        const alliedWf =
+            enemies.find((e) => e.name === "GAWEAP")?.tile ??
+            knownBuildings.find((b) => b.name === "GAWEAP")?.tile;
+        if (
+            start &&
+            alliedWf &&
+            Math.hypot(alliedWf.rx - start.x, alliedWf.ry - start.y) >= 52 &&
+            evaluateOpponentDoctrine(game, playerName).doctrine !== "rush_punish_greed"
+        ) {
+            return false;
+        }
     }
 
     // Require every own tank to have known full HP
@@ -215,17 +227,39 @@ export function shouldHoldGrizzlyRazorBrawl(armor: UnitData[], enemies: UnitData
     const visRhinos = enemies.filter((e) => e.name === enemyTankName || e.name === "APOC").length;
     const intel = updateEnemyIntel(game, playerName);
     const memRhinos = [...intel.mobileUnits.values()].filter((m) => m.name === enemyTankName || m.name === "APOC").length;
-    const doctrineTanks = evaluateOpponentDoctrine(game, playerName).enemyTankCount;
+    const doc = evaluateOpponentDoctrine(game, playerName);
+    const doctrineTanks = doc.enemyTankCount;
     const knownRhinos = Math.max(visRhinos, memRhinos, doctrineTanks);
     if (knownRhinos <= 2) return false;
+    const armedOurs = armor.filter((u) => !!u.primaryWeapon?.rules?.damage);
+    if (armedOurs.length === 0) return false;
+    if (armedOurs.length >= Math.max(10, knownRhinos * 2) && isDecisiveAllOutWindow(game, playerName)) {
+        return false;
+    }
     const rhinoRules = game.rulesApi?.vehicleRules?.get?.(enemyTankName);
     const rhinoWeapon = rhinoRules?.primary ? game.rulesApi?.getWeapon?.(rhinoRules.primary) : undefined;
     if (!rhinoRules?.strength || !rhinoWeapon?.damage) return false;
-    const armedOurs = armor.filter((u) => !!u.primaryWeapon?.rules?.damage);
-    if (armedOurs.length === 0) return false;
+
+    const ownFactories = game.getVisibleUnits(playerName, "self", (r) => r.weaponsFactory).length;
+    let effectiveEnemyTanks = knownRhinos;
+    if (
+        enemySameSide &&
+        doc.enemyBaseCenter &&
+        armedOurs.length < 8 &&
+        (doc.enemyFactoryKnown || game.getCurrentTick() >= 4500) &&
+        ((!ourSoviet && !enemySoviet) || doc.enemyFactoryCount > ownFactories)
+    ) {
+        const ourCx = armedOurs.reduce((s, u) => s + u.tile.rx, 0) / armedOurs.length;
+        const ourCy = armedOurs.reduce((s, u) => s + u.tile.ry, 0) / armedOurs.length;
+        const marchDist = Math.hypot(doc.enemyBaseCenter.x - ourCx, doc.enemyBaseCenter.y - ourCy);
+        if (marchDist >= (ourSoviet ? 52 : 48)) {
+            effectiveEnemyTanks += doc.enemyFactoryCount > ownFactories && marchDist >= 56 ? 2 : 1;
+        }
+    }
+
     const ourPower = armedOurs.reduce((sum, u) => sum + (u.maxHitPoints || u.hitPoints), 0) *
         armedOurs.reduce((sum, u) => sum + u.primaryWeapon!.rules.damage, 0);
-    const theirPower = knownRhinos * rhinoRules.strength * (knownRhinos * rhinoWeapon.damage);
+    const theirPower = effectiveEnemyTanks * rhinoRules.strength * (effectiveEnemyTanks * rhinoWeapon.damage);
     return ourPower <= theirPower;
 }
 

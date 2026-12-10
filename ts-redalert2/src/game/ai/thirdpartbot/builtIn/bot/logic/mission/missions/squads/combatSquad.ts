@@ -246,9 +246,15 @@ export class CombatSquad implements Squad {
                     ? marchDistances[Math.floor(marchers.length / 2)] : undefined;
                 // Assault convoy (`一个都不能少`): fronts also hold whenever the squad's trailing
                 // edge lags far behind the front, so scattered marches do not feed piecemeal into
-                // a compact defense. Marchers are already gated to assault squads (no defense area,
-                // cohesion on), so interceptions and home defense are untouched.
-                const marchConvoyFront = marchers.length >= 3
+                // a compact defense. Once >= 3 vanguard units have already formed up near the objective,
+                // do not freeze the formed vanguard for a single late reinforcement trailing behind.
+                const distantObjective =
+                    !playerData?.startLocation || playerData.startLocation.distanceTo(targetPoint) >= 34;
+                const formedAtObjective =
+                    distantObjective &&
+                    minMarchDist <= 22 &&
+                    marchDistances.filter((d) => d <= minMarchDist + 10).length >= 3;
+                const marchConvoyFront = marchers.length >= 3 && !formedAtObjective
                     ? marchDistances[marchers.length - 1] - MARCH_CONVOY_TAIL : undefined;
                 const giCoverDistance = marchCohesion && giInterception
                     ? this.getGiSupportDistance(context, units, giInterception.target, giInterception.enemies) : undefined;

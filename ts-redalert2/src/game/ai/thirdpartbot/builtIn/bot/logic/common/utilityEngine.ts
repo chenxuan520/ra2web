@@ -6,6 +6,8 @@ import { evaluateCorridorPotential, sampleBattlefieldAt } from "./battlefieldFie
 import { getEnemyMovementSummary, getKnownEnemyBuildings, predictIncomingThreatsToPoint } from "./enemyIntel";
 import { getKnownEnemyDirections } from "./knownEnemyDirections";
 import { isObservedLivingUnit } from "./observedUnit";
+import { evaluateOpponentDoctrine } from "./opponentDoctrine";
+import { isSovietCountry } from "../../strategy/basicInfantryBudget";
 
 const pocketBunkerUsedByGame = new WeakMap<GameApi, Set<string>>();
 
@@ -549,28 +551,72 @@ export function evaluateMcvRelocationPlan(
     const core = countCoreTanks(s);
     const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
     const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
-    // Note: on the exact tick a building finishes (`QueueStatus.Idle`), credits were just streamed into that building;
-    // harvesters deliver +$1000 during the ~10s MCV drive, so only require >= $350 liquidity here!
-    if (refineries < 2 || factories < 1 || s.harvesters < 2 || core < 3 || s.credits < 200) {
+    if (refineries < 2 || factories < 1 || s.harvesters < 3) {
         return undefined;
     }
-    // A mining relocation is a dominance move per doctrine (`劣势不拉`): pack up only after the
-    // first shear of the clash is over, while own armor is not outnumbered, in a calm home —
-    // except when the local field is nearly exhausted and the next resource cycle depends on it
-    // (`矿区即将耗尽时`, doctrine BO-X02 window).
-    const curPos0 = new Vector2(conyard.tile.rx, conyard.tile.ry);
-    if ((s.enemy.vehicles ?? 0) >= 3 && core < (s.enemy.vehicles ?? 0)) {
-        const localOreLeft = getVisibleResourcePatches(game, player)
-            .filter((p) => p.center.distanceTo(curPos0) <= 15)
-            .reduce((acc, p) => acc + p.oreValue + p.gemValue, 0);
-        if (localOreLeft >= 400) return undefined;
-    }
 
-    const curPos = curPos0;
+    const curPos = new Vector2(conyard.tile.rx, conyard.tile.ry);
     const curSample = sampleBattlefieldAt(game, player.name, curPos.x, curPos.y);
     if (curSample.enemyThreat > 0 || curSample.enemyMomentum > 10) return undefined;
 
+    const mirrorRace = Boolean(
+        game.getPlayers?.().some(
+            (name) =>
+                name !== player.name &&
+                !game.areAlliedPlayers(player.name, name) &&
+                isSovietCountry(game.getPlayerData(name).country?.name) === isSovietCountry(player.country?.name),
+        ),
+    );
+    const knownEnemyArmor = Math.max(
+        s.enemy.vehicles ?? 0,
+        evaluateOpponentDoctrine(game, player.name).enemyTankCount,
+    );
     const patches = getVisibleResourcePatches(game, player);
+    const localOreLeft = patches
+        .filter((p) => p.center.distanceTo(curPos) <= 15)
+        .reduce((acc, p) => acc + p.oreValue + p.gemValue, 0);
+    const servedPatchCount = patches.filter(
+        (p) => p.isServed && p.isSafe && p.oreValue + p.gemValue >= 1200,
+    ).length;
+    const servedSafeValue = patches
+        .filter((p) => p.isServed && p.isSafe)
+        .reduce((acc, p) => acc + p.oreValue + p.gemValue, 0);
+    const hasUnservedSafeGemPatch = patches.some(
+        (p) =>
+            !p.isServed &&
+            p.isSafe &&
+            p.dangerScore < 35 &&
+            p.gemValue >= 2400 &&
+            p.center.distanceTo(curPos) >= 14 &&
+            p.center.distanceTo(curPos) <= 42,
+    );
+
+    // Window A: home ore field is running low and army/liquidity are stable.
+    const homeOreDepleting =
+        localOreLeft < 6000 &&
+        servedSafeValue < 15000 &&
+        s.credits >= (localOreLeft < 1600 ? 550 : 700) &&
+        core >= Math.max(4, knownEnemyArmor) &&
+        (!mirrorRace || s.harvesters >= 4 || localOreLeft < 1600);
+    // Window B: single-patch crowding or a nearby unserved rich gem expansion.
+    const crowdedOrGemExpansion =
+        refineries < 4 &&
+        (!mirrorRace || factories >= 2 || servedSafeValue < 6000) &&
+        ((s.harvesters >= 4 && servedPatchCount <= 1 && localOreLeft < 12000) || hasUnservedSafeGemPatch) &&
+        s.credits >= 750 &&
+        core >= Math.max(5, knownEnemyArmor + (mirrorRace ? 1 : 0)) &&
+        (!mirrorRace || s.harvesters >= 4);
+    // Window C: non-mirror multi-factory surplus expansion with clear armor lead.
+    const proactiveExpansion =
+        !mirrorRace &&
+        factories >= 2 &&
+        s.harvesters >= 3 &&
+        s.credits >= 1100 &&
+        core >= Math.max(6, knownEnemyArmor + 2);
+    if (!homeOreDepleting && !crowdedOrGemExpansion && !proactiveExpansion) {
+        return undefined;
+    }
+
     const isAllied = conyard.name === "GACNST";
 
     // Current ConYard's remaining nearby unserved/local economic value
@@ -593,16 +639,38 @@ export function evaluateMcvRelocationPlan(
         .map((id) => game.getGameObjectData?.(id)?.tile)
         .filter((t): t is Tile => !!t);
 
-    const unservedPatches = patches.filter(
-        (p) =>
-            !p.isServed &&
-            p.isSafe &&
-            p.dangerScore < 35 &&
-            p.oreValue + p.gemValue >= 1200 &&
-            p.center.distanceTo(curPos) >= 14 &&
-            p.center.distanceTo(curPos) <= 64 &&
-            !existingBuildings.some((b) => dist(b.rx, b.ry, p.center.x, p.center.y) <= 10),
-    );
+    const toEnemy = enemyFocus.clone().sub(curPos);
+    const toEnemyLen = toEnemy.length();
+    const unservedPatches = patches.filter((p) => {
+        if (
+            p.isServed ||
+            !p.isSafe ||
+            p.dangerScore >= 35 ||
+            p.oreValue + p.gemValue < 1200 ||
+            p.center.distanceTo(curPos) < 14 ||
+            p.center.distanceTo(curPos) > 42 ||
+            existingBuildings.some((b) => dist(b.rx, b.ry, p.center.x, p.center.y) <= 10)
+        ) {
+            return false;
+        }
+        const toPatch = p.center.clone().sub(curPos);
+        const toPatchLen = toPatch.length();
+        if (
+            toEnemyLen > 1 &&
+            toPatchLen > 24 &&
+            core < knownEnemyArmor + (toPatchLen > 32 ? 5 : 3) &&
+            toPatch.dot(toEnemy) / (toPatchLen * toEnemyLen) > 0.35
+        ) {
+            return false;
+        }
+        if (
+            p.center.distanceTo(enemyFocus) + 6 < p.center.distanceTo(curPos) &&
+            core < knownEnemyArmor + 5
+        ) {
+            return false;
+        }
+        return true;
+    });
 
     for (const p of unservedPatches) {
         const patchUtil = scoreResourcePatchUtility(p, 0, isAllied, 7);
@@ -677,7 +745,7 @@ export function evaluateMcvRelocationPlan(
             );
             return { candidate, path };
         });
-        const reachable = route.filter((r) => r.path.length > 0 && r.path.length <= 78 &&
+        const reachable = route.filter((r) => r.path.length > 0 && r.path.length <= 52 &&
             r.path.some((n) => Math.abs(n.tile.rx - Math.round(r.candidate.center.x)) <= 1 && Math.abs(n.tile.ry - Math.round(r.candidate.center.y)) <= 1));
         if (!startTile || reachable.length === 0) return undefined;
         travel = reachable[0].candidate;

@@ -5,7 +5,7 @@ import { isSovietCountry } from "../../strategy/basicInfantryBudget";
 import { getOpeningAirBudget } from "../../strategy/openingAirBudget";
 import { evaluateOpponentDoctrine } from "../common/opponentDoctrine";
 import { getEnemyMovementSummary } from "../common/enemyIntel";
-import { getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getLateWarFloatingFactoryPriority, getProactivePowerPriority, isConfirmedPassiveOpponent, shouldDeferTechForPassiveBoom, getBunkerDownDefensePriority } from "./brutalEconomyBoost";
+import { getBrutalMidLateRadarPriority, getBrutalThirdRefineryBoost, getLateWarFloatingFactoryPriority, getProactivePowerPriority, isConfirmedPassiveOpponent, shouldBypassReserveForSovietSpiderSentry, shouldDeferTechForPassiveBoom, getBunkerDownDefensePriority } from "./brutalEconomyBoost";
 
 const lastDefenseBuiltTick = new WeakMap<GameApi, Map<string, number>>();
 
@@ -94,38 +94,34 @@ export function getEconomyBuildingPriority(game: GameApi, player: PlayerData, ru
         }
         const lastTick = playerCooldowns.get(player.name) ?? -Infinity;
         if (currentTick < lastTick) playerCooldowns.set(player.name, -Infinity); // game reset
-        if (currentTick - (playerCooldowns.get(player.name) ?? -Infinity) < sp(game, player.name, 'economy.defenseCooldownTicks')) return 0;
-
-        // Spider-at-the-dump doctrine (`矿场倒矿附近插哨戒炮`): Soviet miners die to enemy spiders at
-        // $1400 a latch while a $500 sentry denies it — bypass the defense reserve for SOVIET dumps
-        // only (allied razor rushes are priced per-tank and measured: the window must not move).
-        if (isSovietCountry(player.country?.name)) {
-            const enemyDroneAlive = game.getVisibleUnits(player.name, "enemy", r => r.name === "DRON" || r.name === "TERROR").length > 0;
-            const infected = game.getVisibleUnits(player.name, "self", r => r.refinery || r.harvester)
-                .map(id => (game.getUnitData?.(id) ?? game.getGameObjectData?.(id)) as UnitData)
-                .some(u => !!u && u.hasActiveParasite === true);
-            if ((enemyDroneAlive || infected) && count < sp(game, player.name, 'economy.defenseMaxCount')) {
-                if (committed) playerCooldowns.set(player.name, currentTick);
-                return sp(game, player.name, 'economy.defensePriority');
-            }
-        }
-
-        if (count >= sp(game, player.name, 'economy.defenseMaxCount') || s.credits < sp(game, player.name, 'economy.defenseMinCredits')) return 0;
 
         const anchors = game.getVisibleUnits(player.name, "self", r =>
             r.constructionYard || r.refinery || r.weaponsFactory)
             .map(id => (game.getUnitData?.(id) ?? game.getGameObjectData?.(id)) as UnitData).filter((u): u is UnitData => !!u);
         const start = player.startLocation;
-        const intruders = game.getVisibleUnits(player.name, "enemy", option => option.isSelectableCombatant && !option.harvester)
-            .map(id => (game.getUnitData?.(id) ?? game.getGameObjectData?.(id)) as UnitData).filter(unit => unit && (
+        const intruders = start ? game.getVisibleUnits(player.name, "enemy", option => option.isSelectableCombatant && !option.harvester)
+            .map(id => (game.getUnitData?.(id) ?? game.getGameObjectData?.(id)) as UnitData).filter(unit => unit?.tile && (
                 (unit.tile.rx - start.x) ** 2 + (unit.tile.ry - start.y) ** 2 <= sp(game, player.name, 'economy.defenseStartRadius') ** 2 ||
                 anchors.some(a => (unit.tile.rx - a.tile.rx) ** 2 + (unit.tile.ry - a.tile.ry) ** 2 <= sp(game, player.name, 'economy.defenseAnchorRadius') ** 2)
-            ));
+            )) : [];
         const hasVehicleIntruder = intruders.some(u => (u.type as any) === ObjectType.Vehicle);
         const bunkerDown = intruders.length >= 1 && hasVehicleIntruder && game.getPlayers
             ? getBunkerDownDefensePriority(game, player, countCoreTanks(s), count, s.credits, currentTick, committed)
             : undefined;
         if (bunkerDown !== undefined) return bunkerDown;
+
+        if (currentTick - (playerCooldowns.get(player.name) ?? -Infinity) < sp(game, player.name, 'economy.defenseCooldownTicks')) return 0;
+
+        // Spider-at-the-dump doctrine (`矿场倒矿附近插哨戒炮`): Soviet miners die to enemy spiders at
+        // $1400 a latch while a $500 sentry denies it — bypass the defense reserve for SOVIET dumps
+        // only when spiders threaten locally or a harvester/refinery is infested.
+        if (shouldBypassReserveForSovietSpiderSentry(game, player, count, refineries, s.credits)) {
+            if (committed) playerCooldowns.set(player.name, currentTick);
+            return sp(game, player.name, 'economy.defensePriority');
+        }
+
+        if (count >= sp(game, player.name, 'economy.defenseMaxCount') || s.credits < sp(game, player.name, 'economy.defenseMinCredits')) return 0;
+
         // Only build defensively when enemy combatants are actively invading the base!
         if (intruders.length >= sp(game, player.name, 'economy.defenseInfantryIntruders') || (intruders.length >= 1 && hasVehicleIntruder)) {
             if (committed) playerCooldowns.set(player.name, currentTick);

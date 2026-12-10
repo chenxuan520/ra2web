@@ -1,4 +1,4 @@
-import { GameApi, ObjectType, OrderType, QueueStatus, QueueType, UnitData } from "../../../game-api";
+import { GameApi, ObjectType, OrderType, QueueStatus, QueueType, UnitData, ZoneType } from "../../../game-api";
 import { SupabotContext } from "./context";
 import { DebugLogger } from "./utils";
 import { defendOwnConYardAgainstHeist } from "../mission/missions/armoredHeistMission";
@@ -8,6 +8,7 @@ import { markPocketBunkerConsumed } from "./utilityEngine";
 type BuildingDamageRecord = { hp: number; recentLoss: number; tick: number; firstTick: number };
 const buildingHpByGame = new WeakMap<GameApi, Map<string, Map<number, BuildingDamageRecord>>>();
 const lastDirectorSaleTick = new WeakMap<GameApi, Map<string, number>>();
+const lastExitClearTickByGame = new WeakMap<GameApi, Map<number, number>>();
 
 function getBuildingAgeTicks(game: GameApi, buildingId: number, currentTick: number): number {
     const byPlayer = buildingHpByGame.get(game);
@@ -335,6 +336,114 @@ export function runAssetMicroDirector(context: SupabotContext, logger: DebugLogg
                     );
                     return;
                 }
+            }
+        }
+    }
+
+    // 5. War Factory Exit Lane Anti-Jam (`重工门口自动清障 —— 防止待命/停驻或已集结单位堵死出车口导致重工 Ready 卡死!`)
+    const vehQueue = player.production?.getQueueData?.(QueueType.Vehicles);
+    if (
+        factories.length > 0 &&
+        vehQueue &&
+        (vehQueue.status === QueueStatus.Active || vehQueue.status === QueueStatus.Ready) &&
+        (vehQueue.status === QueueStatus.Ready || tick % 18 === 0) &&
+        typeof player.actions.orderUnits === "function"
+    ) {
+        const readyJam = vehQueue.status === QueueStatus.Ready;
+        let clearMap = lastExitClearTickByGame.get(game);
+        if (!clearMap) {
+            clearMap = new Map();
+            lastExitClearTickByGame.set(game, clearMap);
+        }
+        const ownMobile = game
+            .getVisibleUnits(player.name, "self", (r) => r.type === ObjectType.Vehicle || r.type === ObjectType.Infantry)
+            .map((id) => game.getUnitData(id))
+            .filter(
+                (u): u is UnitData =>
+                    !!u &&
+                    !!u.tile &&
+                    u.hitPoints > 0 &&
+                    u.canMove === true &&
+                    u.zone !== ZoneType.Air &&
+                    !u.isFiring &&
+                    (readyJam ? !u.rules.harvester || u.isIdle === true : u.isIdle === true && !u.rules.harvester),
+            );
+        const rally = context.matchAwareness?.getMainRallyPoint?.();
+        const cooldown = readyJam ? 12 : 30;
+        for (const wf of factories) {
+            const fw = wf.foundation?.width ?? 5;
+            const fh = wf.foundation?.height ?? 3;
+            const exitX = wf.tile.rx + fw;
+            const exitY = wf.tile.ry + Math.floor(fh / 2);
+            const enemyNearExit = visibleEnemies.some(
+                (e) => (e.tile.rx - exitX) ** 2 + (e.tile.ry - exitY) ** 2 <= 14 * 14,
+            );
+            if (enemyNearExit) continue;
+
+            const blockers = ownMobile.filter((u) => {
+                const lastClear = clearMap!.get(u.id) ?? -Infinity;
+                if (tick >= lastClear && tick - lastClear < cooldown) return false;
+                const inExitThroat =
+                    u.tile.rx >= exitX &&
+                    u.tile.rx <= exitX + 2 &&
+                    Math.abs(u.tile.ry - exitY) <= (readyJam ? 1 : 2);
+                return inExitThroat;
+            });
+            if (blockers.length === 0) continue;
+
+            const ids = blockers.map((u) => u.id);
+            for (const id of ids) clearMap.set(id, tick);
+            if (readyJam) {
+                const lead = blockers[0];
+                const sign = (wf.id + lead.id) % 2 === 0 ? 1 : -1;
+                const offsets = [
+                    [4, 3 * sign],
+                    [4, -3 * sign],
+                    [5, 0],
+                    [3, 4 * sign],
+                    [3, -4 * sign],
+                    [0, 4 * sign],
+                    [0, -4 * sign],
+                ] as const;
+                let clearDest: { rx: number; ry: number } | undefined;
+                for (const [dx, dy] of offsets) {
+                    const tx = exitX + dx;
+                    const ty = exitY + dy;
+                    if (
+                        tx >= wf.tile.rx &&
+                        tx < wf.tile.rx + fw &&
+                        ty >= wf.tile.ry &&
+                        ty < wf.tile.ry + fh
+                    ) {
+                        continue;
+                    }
+                    const tile = game.mapApi?.getTile?.(tx, ty);
+                    if (!tile) continue;
+                    const passable =
+                        typeof game.mapApi?.isPassableTile === "function" &&
+                        lead.rules?.speedType !== undefined &&
+                        lead.rules?.movementZone !== undefined
+                            ? game.mapApi.isPassableTile(
+                                  tile,
+                                  lead.rules.speedType,
+                                  lead.rules.movementZone,
+                                  Boolean(lead.onBridge),
+                              )
+                            : true;
+                    if (passable) {
+                        clearDest = { rx: tile.rx, ry: tile.ry };
+                        break;
+                    }
+                }
+                if (clearDest) {
+                    player.actions.orderUnits(ids, OrderType.Move, clearDest.rx, clearDest.ry);
+                } else {
+                    player.actions.orderUnits(ids, OrderType.Scatter);
+                }
+            } else if (rally && Math.hypot(rally.x - exitX, rally.y - exitY) >= 4.5) {
+                player.actions.orderUnits(ids, OrderType.Move, Math.round(rally.x), Math.round(rally.y));
+            } else {
+                player.actions.orderUnits(ids, OrderType.Scatter);
             }
         }
     }

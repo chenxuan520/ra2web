@@ -51,7 +51,15 @@ export function scoreDevelopmentOptions(state: BrutalGameState, costs: UnitCosts
     const options: DevelopmentOption[] = [];
     if (!state.oreAvailable || state.factories === 0) return options;
 
-    const minerTarget = Math.min(MINER_CAP, Math.ceil(MINERS_PER_FACTORY_LINE * state.factories));
+    const baseMinerTarget = Math.min(MINER_CAP, Math.ceil(MINERS_PER_FACTORY_LINE * state.factories));
+    const fourthMinerValveUnlock =
+        state.soviet &&
+        state.factories === 1 &&
+        state.refineries >= 2 &&
+        state.tick >= 7200 &&
+        state.armorCount >= 5 &&
+        (state.servedOreValue + state.openOreValue >= costs.minerCost * 3 || state.enemyMinerCount >= 4);
+    const minerTarget = fourthMinerValveUnlock ? Math.max(baseMinerTarget, 4) : baseMinerTarget;
     const minerGainPerTick = minerYieldRatePerTick(state);
     if (state.miners < minerTarget) {
         const expectedNetGain = minerGainPerTick * EVAL_HORIZON_TICKS - costs.minerCost;
@@ -59,7 +67,18 @@ export function scoreDevelopmentOptions(state: BrutalGameState, costs: UnitCosts
             reason: `miner ${state.miners}/${minerTarget} yields ${minerGainPerTick.toFixed(2)}/tick over ${EVAL_HORIZON_TICKS} ticks` });
     }
 
-    if (state.refineries >= 1 && state.refineries < 4 && state.miners >= 2 * state.refineries && state.bestOpenPatch) {
+    const allowFourthRefinery =
+        state.refineries < 3 || (state.factories >= 2 && (state.factories >= 3 || state.miners < 6));
+    const singleFactorySaturated =
+        state.factories === 1 && state.refineries >= 2 && state.miners >= 5;
+    if (
+        state.refineries >= 1 &&
+        state.refineries < 4 &&
+        allowFourthRefinery &&
+        !singleFactorySaturated &&
+        state.miners >= 2 * state.refineries &&
+        state.bestOpenPatch
+    ) {
         const patch = state.bestOpenPatch;
         const patchNetGain = minerGainPerTick * EVAL_HORIZON_TICKS * MINERS_PER_REFINERY_ESTIMATE - costs.refineryCost;
         if (patchNetGain > 0) {
@@ -68,7 +87,9 @@ export function scoreDevelopmentOptions(state: BrutalGameState, costs: UnitCosts
         }
     }
 
-    if (state.factories > 0 && state.depots === 0 && state.damagedCoreCount >= DEPOT_DAMAGED_COUNT) {
+    const waitingForSecondFactory =
+        state.factories === 1 && state.miners >= MINERS_REQUIRED_BY_EXTRA_FACTORY && state.oreAvailable;
+    if (state.factories > 0 && !waitingForSecondFactory && state.depots === 0 && state.damagedCoreCount >= DEPOT_DAMAGED_COUNT) {
         // Expected survival value: rebuilding the lost HP would cost this much per deployment
         // cycle, and healed veterans return the value once per cycle (`REUSE_CYCLES`).
         const savedArmorReplacement = state.damagedArmorValueEstimate * DEPOT_REUSE_CYCLES;
@@ -79,7 +100,9 @@ export function scoreDevelopmentOptions(state: BrutalGameState, costs: UnitCosts
         }
     }
 
-    if (state.factories >= 1 && state.factories < FACTORY_LIMIT && state.miners >= MINERS_REQUIRED_BY_EXTRA_FACTORY && state.oreAvailable) {
+    const requiredMinersForExtraFactory =
+        state.factories >= 3 ? 7 : state.factories === 2 ? 5 : MINERS_REQUIRED_BY_EXTRA_FACTORY;
+    if (state.factories >= 1 && state.factories < FACTORY_LIMIT && state.miners >= requiredMinersForExtraFactory && state.oreAvailable) {
         // Marginal line throughput: current line burns at 25 gs, the extra factory multiplies time by 0.8^n.
         const currentFactor = Math.pow(MULTIPLE_FACTORY, state.factories - 1);
         const nextFactor = Math.pow(MULTIPLE_FACTORY, state.factories);
@@ -97,7 +120,7 @@ export function scoreDevelopmentOptions(state: BrutalGameState, costs: UnitCosts
 const MINERS_PER_REFINERY_ESTIMATE = 2;
 const DEPOT_DAMAGED_COUNT = 2;
 const DEPOT_REUSE_CYCLES = 3;
-const FACTORY_LIMIT = 3;
+const FACTORY_LIMIT = 4;
 const MINERS_REQUIRED_BY_EXTRA_FACTORY = 4;
 
 /** Ground-assault discipline: power ratio bands from the measured engagement model. */

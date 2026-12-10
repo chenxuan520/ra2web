@@ -229,7 +229,14 @@ export class EngineerMissionFactory {
                 if (!isCashDerrick && tick < 12000 && distFromHome > 44) {
                     return;
                 }
-                if ((this.lostEngineerCounts[techBuildingId] ?? 0) >= 1 && tick < 9000) {
+                const lostCount = this.lostEngineerCounts[techBuildingId] ?? 0;
+                if (distFromHome > 32 && lostCount >= 2) {
+                    return;
+                }
+                if (distFromHome > 32 && lostCount >= 1 && (tick < 15000 || playerData.credits < 2000)) {
+                    return;
+                }
+                if (lostCount >= 1 && tick < 9000) {
                     return;
                 }
                 // Never feed $500 engineers into an enemy-camped or high-threat oil derrick!

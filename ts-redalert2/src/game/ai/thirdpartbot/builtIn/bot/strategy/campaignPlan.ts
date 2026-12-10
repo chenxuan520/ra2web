@@ -326,6 +326,31 @@ export class BrutalCampaignPlanner {
         };
 
         const patches = getVisibleResourcePatches(game, data).filter(patch => patch.isSafe);
+        const conyardPositions = game
+            .getVisibleUnits(data.name, "self", (r) => r.constructionYard)
+            .map((id) => game.getUnitData?.(id)?.tile)
+            .filter((t): t is { rx: number; ry: number } => Boolean(t));
+        const refineryPositions = game
+            .getVisibleUnits(data.name, "self", (r) => r.refinery)
+            .map((id) => game.getUnitData?.(id)?.tile)
+            .filter((t): t is { rx: number; ry: number } => Boolean(t));
+        // Relocated ConYard at an unserved rich patch without a nearby refinery must immediately unlock an expansion refinery.
+        const conyardExpansion =
+            Boolean(refinery && refineries >= 2 && refineries < 5 && factories >= 1) &&
+            conyardPositions.some(
+                (cy) =>
+                    !refineryPositions.some((ref) => (ref.rx - cy.rx) ** 2 + (ref.ry - cy.ry) ** 2 <= 144) &&
+                    patches.some(
+                        (patch) =>
+                            !patch.isServed &&
+                            patch.oreValue + patch.gemValue >= 1200 &&
+                            (patch.center.x - cy.rx) ** 2 + (patch.center.y - cy.ry) ** 2 <= 196,
+                    ),
+            );
+        if (conyardExpansion && refinery) {
+            const choice = offer("refinery", refinery);
+            if (choice) return choice;
+        }
         const servedValue = patches.filter(patch => patch.isServed).reduce((total, patch) => total + patch.oreValue + patch.gemValue, 0);
         const reachableExpansion = patches.some(patch => !patch.isServed && patch.distToRefinery <= 18 &&
             patch.oreValue + patch.gemValue >= (refinery?.cost ?? Infinity));
@@ -336,13 +361,19 @@ export class BrutalCampaignPlanner {
             const choice = offer("refinery", refinery);
             if (choice) return choice;
         }
-        if (miner && miners < 4 && refineries >= 2 && armor >= (miners === 2 ? 3 : 5) && servedValue >= miner.cost * miners) {
+        const nearbyOpenValue =
+            isSovietCountry(data.country?.name) && miners === 3 && tick >= 7200
+                ? patches
+                      .filter((patch) => !patch.isServed && patch.distToRefinery <= 42)
+                      .reduce((total, patch) => total + patch.oreValue + patch.gemValue, 0)
+                : 0;
+        if (miner && miners < 4 && refineries >= 2 && armor >= (miners === 2 ? 3 : 5) && servedValue + nearbyOpenValue >= miner.cost * miners) {
             const choice = offer("miner", miner);
             if (choice) return choice;
         }
 
         const armoredThreat = enemies.some(enemy => enemy.name === "HTNK" || enemy.name === "APOC");
-        if (tech && !hasLab && miners >= 2 && armor >= 6 && armoredThreat) {
+        if (tech?.name === "GATECH" && !hasLab && miners >= 2 && armor >= 6 && armoredThreat) {
             const choice = offer("tech", tech);
             if (choice) return choice;
         }
@@ -364,12 +395,12 @@ export class BrutalCampaignPlanner {
         const options = [
             { operation: "tech", rule: tech, priority: tech?.name === "GATECH" && !hasLab
                 ? getBrutalMidLateRadarPriority(game, data, tech.name, 0, refineries, factories, miners, armor, data.credits, false) ?? 0 : 0 },
-            { operation: "refinery", rule: refinery, priority: refinery && refinery.freeUnit === miner?.name && refineries >= 2 &&
+            { operation: "refinery", rule: refinery, priority: !urgentSecondFactory && refinery && refinery.freeUnit === miner?.name && refineries >= 2 &&
                 (reachableExpansion || servedValue >= refinery.cost)
                 ? getBrutalThirdRefineryBoost(game, refineries, factories, miners, armor, data.credits, false, data) ?? 0 : 0 },
             { operation: "miner", rule: miner, priority: miner && refineries >= 2 && servedValue >= miner.cost * miners
                 ? getHighScalingMinerPriority(game, data, miners, refineries, armor, false, true) : 0 },
-            { operation: "factory", rule: factory, priority: factoryPriority > 0 && scaleFactory() ? factoryPriority : 0 },
+            { operation: "factory", rule: factory, priority: factoryPriority > 0 && (urgentSecondFactory || scaleFactory()) ? factoryPriority : 0 },
         ] satisfies { operation: CampaignDevelopment; rule?: UnitData["rules"]; priority: number }[];
         for (const { operation, rule, priority } of options.sort((a, b) => b.priority - a.priority)) {
             if (!rule || priority <= 0) continue;

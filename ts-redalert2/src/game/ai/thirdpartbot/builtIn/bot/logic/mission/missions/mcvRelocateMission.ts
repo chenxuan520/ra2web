@@ -5,6 +5,7 @@ import { BatchableAction } from "../actionBatcher";
 import { Mission, MissionAction, disbandMission, noop, requestUnits, requestSpecificUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { sampleBattlefieldAt } from "../../common/battlefieldField";
+import { getEnemyMovementSummary } from "../../common/enemyIntel";
 import { canDeployConYard4x4, evaluateMcvRelocationPlan, McvRelocationPlan } from "../../common/utilityEngine";
 import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
 import { findBaseThreat } from "./strategicTargets";
@@ -57,6 +58,7 @@ export class McvRelocateMission extends Mission<string> {
         private escortIds: number[],
         private createdAt: number,
         logger: DebugLogger,
+        private onAborted?: (plan: McvRelocationPlan) => void,
     ) {
         super(name, logger);
         this.currentDest = plan.deployCenter.clone();
@@ -83,50 +85,21 @@ export class McvRelocateMission extends Mission<string> {
         const { game, player, actionBatcher } = context;
         const tick = game.getCurrentTick();
 
-        // Once a deployed Construction Yard exists after packing completed, relocation means a
-        // mineral line arriving NOW (`拉到那里之后就马上开始制造矿场`): keep re-issuing the
-        // refinery request until it actually enters the structures queue!
+        // Once a deployed Construction Yard exists after packing completed, release escorts immediately
+        // so combat armor returns to the fight while campaign/economy queues start the expansion refinery.
         if (this.stage !== "packing") {
             const conyards = game.getVisibleUnits(player.name, "self", (r) => r.constructionYard);
             if (conyards.length > 0) {
-                const refineryName = isSovietCountry(game.getPlayerData(player.name).country?.name) ? "NAREFN" : "GAREFN";
-                const refineryQueued = player.production.getQueueData(QueueType.Structures).items.some(item => item.rules.name === refineryName);
-                // ConYard just landed: the doctrine's `拉到那里之后就马上开始制造矿场` keeps re-issuing
-                // the refinery request — but the razor economy may never carry $2000 more (measured:
-                // razor losses held 2-3 combat escorts hostage for 5k-11k ticks through every decisive
-                // fight). Deploy proven, refinery unfundable → release the units.
-                this.deployedAt ??= tick;
-                if (!refineryQueued && tick - this.deployedAt > 1800) {
-                    this.logger(`MCV relocation release: ConYard deployed but refinery still unfunded after ${tick - this.deployedAt} ticks`);
-                    return disbandMission("refinery-unfunded-release");
+                const cyData = game.getUnitData(conyards[0]);
+                const cyPos = cyData?.tile ? new Vector2(cyData.tile.rx, cyData.tile.ry) : this.currentDest;
+                const landedAtTarget = cyPos.distanceTo(this.plan.deployCenter) <= 8;
+                if (!landedAtTarget) {
+                    this.onAborted?.(this.plan);
                 }
-                if (refineryQueued) {                    this.logger(`MCV relocation complete: ConYard deployed + ${refineryName} streaming at the new mineral line`);
-
-                    // Gradual miner migration per doctrine (`两牛两牛拉, 2000 左右绝对卡钱`):
-                    // shift up to two idle miners every ~60s windows while cash covers the
-                    // transition, leaving the home lines running.
-                    const stagedMinerId = this.nextMinerQueuedTick ?? 0;
-                    const playerData = game.getPlayerData(player.name);
-                    if (tick >= stagedMinerId && playerData.credits >= 1500) {
-                        const idleMiners = game.getVisibleUnits(player.name, "self", (r) => r.harvester)
-                            .map(id => game.getUnitData(id))
-                            .filter((u): u is UnitData => !!u && !!u.tile && u.hitPoints > 0 && u.isIdle);
-                        const moving = idleMiners
-                            .sort((a, b) => a.tile.rx - b.tile.rx || a.id - b.id)
-                            .slice(0, 2);
-                        if (moving.length > 0) {
-                            player.actions.orderUnits(moving.map(u => u.id), OrderType.Move,
-                                Math.round(this.plan.deployCenter.x), Math.round(this.plan.deployCenter.y));
-                            this.nextMinerQueuedTick = tick + 900;
-                        }
-                    }
-                    return disbandMission("deployed-refinery");
-                }
-                if (tick >= this.refineryRequestedAt) {
-                    this.refineryRequestedAt = tick + 360;
-                    return requestUnits({ [refineryName]: 96 });
-                }
-                return noop();
+                this.logger(
+                    `MCV relocation complete: ConYard deployed ${landedAtTarget ? "at expansion" : "at fallback"}`,
+                );
+                return disbandMission(landedAtTarget ? "deployed-at-expansion" : "deployed-fallback");
             }
         }
 
@@ -134,6 +107,7 @@ export class McvRelocateMission extends Mission<string> {
             if (this.mcvId !== undefined && game.getUnitData(this.mcvId)) {
                 player.actions.orderUnits([this.mcvId], OrderType.DeploySelected);
             }
+            this.onAborted?.(this.plan);
             return disbandMission("relocate-timeout");
         }
 
@@ -173,6 +147,7 @@ export class McvRelocateMission extends Mission<string> {
             this.getUnits(game).find((u) => MCV_NAMES.has(u.name) && u.hitPoints > 0);
 
         if (!mcv || mcv.hitPoints <= 0) {
+            this.onAborted?.(this.plan);
             return disbandMission("mcv-destroyed");
         }
         this.mcvId = mcv.id;
@@ -189,11 +164,15 @@ export class McvRelocateMission extends Mission<string> {
         // Live Threat Monitor: if MCV takes fire or destination becomes contested, emergency-deploy immediately!
         if (
             this.stage === "transit" &&
-            (mcv.hitPoints < mcv.maxHitPoints * 0.82 || destSample.enemyThreat > 15 || hereSample.enemyThreat > 10)
+            (mcv.hitPoints < mcv.maxHitPoints * 0.85 || destSample.enemyThreat > 35 || hereSample.enemyThreat > 30)
         ) {
             this.stage = "emergencyDeploy";
             const safeSpot = findEmergencyDeploySpot(game, player.name, mcv);
-            this.currentDest = safeSpot ?? this.fallbackHome;
+            const fallbackSample = sampleBattlefieldAt(game, player.name, this.fallbackHome.x, this.fallbackHome.y);
+            const curMcvPos = mcv.tile ? new Vector2(mcv.tile.rx, mcv.tile.ry) : this.fallbackHome;
+            const useFallbackHome =
+                curMcvPos.distanceTo(this.fallbackHome) <= 14 && fallbackSample.enemyThreat <= 15;
+            this.currentDest = useFallbackHome ? this.fallbackHome : (safeSpot ?? this.fallbackHome);
             this.deployTries = 0;
         }
 
@@ -271,7 +250,8 @@ export class McvRelocateMissionFactory {
         return `${Math.round(plan.deployCenter.x / 4)},${Math.round(plan.deployCenter.y / 4)}`;
     }
     private isDestVetoed(game: GameApi, plan: McvRelocationPlan): boolean {
-        return !!this.vetoedDestByGame.get(game)?.has(McvRelocateMissionFactory.destKeyOf(plan));
+        const vetoTick = this.vetoedDestByGame.get(game)?.get(McvRelocateMissionFactory.destKeyOf(plan));
+        return vetoTick !== undefined && game.getCurrentTick() - vetoTick < 3600;
     }
     private vetoDest(game: GameApi, plan: McvRelocationPlan): void {
         let vetoMap = this.vetoedDestByGame.get(game);
@@ -288,20 +268,29 @@ export class McvRelocateMissionFactory {
         if (context.difficulty !== "brutal") return;
         const { game, player } = context;
         const tick = game.getCurrentTick();
-        // The first tank race is still undecided at 6k ticks — never pack home while the clash
-        // is being fought (`首战未决不打包`); mirror races keep their razor instead.
-        if (tick < 6000 || tick < this.lastRelocateTick + 2100) {
+        const country = game.getPlayerData(player.name).country?.name;
+        const mirrorRace = !!game.getPlayers?.()?.some(
+            (name) =>
+                name !== player.name &&
+                !game.areAlliedPlayers(player.name, name) &&
+                isSovietCountry(game.getPlayerData(name).country?.name) === isSovietCountry(country),
+        );
+        const minRelocateTick = mirrorRace ? 7800 : 7200;
+        if (tick < minRelocateTick || tick < this.lastRelocateTick + 2700) {
             return;
         }
-        {
-            // Mirror races: relocation is razor-thin already, so only a deep-dominance mirror
-            // window makes it safe (`镜像安全窗`): own armor clearly ahead, mining line well
-            // established, long past the deciding clash. Everything else stays blocked.
-            const country = game.getPlayerData(player.name).country?.name;
-            const mirrorRace = !!game.getPlayers?.()?.some(name => name !== player.name &&
-                !game.areAlliedPlayers(player.name, name) &&
-                isSovietCountry(game.getPlayerData(name).country?.name) === isSovietCountry(country));
-            if (mirrorRace) return;
+
+        const mainArmy = game.getPlayers ? getEnemyMovementSummary(game, player.name).mainArmy : undefined;
+        if (mainArmy && mainArmy.count >= 2) {
+            const cyId = game.getVisibleUnits(player.name, "self", (r) => r.constructionYard)[0];
+            const cyTile = cyId !== undefined ? game.getUnitData(cyId)?.tile : undefined;
+            const home = cyTile ? new Vector2(cyTile.rx, cyTile.ry) : game.getPlayerData(player.name).startLocation;
+            if (
+                home &&
+                (mainArmy.centroid.distanceTo(home) <= 44 || mainArmy.projectedPos.distanceTo(home) <= 38)
+            ) {
+                return;
+            }
         }
         const structQ = player.production.getQueueData(QueueType.Structures);
         const armoryQ = player.production.getQueueData(QueueType.Armory);
@@ -353,7 +342,7 @@ export class McvRelocateMissionFactory {
         const chosenEscorts: number[] = [];
         for (const cand of escorts) {
             if (donorIds.has(cand.id)) {
-                if ((donorArmy?.getUnitIds().length ?? 0) - chosenEscorts.length <= 4) continue;
+                if ((donorArmy?.getUnitIds().length ?? 0) <= 5) continue;
                 donorArmy?.removeUnit(cand.id);
             }
             chosenEscorts.push(cand.id);
@@ -367,6 +356,7 @@ export class McvRelocateMissionFactory {
             chosenEscorts,
             tick,
             logger,
+            (abortedPlan) => this.vetoDest(game, abortedPlan),
         );
         if (controller.addMission(mission)) {
             this.lastRelocateTick = tick;

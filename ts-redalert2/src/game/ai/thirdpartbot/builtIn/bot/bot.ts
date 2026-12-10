@@ -170,6 +170,18 @@ export class BuiltInBot extends Bot {
             this.deployAttemptCount = 0;
             return;
         }
+        // While an MCV relocation mission is active (including pack-up before mcvId is bound),
+        // defer emergency initial deploy so the newly packed MCV is never redeployed in place.
+        const hasActiveRelocate = this.missionController
+            ?.getMissions()
+            .some(
+                (mission) =>
+                    Boolean(mission.isActive?.() && mission.getUniqueName?.().startsWith("mcvRelocate_")),
+            );
+        if (hasActiveRelocate) {
+            this.deployAttemptCount = 0;
+            return;
+        }
 
         if (game.getCurrentTick() < this.lastDeployAttemptTick + 30) {
             return;

@@ -113,13 +113,6 @@ export function evaluateTerrorDroneProductionPriority(
 
     if (committed) return enemyDist >= 62 ? 89 : 86;
 
-    // 1. Large-map Opening Spider (`enemyDist >= 62`, e.g. cross-map 120x120):
-    // Right after Rhino #1 (`core >= 1`, `tick <= 4800`), 1 fast $500 Spider (`DRON`) infects isolated enemy first tank / miner!
-    if (enemyDist >= 62 && tick <= 4800 && playerData.credits >= 400) {
-        return 89;
-    }
-
-    // 2. Medium-map 2-Refinery Spider vs unarmed-miner Allied opponents:
     let anyUnarmedMinerOpponent = true;
     if (game.getPlayers) {
         const hostiles = game
@@ -127,6 +120,14 @@ export function evaluateTerrorDroneProductionPriority(
             .filter((n) => n !== playerData.name && !game.areAlliedPlayers(playerData.name, n) && game.getPlayerData(n).isCombatant);
         anyUnarmedMinerOpponent = hostiles.some((n) => !isSovietCountry(game.getPlayerData(n).country?.name));
     }
+
+    // 1. Large-map Opening Spider vs unarmed-miner Allied opponents:
+    // Right after Rhino #1 (`core >= 1`, `tick <= 4800`), 1 fast $500 Spider (`DRON`) infects isolated enemy miner!
+    if (anyUnarmedMinerOpponent && enemyDist >= 62 && tick <= 4800 && playerData.credits >= 400) {
+        return 89;
+    }
+
+    // 2. Medium-map 2-Refinery Spider vs unarmed-miner Allied opponents:
     if (anyUnarmedMinerOpponent && enemyDist >= 50 && refineries >= 2 && harvesters >= 2 && core >= 2 && tick <= 7200 && playerData.credits >= 500) {
         return 86;
     }

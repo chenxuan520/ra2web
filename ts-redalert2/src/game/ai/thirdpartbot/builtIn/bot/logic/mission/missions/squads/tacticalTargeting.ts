@@ -152,9 +152,16 @@ export function chooseTacticalTarget(
         // Never march past something we can shoot to chase a slightly higher value target.
         score += distance <= effectiveRange ? 35 : -12 * (distance - effectiveRange);
         score -= distance * 1.5;
-        if (committed > 0) score += 25;
-        if (target.id === currentTargetId) score += 15;
         const targetEstHp = estimatedHitPoints(target, game) ?? estimatedMaxHitPoints(target) ?? 100;
+        if (committed > 0) {
+            const focusLock =
+                isTankShooter &&
+                isCombatVehicle &&
+                committed < targetEstHp * 1.05 &&
+                distance <= effectiveRange + 0.75;
+            score += focusLock ? 58 : 25;
+        }
+        if (target.id === currentTargetId) score += 15;
         if (committed >= targetEstHp * 1.05) score -= 340;
         if (score > bestScore || (score === bestScore && target.id < (best?.id ?? Infinity))) {
             best = target;

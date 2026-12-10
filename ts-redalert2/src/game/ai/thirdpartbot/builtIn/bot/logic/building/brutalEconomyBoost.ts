@@ -10,6 +10,7 @@ import { Vector2 } from "../../../game-api";
 import { evaluateDefenseMatrixPriority, getRequiredMatrixPowerBuffer } from "../common/utilityEngine";
 import { hasActiveParasiteEmergency } from "../common/parasiteCure";
 import { evaluateOpponentDoctrine } from "../common/opponentDoctrine";
+import { isDecisiveAllOutWindow } from "../common/multiFrontCoordinator";
 
 const OPENING_BASE_BUILDINGS = new Set(["GAPOWR", "NAPOWR", "GAPILE", "NAHAND"]);
 
@@ -182,9 +183,10 @@ export function shouldStreamEssentialThirdMiner(
     holding: boolean,
     hasHomeThreat: boolean,
 ): boolean {
-    if (!isSovietCountry(playerData.country?.name)) return false;
+    const soviet = isSovietCountry(playerData.country?.name);
+    const tick = game.getCurrentTick();
     if (
-        game.getCurrentTick() < 6400 ||
+        tick < (soviet ? 6400 : 7200) ||
         harvesters !== 2 ||
         refineries < 2 ||
         factories < 1 ||
@@ -195,17 +197,27 @@ export function shouldStreamEssentialThirdMiner(
     ) {
         return false;
     }
-    // Only stream 3rd War Miner inside the Soviet-vs-Soviet mirror reserve window (`never delay Rhino rush vs Allied!`);
     if (!game.getPlayers) return false;
     const knownBuildings = getKnownEnemyBuildings(game, playerData.name);
     const sawAllied =
         knownBuildings.some((b) => b.name.startsWith("GA") || b.name === "AMRADR") ||
         game.getVisibleUnits(playerData.name, "enemy", (r) => r.name === "MTNK" || r.name === "CMIN" || r.name.startsWith("GA")).length > 0;
-    if (sawAllied) return false;
     const sawSoviet =
         knownBuildings.some((b) => b.name.startsWith("NA")) ||
         game.getVisibleUnits(playerData.name, "enemy", (r) => r.name === "HTNK" || r.name === "HARV" || r.name === "DOG" || r.name.startsWith("NA")).length > 0;
-    return sawSoviet;
+    if (soviet) {
+        return !sawAllied && sawSoviet;
+    }
+    const visEnemyTanks = game.getVisibleUnits(
+        playerData.name,
+        "enemy",
+        (r) => r.type === ObjectType.Vehicle && r.isSelectableCombatant && !r.harvester,
+    ).length;
+    if (core < 6 || core < visEnemyTanks) return false;
+    if (sawSoviet && !sawAllied) {
+        return playerData.credits >= 350;
+    }
+    return false;
 }
 
 export function getHighScalingMinerPriority(
@@ -398,6 +410,34 @@ export function getBrutalMidLateRadarPriority(
         ) {
             return committed ? 74 : 68;
         }
+        if (
+            !player.power?.isLowPower &&
+            game.getCurrentTick() >= 12000 &&
+            factories >= 2 &&
+            refineries >= 2 &&
+            harvesters >= 5 &&
+            armor >= 7 &&
+            (committed || credits >= 1500)
+        ) {
+            if (committed) return 60;
+            const woundedCore = game
+                .getVisibleUnits(player.name, "self", (r) =>
+                    ["MTNK", "HTNK", "APOC", "MGTK", "SREF", "TTNK", "TNKD"].includes(r.name),
+                )
+                .map((id) => game.getUnitData?.(id) ?? game.getGameObjectData?.(id))
+                .filter(
+                    (u): u is UnitData =>
+                        !!u &&
+                        typeof u.hitPoints === "number" &&
+                        typeof u.maxHitPoints === "number" &&
+                        u.maxHitPoints > 0 &&
+                        u.hitPoints < u.maxHitPoints * 0.7,
+                ).length;
+            if (woundedCore >= 2) return 48;
+        }
+        if (!committed && factories < 2 && isMirrorRaceBoost(game, player)) {
+            return 0;
+        }
         return undefined;
     }
 
@@ -556,6 +596,35 @@ export function getBrutalMidLateRadarPriority(
  *   to stretch new Refineries toward unserved ore/gems AND spawn FREE $1400 Harvesters up to `targetMiners` (`7~10` 牛 on rich maps)!
  * - Excess / exhausted old Refineries are then cleanly liquidated by `assetMicroDirector` (`+$300` Soylent + `+50` Power + `1` free infantry).
  */
+export function hasUnservedExpansionAtConYard(
+    game: GameApi,
+    player: PlayerData,
+    minPatchValue = 1200,
+    maxPatchDistSq = 196,
+): boolean {
+    const conyards = game
+        .getVisibleUnits(player.name, "self", (r) => r.constructionYard)
+        .map((id) => game.getGameObjectData?.(id)?.tile ?? game.getUnitData?.(id)?.tile)
+        .filter((t): t is { rx: number; ry: number } => !!t);
+    if (conyards.length === 0) return false;
+    const ownRefs = game
+        .getVisibleUnits(player.name, "self", (r) => r.refinery)
+        .map((id) => game.getGameObjectData?.(id)?.tile ?? game.getUnitData?.(id)?.tile)
+        .filter((t): t is { rx: number; ry: number } => !!t);
+    const patches = getVisibleResourcePatches(game, player);
+    return conyards.some(
+        (cy) =>
+            !ownRefs.some((ref) => (ref.rx - cy.rx) ** 2 + (ref.ry - cy.ry) ** 2 <= 144) &&
+            patches.some(
+                (p) =>
+                    !p.isServed &&
+                    p.isSafe &&
+                    p.oreValue + p.gemValue >= minPatchValue &&
+                    (p.center.x - cy.rx) ** 2 + (p.center.y - cy.ry) ** 2 <= maxPatchDistSq,
+            ),
+    );
+}
+
 export function getBrutalThirdRefineryBoost(
     game: GameApi,
     refineries: number,
@@ -568,30 +637,9 @@ export function getBrutalThirdRefineryBoost(
 ): number | undefined {
     const tick = game.getCurrentTick();
     // 1. Immediate Expansion Refinery after MCV Relocation (`拉基地落地秒起分矿场`):
-    if (player && refineries >= 2 && refineries < 5 && factories >= 1 && armor >= 3 && (committed || credits >= 650)) {
-        const conyards = game
-            .getVisibleUnits(player.name, "self", (r) => r.constructionYard)
-            .map((id) => game.getGameObjectData?.(id)?.tile)
-            .filter((t): t is { rx: number; ry: number } => !!t);
-        const ownRefs = game
-            .getVisibleUnits(player.name, "self", (r) => r.refinery)
-            .map((id) => game.getGameObjectData?.(id)?.tile)
-            .filter((t): t is { rx: number; ry: number } => !!t);
-        if (conyards.length > 0) {
-            const patches = getVisibleResourcePatches(game, player);
-            const hasUnservedExpansionAtConYard = conyards.some(
-                (cy) =>
-                    !ownRefs.some((ref) => (ref.rx - cy.rx) ** 2 + (ref.ry - cy.ry) ** 2 <= 144) &&
-                    patches.some(
-                        (p) =>
-                            !p.isServed &&
-                            p.isSafe &&
-                            (p.center.x - cy.rx) ** 2 + (p.center.y - cy.ry) ** 2 <= 169,
-                    ),
-            );
-            if (hasUnservedExpansionAtConYard) {
-                return committed ? 72 : 66;
-            }
+    if (player && refineries >= 2 && refineries < 5 && factories >= 1 && armor >= 3 && (committed || credits >= 450)) {
+        if (hasUnservedExpansionAtConYard(game, player, 0, 196)) {
+            return committed ? 72 : 66;
         }
     }
 
@@ -610,7 +658,7 @@ export function getBrutalThirdRefineryBoost(
         !player.power?.isLowPower
     ) {
         if (committed) return 48;
-        if (factories >= 2 || credits >= 2000) {
+        if (factories >= 2 || (harvesters < 4 && credits >= 1800) || credits >= 3600) {
             const start = player.startLocation;
             const underSiege =
                 !!start &&
@@ -629,13 +677,14 @@ export function getBrutalThirdRefineryBoost(
             const visEnemyFactories = game.getVisibleUnits(player.name, "enemy", (r) => r.weaponsFactory).length;
             const enemyLowEcoAllIn = visEnemyFactories >= 2 && visEnemyMiners > 0 && visEnemyMiners <= 2 && tick < 9600;
             const requiredArmorMargin = enemyLowEcoAllIn ? visibleEnemyTanks + 2 : visibleEnemyTanks;
-            const survivalGate = !underSiege && armor >= 6 && armor >= requiredArmorMargin;
+            const minArmorForRefBoom = factories === 2 && harvesters < 6 ? 5 : 6;
+            const survivalGate = !underSiege && armor >= minArmorForRefBoom && armor >= requiredArmorMargin;
             if (survivalGate) {
                 const { totalSafeValue, targetMiners } = computeVisibleSafeResourcePool(game, player);
                 const behindOpponentEco = visEnemyMiners >= harvesters + 1;
                 const baseCashThreshold = harvesters <= 4 ? 950 : 1150;
                 const cashThreshold = behindOpponentEco ? baseCashThreshold - 200 : baseCashThreshold;
-                if (harvesters < targetMiners && totalSafeValue >= 2800 && credits >= cashThreshold) {
+                if (harvesters < targetMiners && totalSafeValue >= 2400 && credits >= cashThreshold) {
                     const soviet = isSovietCountry(player.country?.name);
                     if (!soviet) {
                         const hasBattleLab =
@@ -670,11 +719,55 @@ export function shouldCapMidGameDogs(game: GameApi, playerName: string, dogName:
     const ownedDogs = s.own[dogName] ?? 0;
     const core = countCoreTanks(s);
     const infBonus = s.enemy.infantry >= 4 ? 1 : 0;
-    const dynamicCap = Math.max(2, Math.min(6, 2 + Math.floor(core / 3) + infBonus));
+    let dynamicCap = Math.max(2, Math.min(6, 2 + Math.floor(core / 3) + infBonus));
+    if (game.getPlayers && s.enemy.infantry < 4 && !(sp(game, playerName, "assault.dogHunt") > 0)) {
+        const hostiles = game
+            .getPlayers()
+            .filter((n) => n !== playerName && !game.areAlliedPlayers(playerName, n) && game.getPlayerData(n).isCombatant);
+        const allHostilesSoviet = hostiles.length > 0 && hostiles.every((n) => isSovietCountry(game.getPlayerData(n).country?.name));
+        if (allHostilesSoviet) {
+            dynamicCap = Math.min(3, dynamicCap);
+        }
+    }
     if (ownedDogs >= dynamicCap) return true;
     // Preserve steady-state cash reserve (~$1,500+) before spending on 3rd..6th escort dogs unless enemy spams infantry!
     if (ownedDogs >= 2 && s.enemy.infantry < 4 && playerData.credits < 1450) return true;
     return false;
+}
+
+/**
+ * Only bypass defense cash reserve for a Soviet sentry (`NALASR`) when a spider threatens home/miners locally
+ * or an owned refinery/harvester is already infested, instead of reacting to mid-map drone sightings.
+ */
+export function shouldBypassReserveForSovietSpiderSentry(
+    game: GameApi,
+    player: PlayerData,
+    count: number,
+    refineries: number,
+    credits: number,
+): boolean {
+    if (!isSovietCountry(player.country?.name)) return false;
+    if (count >= sp(game, player.name, "economy.defenseMaxCount")) return false;
+    if (refineries < 2 && credits < 650) return false;
+
+    const ecoUnits = game
+        .getVisibleUnits(player.name, "self", (r) => r.refinery || r.harvester)
+        .map((id) => (game.getUnitData?.(id) ?? game.getGameObjectData?.(id)) as UnitData)
+        .filter((u): u is UnitData => !!u);
+    if (ecoUnits.some((u) => u.hasActiveParasite === true)) return true;
+
+    const enemySpiders = game
+        .getVisibleUnits(player.name, "enemy", (r) => r.name === "DRON" || r.name === "TERROR")
+        .map((id) => (game.getUnitData?.(id) ?? game.getGameObjectData?.(id)) as UnitData)
+        .filter((u): u is UnitData => !!u?.tile);
+    if (enemySpiders.length === 0) return false;
+
+    const start = player.startLocation;
+    return enemySpiders.some(
+        (spider) =>
+            (!!start && (spider.tile.rx - start.x) ** 2 + (spider.tile.ry - start.y) ** 2 <= 42 * 42) ||
+            ecoUnits.some((u) => !!u.tile && (spider.tile.rx - u.tile.rx) ** 2 + (spider.tile.ry - u.tile.ry) ** 2 <= 34 * 34),
+    );
 }
 
 /**
@@ -823,7 +916,15 @@ export function getTechHeavyVehicleRequest(
     }
 
     if (isSovietCountry(playerData.country?.name)) {
+        const tick = game.getCurrentTick();
+        const rememberedAir = game.getPlayers
+            ? [...updateEnemyIntel(game, playerData.name).mobileUnits.values()].some(
+                  (m) => tick - m.lastSeenTick <= 1200 && ["JUMPJET", "ZEP", "ORCA", "BEAG", "SHAD"].includes(m.name),
+              )
+            : false;
+        const enemyAirObserved = s.enemy.aircraft > 0 || rememberedAir;
         if (
+            enemyAirObserved &&
             availSet.has("HTK") &&
             basicTanks >= 7 &&
             s.credits >= 2100 &&
@@ -871,7 +972,7 @@ const CASH_BAND_UNITS = new Map<QueueType, { names: Set<string>; priorityCutoff:
     [QueueType.Infantry, { names: new Set(["E1", "E2", "JUMPJET", "DOG", "ADOG"]), priorityCutoff: 80 }],
 ]);
 
-/** Keep room for repairs and emergency purchases when a mature army has a visible advantage. */
+/** Keep room for repairs and emergency purchases when a mature army has a decisive known lead. */
 export function isOperatingCashBandActive(game: GameApi, playerData: PlayerData, availableCredits = playerData.credits): boolean {
     const tick = game.getCurrentTick();
     if (tick < 5400 || availableCredits >= 1850) return false;
@@ -880,6 +981,15 @@ export function isOperatingCashBandActive(game: GameApi, playerData: PlayerData,
     const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
     const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
     if (refineries < 2 || factories < 2 || s.harvesters < 3) return false;
+
+    const hasPlayers = Boolean(game.getPlayers);
+    if (hasPlayers) {
+        if ((s.harvesters >= 5 && factories >= 3) || s.harvesters >= 6 || isDecisiveAllOutWindow(game, playerData.name)) {
+            return false;
+        }
+        const bandCeiling = s.harvesters >= 4 || isMirrorRaceBoost(game, playerData) ? 1150 : 1650;
+        if (availableCredits >= bandCeiling) return false;
+    }
 
     const start = playerData.startLocation;
     const underSiege =
@@ -893,7 +1003,17 @@ export function isOperatingCashBandActive(game: GameApi, playerData: PlayerData,
     if (underSiege) return false;
 
     const core = countCoreTanks(s);
-    return core >= 7 && core >= s.enemy.vehicles + 2;
+    if (!hasPlayers) {
+        return core >= 7 && core >= s.enemy.vehicles + 2;
+    }
+
+    const docTanks = evaluateOpponentDoctrine(game, playerData.name).enemyTankCount;
+    const intel = updateEnemyIntel(game, playerData.name);
+    const recentMemTanks = [...intel.mobileUnits.values()].filter(
+        (m) => tick - m.lastSeenTick <= 600 && ["HTNK", "MTNK", "APOC", "SREF", "MGTK", "TTNK", "TNKD"].includes(m.name),
+    ).length;
+    const knownEnemyVehicles = Math.max(s.enemy.vehicles, docTanks, recentMemTanks);
+    return core >= 8 && core >= knownEnemyVehicles + 3;
 }
 
 export function isCashBandDiscretionaryOrder(queue: QueueType, name: string, priority: number): boolean {
@@ -991,28 +1111,54 @@ export function injectBrutalRefineryBoomRequest(
     },
     requests: Map<string, { priority: number; specificLocation: Vector2 | null }>,
 ): void {
-    if (!game.getPlayers || game.getCurrentTick() < 10800) return;
-    const availStructs = productionApi.getAvailableObjects(QueueType.Structures);
-    const refRule = availStructs.find((r) => r.refinery);
-    if (!refRule) return;
-
+    const tick = game.getCurrentTick();
+    if (!game.getPlayers || tick < 7200) return;
+    const relocatedConYardNeedsRef = hasUnservedExpansionAtConYard(game, playerData);
     const s = readStrategicSituation(game, playerData);
     const refineries = (s.own.GAREFN ?? 0) + (s.own.NAREFN ?? 0);
     const factories = (s.own.GAWEAP ?? 0) + (s.own.NAWEAP ?? 0);
     if (factories < 1) return;
 
+    const earlySecondWfWindow =
+        tick >= 9300 &&
+        factories === 1 &&
+        refineries >= 2 &&
+        ((s.harvesters >= 4 && s.credits >= 2000) || (s.harvesters >= 5 && s.credits >= 1650));
+    const allowWfPromotion = tick >= 10800 || earlySecondWfWindow;
+    const allowRefInjection = tick >= 10800 || relocatedConYardNeedsRef;
+    if (!allowWfPromotion && !allowRefInjection) return;
+
+    const availStructs = productionApi.getAvailableObjects(QueueType.Structures);
+    const refRule = availStructs.find((r) => r.refinery);
     const structQ = productionApi.getQueueData(QueueType.Structures);
-    const committed = structQ.items.some((i: any) => i.rules?.name === refRule.name);
+    const committed = refRule ? structQ.items.some((i: any) => i.rules?.name === refRule.name) : false;
     const core = countCoreTanks(s);
 
-    // Also promote 2nd-4th War Factory (`GAWEAP`/`NAWEAP`) ahead of 4th+ Refinery once >= 3 miners are active!
+    // Promote 2nd-4th War Factory (`GAWEAP`/`NAWEAP`) ahead of 4th+ Refinery once mining throughput sustains multiple lines.
     const wfRule = availStructs.find((r) => r.weaponsFactory);
-    if (wfRule && refineries >= 2 && factories >= 1 && factories < 4 && core >= 4 && !playerData.power?.isLowPower) {
+    if (allowWfPromotion && wfRule && refineries >= 2 && factories >= 1 && factories < 4 && core >= 4 && !playerData.power?.isLowPower) {
         const wfCommitted = structQ.items.some((i: any) => i.rules?.name === wfRule.name);
-        const wantSecondWf = factories === 1 && s.harvesters >= 3;
-        const wantExtraWf = (factories === 2 && s.harvesters >= 5) || (factories === 3 && s.harvesters >= 7);
+        const knownEnemyTanks = evaluateOpponentDoctrine(game, playerData.name).enemyTankCount;
+        const upfrontFundedSecondWf =
+            tick >= 9300 && factories === 1 && s.harvesters >= 4 && s.credits >= 2100 && core >= 5;
+        const overflowSecondWf =
+            tick >= 10800 && factories === 1 && s.harvesters >= 5 && s.credits >= 1300 && core >= 4;
+        const parityOk =
+            core >= Math.max(s.enemy.vehicles, knownEnemyTanks) ||
+            upfrontFundedSecondWf ||
+            overflowSecondWf;
+        const wantSecondWf =
+            factories === 1 &&
+            parityOk &&
+            (tick >= 10800
+                ? s.harvesters >= 4 || (s.harvesters >= 3 && s.credits >= 1650)
+                : core >= 5 && ((s.harvesters >= 4 && s.credits >= 2000) || (s.harvesters >= 5 && s.credits >= 1650)));
+        const wantExtraWf =
+            tick >= 10800 &&
+            ((factories === 2 && (s.harvesters >= 6 || (s.harvesters >= 5 && s.credits >= 1500))) ||
+                (factories === 3 && s.harvesters >= 7));
         if (wantSecondWf || wantExtraWf || wfCommitted) {
-            const wfPrio = factories === 1 ? 68 : 54;
+            const wfPrio = factories === 1 ? 68 : factories === 2 ? 58 : 54;
             if (wfPrio > (requests.get(wfRule.name)?.priority ?? 0)) {
                 const wfLoc =
                     requests.get(wfRule.name)?.specificLocation ??
@@ -1027,6 +1173,8 @@ export function injectBrutalRefineryBoomRequest(
             }
         }
     }
+
+    if (!allowRefInjection || !refRule) return;
 
     let desiredPrio: number | undefined;
     if (refineries === 1) {
@@ -1100,15 +1248,32 @@ export function applySurplusStructureStreamAndGovernor(
 
     const isSoviet = isSovietCountry(playerData.country?.name);
 
+    const extraFactoryOnFiveMiners = Boolean(structHead?.weaponsFactory && factories >= 2 && s.harvesters <= 5);
+
     // 1. War-Factory-First True-Surplus Governor (`中后期 >=10800t 严守真余钱再滚矿场/重工；早中期不打断标准双牛开局与首座雷达/2重工节奏!`):
     if (tick >= 10800 && structStatus === QueueStatus.Active && structHead) {
         const nearlyDoneRefinery = Boolean(structHead.refinery && structProgress >= 0.8);
+        const nearlyDoneFactory = Boolean(structHead.weaponsFactory && structProgress >= 0.85);
+        const vitalSecondFactory = Boolean(structHead.weaponsFactory && factories === 1 && s.harvesters >= 4);
+        const optionalDepot =
+            (structHead.name === "GADEPT" || structHead.name === "NADEPT") &&
+            !hasActiveParasiteEmergency(game, playerData.name);
         const isOptionalScaling =
             !nearlyDoneRefinery &&
+            !nearlyDoneFactory &&
+            !vitalSecondFactory &&
             ((structHead.refinery && refineries >= 2) ||
                 (structHead.weaponsFactory && factories >= 1) ||
+                optionalDepot ||
                 ["AMRADR", "GAAIRC", "NARADR", "GATECH", "NATECH", "GAOREP"].includes(structHead.name));
-        const pauseFloor = factories === 1 && s.harvesters <= 3 ? 580 : factories >= 2 && s.harvesters <= 4 ? 320 : 0;
+        const pauseFloor =
+            factories === 1 && s.harvesters <= 3
+                ? 520
+                : extraFactoryOnFiveMiners
+                  ? 420
+                  : factories >= 2 && s.harvesters <= 4
+                    ? 320
+                    : 0;
         if (isOptionalScaling && pauseFloor > 0 && vehActive && playerData.credits < pauseFloor) {
             structOrder.holdForFunding = true;
             admitted.delete(QueueType.Structures);
@@ -1116,10 +1281,35 @@ export function applySurplusStructureStreamAndGovernor(
         }
     }
 
-    if (tick >= 10800 && structStatus === QueueStatus.OnHold && structHead && !holding && !playerData.power?.isLowPower) {
-        const nearlyDoneRefinery = Boolean(structHead.refinery && structProgress >= 0.8);
-        const resumeFloor = factories === 1 && s.harvesters <= 3 ? 820 : 480;
-        const canResume = nearlyDoneRefinery || playerData.credits >= resumeFloor || !vehActive || s.harvesters >= 5;
+    const fundedSecondFactoryOnHold =
+        structStatus === QueueStatus.OnHold &&
+        Boolean(structHead?.weaponsFactory) &&
+        factories === 1 &&
+        s.harvesters >= 4 &&
+        !playerData.power?.isLowPower &&
+        (playerData.credits >= 900 || (structProgress >= 0.45 && playerData.credits >= 600));
+
+    if (
+        (tick >= 10800 || fundedSecondFactoryOnHold) &&
+        structStatus === QueueStatus.OnHold &&
+        structHead &&
+        (!holding || fundedSecondFactoryOnHold) &&
+        !playerData.power?.isLowPower
+    ) {
+        const nearlyDoneBuilding = structProgress >= 0.75;
+        const resumeFloor =
+            factories === 1 && s.harvesters <= 3
+                ? 760
+                : extraFactoryOnFiveMiners
+                  ? 720
+                  : 480;
+        const minerBypass = extraFactoryOnFiveMiners ? s.harvesters >= 6 : s.harvesters >= 5;
+        const canResume =
+            fundedSecondFactoryOnHold ||
+            nearlyDoneBuilding ||
+            playerData.credits >= resumeFloor ||
+            !vehActive ||
+            minerBypass;
         if (canResume) {
             structOrder.holdForFunding = false;
             structOrder.decision = {
@@ -1186,8 +1376,15 @@ export function applySurplusStructureStreamAndGovernor(
         }
     }
 
-    // 2. Surplus-Driven Stream-Start when `QueueType.Structures` is Idle (`>= 10800t` 中后期滚雪球):
-    if (tick < 10800) return;
+    // 2. Surplus-Driven Stream-Start when `QueueType.Structures` is Idle (`>= 10800t` 中后期滚雪球 + 高盈余期提前入列 2 重工):
+    const relocatedConYardNeedsRef =
+        tick >= 7200 && hasUnservedExpansionAtConYard(game, playerData);
+    const earlyWfStreamReady =
+        tick >= 9300 &&
+        factories === 1 &&
+        refineries >= 2 &&
+        ((s.harvesters >= 4 && playerData.credits >= 2000) || (s.harvesters >= 5 && playerData.credits >= 1650));
+    if (tick < 10800 && !relocatedConYardNeedsRef && !earlyWfStreamReady) return;
     if (structStatus !== QueueStatus.Idle || admitted.has(QueueType.Structures)) return;
     if (holding || campaign.homeThreat || playerData.power?.isLowPower || factories < 1) return;
 
@@ -1195,8 +1392,10 @@ export function applySurplusStructureStreamAndGovernor(
     if (!rawTop || rawTop.priority < 18) return;
 
     const candidate = rawTop.unit;
-    if (!(candidate.refinery && refineries === 1) && tick < 9600 && playerData.credits < 1450) {
-        return;
+    if (tick < 10800) {
+        const allowEarlyRef = relocatedConYardNeedsRef && Boolean(candidate.refinery);
+        const allowEarlyWf = earlyWfStreamReady && Boolean(candidate.weaponsFactory);
+        if (!allowEarlyRef && !allowEarlyWf) return;
     }
 
     const visEnemyTanks = game.getVisibleUnits(
@@ -1210,19 +1409,64 @@ export function applySurplusStructureStreamAndGovernor(
         allowStream = playerData.credits >= 420;
     } else if (candidate.refinery && refineries >= 2 && refineries < 5) {
         const { totalSafeValue, targetMiners } = computeVisibleSafeResourcePool(game, playerData);
-        const waitForSecondFactory = factories === 1 && s.harvesters >= 3 && playerData.credits < 1900;
-        const minCredits = refineries === 2 ? 850 : factories >= 2 ? 680 : 1100;
+        const waitForSecondFactory =
+            !relocatedConYardNeedsRef && factories === 1 && s.harvesters >= 4 && playerData.credits < 3600;
+        const minCredits = relocatedConYardNeedsRef
+            ? 450
+            : refineries === 2
+              ? 780
+              : factories === 2 && s.harvesters < 6
+                ? 650
+                : factories >= 2
+                  ? 720
+                  : 1000;
         allowStream =
             !waitForSecondFactory &&
-            s.harvesters < targetMiners &&
+            (relocatedConYardNeedsRef || s.harvesters < targetMiners) &&
             totalSafeValue >= 1800 &&
-            core >= 5 &&
+            core >= (relocatedConYardNeedsRef ? 4 : 5) &&
             core >= visEnemyTanks &&
             playerData.credits >= minCredits;
     } else if (candidate.weaponsFactory && factories >= 1 && factories < 5) {
-        const minMiners = factories === 1 ? 3 : factories === 2 ? 4 : 6;
-        const minCash = factories === 1 ? 850 : factories === 2 ? 1050 : 1450;
-        allowStream = refineries >= 2 && s.harvesters >= minMiners && core >= 5 && playerData.credits >= minCash;
+        const knownEnemyTanks = evaluateOpponentDoctrine(game, playerData.name).enemyTankCount;
+        const upfrontFundedSecondWf =
+            tick >= 9300 && factories === 1 && s.harvesters >= 4 && playerData.credits >= 2100 && core >= 5;
+        const overflowSecondWf =
+            tick >= 10800 && factories === 1 && s.harvesters >= 5 && playerData.credits >= 1300 && core >= 4;
+        const parityOk =
+            (factories === 2 && s.harvesters <= 5
+                ? core >= visEnemyTanks || playerData.credits >= 2000
+                : factories >= 2) ||
+            core >= Math.max(visEnemyTanks, knownEnemyTanks) ||
+            upfrontFundedSecondWf ||
+            overflowSecondWf;
+        const allowByMiners =
+            factories === 1
+                ? tick >= 10800
+                    ? s.harvesters >= 4 || (s.harvesters >= 3 && playerData.credits >= 1650)
+                    : (s.harvesters >= 4 && playerData.credits >= 2000) || (s.harvesters >= 5 && playerData.credits >= 1650)
+                : factories === 2
+                  ? s.harvesters >= 5
+                  : s.harvesters >= 7;
+        const minCash =
+            factories === 1
+                ? tick < 10800
+                    ? s.harvesters >= 5
+                        ? 1650
+                        : 2000
+                    : 850
+                : factories === 2
+                  ? s.harvesters >= 6
+                      ? 1150
+                      : 1500
+                  : 1250;
+        const minCore = overflowSecondWf ? 4 : 5;
+        allowStream = refineries >= 2 && parityOk && allowByMiners && core >= minCore && playerData.credits >= minCash;
+    } else if (candidate.name === "GADEPT" || candidate.name === "NADEPT") {
+        const parasiteEmergency = hasActiveParasiteEmergency(game, playerData.name);
+        allowStream = parasiteEmergency
+            ? refineries >= 2 && factories >= 1 && playerData.credits >= 650
+            : tick >= 12000 && refineries >= 2 && factories >= 2 && s.harvesters >= 5 && core >= 7 && playerData.credits >= 1500;
     } else if (["AMRADR", "GAAIRC", "NARADR", "GATECH", "NATECH", "GAOREP"].includes(candidate.name)) {
         const isHeavyTech = candidate.name === "GATECH" || candidate.name === "NATECH" || candidate.name === "GAOREP";
         allowStream =
@@ -1257,32 +1501,54 @@ export function applySurplusStructureStreamAndGovernor(
 
 /** Enemy main-tank lead at which the base digs in behind bunkers instead of matching armor. */
 const BUNKER_LEAD_MARGIN = 1;
-const BUNKER_MAX_COUNT = 5;
-const BUNKER_COOLDOWN_TICKS = 90;
-const BUNKER_CREDIT_FLOOR = 1000;
+const BUNKER_MAX_COUNT = 3;
+const BUNKER_MATCH_CAP = 6;
+const BUNKER_COOLDOWN_TICKS = 270;
+const BUNKER_CREDIT_FLOOR = 450;
 const BUNKER_DOWN_PRIORITY = 100;
-const bunkerTickByGame = new WeakMap<GameApi, Map<string, number>>();
+interface BunkerDownState {
+    lastStartTick: number;
+    totalBuilds: number;
+    activeCommit: boolean;
+}
+const bunkerStateByGame = new WeakMap<GameApi, Map<string, BunkerDownState>>();
 
 /**
  * Digging in behind bunkers instead of matching a bigger armor budget (`下低保后面`):
  * a known enemy tank lead plus an active invasion triggers up to `BUNKER_MAX_COUNT` defensive
- * structures on a short cooldown, priced above armor so they actually land before the next tank.
+ * structures on a cooldown and match cap, priced above armor so they actually land before the next tank.
  * The return value is the build priority when bunkering is due, or `undefined` when it isn't.
  */
 export function getBunkerDownDefensePriority(game: GameApi, player: PlayerData, ownCoreTanks: number,
     currentDefenseCount: number, credits: number, currentTick: number, committed: boolean): number | undefined {
-    const enemyArmorKnown = evaluateOpponentDoctrine(game, player.name).enemyTankCount;
-    if (enemyArmorKnown < ownCoreTanks + BUNKER_LEAD_MARGIN) return undefined;
-    if (currentDefenseCount >= BUNKER_MAX_COUNT) return 0;
-    if (credits < BUNKER_CREDIT_FLOOR) return 0;
-    let perGame = bunkerTickByGame.get(game);
+    let perGame = bunkerStateByGame.get(game);
     if (!perGame) {
         perGame = new Map();
-        bunkerTickByGame.set(game, perGame);
+        bunkerStateByGame.set(game, perGame);
     }
-    const lastTick = perGame.get(player.name) ?? -Infinity;
-    if (currentTick < lastTick) perGame.set(player.name, -Infinity);
-    if (currentTick - (perGame.get(player.name) ?? -Infinity) < BUNKER_COOLDOWN_TICKS) return 0;
-    if (committed) perGame.set(player.name, currentTick);
+    let state = perGame.get(player.name);
+    if (!state) {
+        state = { lastStartTick: -Infinity, totalBuilds: 0, activeCommit: false };
+        perGame.set(player.name, state);
+    }
+    if (currentTick < state.lastStartTick) {
+        state.lastStartTick = -Infinity;
+        state.totalBuilds = 0;
+        state.activeCommit = false;
+    }
+    if (!committed) state.activeCommit = false;
+    if (committed && state.activeCommit) return BUNKER_DOWN_PRIORITY;
+
+    const enemyArmorKnown = evaluateOpponentDoctrine(game, player.name).enemyTankCount;
+    if (enemyArmorKnown < ownCoreTanks + BUNKER_LEAD_MARGIN) return undefined;
+    if (committed) {
+        state.activeCommit = true;
+        state.lastStartTick = currentTick;
+        state.totalBuilds += 1;
+        return BUNKER_DOWN_PRIORITY;
+    }
+    if (currentDefenseCount >= BUNKER_MAX_COUNT || state.totalBuilds >= BUNKER_MATCH_CAP) return 0;
+    if (credits < BUNKER_CREDIT_FLOOR) return 0;
+    if (currentTick - state.lastStartTick < BUNKER_COOLDOWN_TICKS) return 0;
     return BUNKER_DOWN_PRIORITY;
 }

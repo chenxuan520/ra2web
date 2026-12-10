@@ -222,7 +222,7 @@ export function computeBrutalBudget(context: SupabotContext, campaign: BrutalCam
             option.kind === "refinery" ? costs.refineryCost : option.kind === "depot" ? costs.depotCost : costs.factoryCost)) continue;
         if (!structuresOptions.some(rules => rules.name === name)) continue;
         if (option.kind === "refinery" && contestedOre) continue;
-        if (option.kind === "factory" && (punishRush || enemyBallNear)) continue;
+        if ((option.kind === "factory" || option.kind === "depot") && (punishRush || enemyBallNear || underSiege)) continue;
         plan.structuresName = name;
         plan.reasons.push(`${reasonPrefix}:${option.reason}`);
         break;

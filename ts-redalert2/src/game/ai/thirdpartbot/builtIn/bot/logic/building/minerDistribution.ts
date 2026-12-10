@@ -396,8 +396,28 @@ export function distributeBrutalMiners(
             const underServedPatch = servedPatches
                 .filter((p) => (countOnPatch.get(p.id)?.length ?? 0) <= (allMiners.length >= 6 ? 1 : 0))
                 .sort((a, b) => (countOnPatch.get(a.id)?.length ?? 0) - (countOnPatch.get(b.id)?.length ?? 0))[0];
+            const patchById = new Map(servedPatches.map((p) => [p.id, p]));
+            const underCount = underServedPatch ? (countOnPatch.get(underServedPatch.id)?.length ?? 0) : 0;
+            const underValue = underServedPatch ? underServedPatch.oreValue + underServedPatch.gemValue : 0;
             const crowdedEntry = [...countOnPatch.entries()]
-                .filter(([, list]) => list.length >= 3)
+                .filter(([id, list]) => {
+                    if (list.length >= 3) return true;
+                    if (
+                        list.length >= 2 &&
+                        underServedPatch &&
+                        id !== underServedPatch.id &&
+                        underCount === 0 &&
+                        underValue >= 1200
+                    ) {
+                        const patch = patchById.get(id);
+                        const patchValue = patch ? patch.oreValue + patch.gemValue : 0;
+                        const hasLightMiner = list.some(
+                            (m) => (m.harvestedOre ?? 0) + (m.harvestedGems ?? 0) <= 4,
+                        );
+                        return hasLightMiner && (patchValue < 1800 || patchValue * 2 <= underValue);
+                    }
+                    return false;
+                })
                 .sort((a, b) => b[1].length - a[1].length)[0];
             if (underServedPatch && crowdedEntry) {
                 const candidateMiner = [...crowdedEntry[1]]

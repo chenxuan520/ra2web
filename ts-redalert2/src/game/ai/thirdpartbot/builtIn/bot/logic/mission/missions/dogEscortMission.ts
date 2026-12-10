@@ -181,9 +181,12 @@ export function dogEscortPoint(dog: UnitData, tank: UnitData, enemies: UnitData[
     forward.multiplyScalar(1 / forward.length());
     const exposed = enemies.some(enemy => {
         const weapon = getCombatWeapon(enemy, dog, true, game);
-        return (enemy.rules.crusher && pointOf(enemy).distanceTo(origin) < 3) ||
+        const dist = pointOf(enemy).distanceTo(origin);
+        return (enemy.rules.crusher && dist < 3) ||
             (!!weapon && ((enemy.type as any) === ObjectType.Infantry || enemy.rules.harvester) &&
-                pointOf(enemy).distanceTo(origin) <= weapon.range + 2);
+                dist <= weapon.range + 2) ||
+            (!!weapon && ((enemy.type as any) === ObjectType.Vehicle || (enemy.type as any) === ObjectType.Building) &&
+                dist <= Math.max(9.5, weapon.range + 2.5));
     });
     const side = index % 2 ? 1 : -1;
     for (const [ahead, lateral] of exposed ? [[-2, side], [-3, side * 2], [-1, -side]] :
