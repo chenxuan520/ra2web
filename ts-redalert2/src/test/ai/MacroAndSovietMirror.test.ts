@@ -29,7 +29,10 @@ import {
     McvRelocateMission,
     McvRelocateMissionFactory,
 } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/mcvRelocateMission";
-import { evacuateLiveDamagedMiners } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/minerEscortMission";
+import {
+    evacuateLiveDamagedMiners,
+    MinerEscortMission,
+} from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/missions/minerEscortMission";
 import { Mission, noop } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/mission";
 import { MissionController } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/missionController";
 import { ActionBatcher } from "@/game/ai/thirdpartbot/builtIn/bot/logic/mission/actionBatcher";
@@ -349,7 +352,7 @@ describe("Macro development and Soviet mirror safeguards", () => {
         };
         const player = { name: "bot", country: { name: "Russians" }, startLocation: new Vector2(10, 10), credits: 800 } as any;
 
-        // Credit floor ($450) & committed commit lock & 270-tick cooldown & 3-standing / 6-match cap
+        // Credit floor ($450) & commit lock & 270-tick cooldown & 3-standing / 6-match cap
         expect(getBunkerDownDefensePriority(game, player, 2, 0, 449, 5000, false)).toBe(0);
         expect(getBunkerDownDefensePriority(game, player, 2, 0, 500, 5000, false)).toBe(100);
         expect(getBunkerDownDefensePriority(game, player, 2, 0, 500, 5000, true)).toBe(100);
@@ -520,26 +523,29 @@ describe("Macro development and Soviet mirror safeguards", () => {
                 tile: { rx: 10 + i, ry: 10 },
                 rules: { name: botCountry === "Russians" ? "NAWEAP" : "GAWEAP", type: ObjectType.Building, weaponsFactory: true },
             }));
+            const enFacName = enemyCountry === "Russians" ? "NAWEAP" : "GAWEAP";
+            const enTankName = enemyCountry === "Russians" ? "HTNK" : "MTNK";
+            const enTankHp = enemyCountry === "Russians" ? 400 : 300;
             const enB = Array.from({ length: enemyWfs }, (_, i) => ({
                 id: 50 + i,
-                name: "NAWEAP",
+                name: enFacName,
                 owner: "enemy",
                 type: ObjectType.Building,
                 hitPoints: 1000,
                 maxHitPoints: 1000,
                 tile: { rx: 80 + i, ry: 10 },
-                rules: { name: "NAWEAP", type: ObjectType.Building, weaponsFactory: true },
+                rules: { name: enFacName, type: ObjectType.Building, weaponsFactory: true },
             }));
             const enTanks = Array.from({ length: 4 }, (_, i) => ({
                 id: 70 + i,
-                name: "HTNK",
+                name: enTankName,
                 owner: "enemy",
                 type: ObjectType.Vehicle,
                 zone: ZoneType.Ground,
-                hitPoints: 400,
-                maxHitPoints: 400,
+                hitPoints: enTankHp,
+                maxHitPoints: enTankHp,
                 tile: { rx: 80, ry: 12 },
-                rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true },
+                rules: { name: enTankName, type: ObjectType.Vehicle, isSelectableCombatant: true },
             }));
             return {
                 getCurrentTick: () => 8000,
@@ -556,8 +562,13 @@ describe("Macro development and Soviet mirror safeguards", () => {
                 getUnitData: (id: number) => [...ownB, ...enB, ...enTanks].find((u) => u.id === id),
                 getGameObjectData: (id: number) => [...ownB, ...enB, ...enTanks].find((u) => u.id === id),
                 rulesApi: {
-                    vehicleRules: { get: () => ({ strength: 400, primary: "120mm" }) },
-                    getWeapon: () => ({ damage: 90 }),
+                    vehicleRules: {
+                        get: (name: string) =>
+                            name === "MTNK"
+                                ? { strength: 300, primary: "105mm" }
+                                : { strength: 400, primary: "120mm" },
+                    },
+                    getWeapon: (w: string) => ({ damage: w === "105mm" ? 65 : 90 }),
                 },
                 mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry }), isVisibleTile: () => true },
             };
@@ -581,6 +592,37 @@ describe("Macro development and Soviet mirror safeguards", () => {
         expect(shouldHoldGrizzlyRazorBrawl(fiveRhinos, [], makeMirrorGame(1, 2), "bot")).toBe(true);
         expect(shouldHoldGrizzlyRazorBrawl(fiveRhinos, [], makeMirrorGame(2, 2), "bot")).toBe(false);
         expect(shouldHoldGrizzlyRazorBrawl(sixGrizzlies, [], makeMirrorGame(1, 2, "Americans", "Russians"), "bot")).toBe(false);
+        // Distant Allied 1-WF mirror still holds hopeless 5-tank marches, while active in-contact clashes (<14t) do NOT inflate:
+        const fiveGrizzlies = sixGrizzlies.slice(0, 5);
+        expect(shouldHoldGrizzlyRazorBrawl(fiveGrizzlies, [], makeMirrorGame(1, 1, "Americans", "Americans"), "bot")).toBe(true);
+        const closeAlliedEnemy = [
+            {
+                id: 71,
+                name: "MTNK",
+                owner: "enemy",
+                type: ObjectType.Vehicle,
+                zone: ZoneType.Ground,
+                hitPoints: 300,
+                maxHitPoints: 300,
+                tile: { rx: 24, ry: 10 },
+                rules: { name: "MTNK", type: ObjectType.Vehicle, isSelectableCombatant: true },
+            } as any,
+        ];
+        expect(shouldHoldGrizzlyRazorBrawl(fiveGrizzlies, closeAlliedEnemy, makeMirrorGame(1, 1, "Americans", "Americans"), "bot")).toBe(false);
+        const closeContactEnemy = [
+            {
+                id: 70,
+                name: "HTNK",
+                owner: "enemy",
+                type: ObjectType.Vehicle,
+                zone: ZoneType.Ground,
+                hitPoints: 400,
+                maxHitPoints: 400,
+                tile: { rx: 24, ry: 10 },
+                rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true },
+            } as any,
+        ];
+        expect(shouldHoldGrizzlyRazorBrawl(fiveRhinos, closeContactEnemy, makeMirrorGame(1, 2), "bot")).toBe(false);
 
         // 3. Formed vanguard (>=3 tanks within 10t of front near distant objective) is NOT held by a lone home reinforcement.
         const params = BRUTAL_PARAMS.assault as typeof BRUTAL_PARAMS.assault & Record<string, number>;
@@ -1445,5 +1487,429 @@ describe("Macro development and Soviet mirror safeguards", () => {
         const resume3Wf = makeBoomCtx({ tick: 12000, credits: 720, factories: 2, harvesters: 5, ownTanks: 5, enemyTanks: 5, structStatus: QueueStatus.OnHold, structProgress: 0.3 });
         expect(resume3Wf.orders.get(QueueType.Structures)?.holdForFunding).toBe(false);
         expect(resume3Wf.admitted.has(QueueType.Structures)).toBe(true);
+    });
+
+    test("behind-bunker firing cadence and escort/exit/MCV relocation guards stay intact", () => {
+        const makeTank = (id: number, owner: string, name: "MTNK" | "HTNK", x: number, y: number, cooldownTicks = 0, hp?: number): any => {
+            const maxHp = name === "HTNK" ? 400 : 300;
+            const dmg = name === "HTNK" ? 90 : 65;
+            const range = name === "HTNK" ? 5 : 5;
+            return {
+                id,
+                name,
+                owner,
+                type: ObjectType.Vehicle,
+                tile: { rx: x, ry: y, z: 0 },
+                tileElevation: 0,
+                zone: ZoneType.Ground,
+                hitPoints: hp ?? maxHp,
+                maxHitPoints: maxHp,
+                canMove: true,
+                isIdle: true,
+                isFiring: false,
+                attackState: AttackState.Idle,
+                rules: {
+                    name,
+                    armor: 1,
+                    type: ObjectType.Vehicle,
+                    isSelectableCombatant: true,
+                    speedType: SpeedType.Track,
+                    movementZone: MovementZone.Normal,
+                    primary: "105mm",
+                },
+                primaryWeapon: {
+                    maxRange: range,
+                    minRange: 0,
+                    cooldownTicks,
+                    rules: { name: "105mm", damage: dmg, rof: 60, burst: 1 },
+                    projectileRules: { isAntiGround: true },
+                    warheadRules: { verses: new Map([[0, 1], [1, 1]]) },
+                },
+            };
+        };
+
+        // 1. Behind-bunker body-block must NOT interrupt a loaded tank (`cooldownTicks = 0`) with Move!
+        const bunker: any = {
+            id: 5,
+            name: "GAPILL",
+            owner: "bot",
+            type: ObjectType.Building,
+            tile: { rx: 22, ry: 20, z: 0 },
+            hitPoints: 400,
+            maxHitPoints: 400,
+            rules: { name: "GAPILL", type: ObjectType.Building, armor: 1 },
+        };
+        const loadedTank = makeTank(10, "bot", "MTNK", 21, 20, 0);
+        const closeFoe = makeTank(91, "enemy", "MTNK", 24, 20);
+        const bunkAll = [loadedTank, bunker, closeFoe];
+        const bunkGame: any = {
+            getCurrentTick: () => 7000,
+            getPlayerData: () => ({ name: "bot", startLocation: new Vector2(10, 20) }),
+            getUnitData: (id: number) => bunkAll.find((u) => u.id === id),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                (rel === "enemy" ? [closeFoe] : [loadedTank, bunker]).filter((u) => pred(u.rules)).map((u) => u.id),
+            mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }), isPassableTile: () => true, isVisibleTile: () => true },
+        };
+        const bunkBatcher = new ActionBatcher();
+        const bunkCmds: any[][] = [];
+        const squad2 = new CombatSquad(new Vector2(20, 20), new Vector2(20, 20), 15, true);
+        squad2.onAiUpdate(
+            {
+                game: bunkGame,
+                actionBatcher: bunkBatcher,
+                difficulty: "brutal",
+                player: { name: "bot" },
+                matchAwareness: { getHostilesNearPoint: () => [{ unitId: closeFoe.id }] },
+            } as any,
+            {
+                getUnitIds: () => [10],
+                getUnitsMatchingByRule: () => [10],
+                getCenterOfMass: () => new Vector2(21, 20),
+                getMaxDistanceToCenterOfMass: () => 0,
+                getUniqueName: () => "fieldArmy",
+            } as any,
+            () => {},
+        );
+        bunkBatcher.resolve({ orderUnits: (...args: any[]) => bunkCmds.push(args) } as any, bunkGame.mapApi);
+        expect(bunkCmds.some((c) => c[1] === OrderType.Move)).toBe(false);
+        expect(bunkCmds.some((c) => c[1] === OrderType.Attack && c[2] === 91)).toBe(true);
+
+        // 2. MinerEscortMission must NOT peel FieldArmy tanks actively fighting >= 2 enemy tanks, while still peeling vs lone DRON
+        const ownHarv: any = {
+            id: 500,
+            name: "HARV",
+            owner: "bot",
+            type: ObjectType.Vehicle,
+            tile: { rx: 15, ry: 20, z: 0 },
+            hitPoints: 1000,
+            maxHitPoints: 1000,
+            canMove: true,
+            zone: ZoneType.Ground,
+            rules: { name: "HARV", type: ObjectType.Vehicle, harvester: true },
+        };
+        const donorFront = [501, 502, 503].map((id, i) => makeTank(id, "bot", "HTNK", 45, 19 + i));
+        const droneRaider: any = {
+            id: 600,
+            name: "DRON",
+            owner: "enemy",
+            type: ObjectType.Vehicle,
+            tile: { rx: 18, ry: 20, z: 0 },
+            hitPoints: 100,
+            maxHitPoints: 100,
+            canMove: true,
+            zone: ZoneType.Ground,
+            rules: { name: "DRON", type: ObjectType.Vehicle, isSelectableCombatant: true, primary: "DroneJump" },
+        };
+        const frontEnemies = [
+            makeTank(601, "enemy", "HTNK", 48, 20),
+            makeTank(602, "enemy", "HTNK", 48, 22),
+        ];
+        let activeEscortEnemies: any[] = [droneRaider, ...frontEnemies];
+        const escortDonorIds = donorFront.map((t) => t.id);
+        const escortRemoveSpy = mock((id: number) => {
+            const idx = escortDonorIds.indexOf(id);
+            if (idx >= 0) escortDonorIds.splice(idx, 1);
+        });
+        const escortDonor: any = {
+            getUnitIds: () => escortDonorIds,
+            getUnits: () => donorFront.filter((t) => escortDonorIds.includes(t.id)),
+            removeUnit: escortRemoveSpy,
+            getInterceptionTargetId: () => undefined,
+        };
+        const escortCtrl = new MissionController(() => {});
+        const escortMission = new MinerEscortMission(escortCtrl, () => escortDonor, () => {});
+        const escortCtx: any = {
+            difficulty: "brutal",
+            game: {
+                getCurrentTick: () => 9000,
+                getPlayerData: () => ({ name: "bot", startLocation: new Vector2(12, 20) }),
+                getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                    (rel === "enemy" ? activeEscortEnemies : [ownHarv, ...donorFront])
+                        .filter((u) => pred(u.rules))
+                        .map((u) => u.id),
+                getUnitData: (id: number) => [ownHarv, ...donorFront, ...activeEscortEnemies].find((u) => u.id === id),
+            },
+            player: { name: "bot", actions: { orderUnits: () => {} } },
+            actionBatcher: new ActionBatcher(),
+        };
+        const resDuringClash = escortMission._onAiUpdate(escortCtx);
+        expect(resDuringClash.type).toBe("noop");
+        expect(escortRemoveSpy).toHaveBeenCalledTimes(0);
+
+        activeEscortEnemies = [droneRaider];
+        const resLoneDrone = escortMission._onAiUpdate(escortCtx);
+        expect(resLoneDrone.type).toBe("requestSpecific");
+        expect(escortRemoveSpy).toHaveBeenCalledTimes(1);
+
+        // 3. McvRelocateMission preserves donorArmy >= knownEnemyTanks and releases escorts immediately on emergencyDeploy
+        const relPlan: any = {
+            conyardId: 1,
+            deployOrigin: { rx: 38, ry: 20 },
+            deployCenter: new Vector2(40, 22),
+            utilityGain: 150,
+            reason: "natural-expansion",
+            targetPatch: { id: "40_22", center: new Vector2(40, 22), tiles: [] },
+        };
+        const mcvDamaged: any = {
+            id: 2,
+            name: "SMCV",
+            owner: "bot",
+            tile: { rx: 28, ry: 20, z: 0 },
+            hitPoints: 500,
+            maxHitPoints: 1000,
+            rules: { name: "SMCV", deploysInto: "NACNST" },
+        };
+        const relEscort = makeTank(3, "bot", "HTNK", 28, 21);
+        const relMission = new McvRelocateMission("mcvRelocate_8100", relPlan, new Vector2(20, 20), [3], 8100, () => {});
+        (relMission as any).stage = "transit";
+        (relMission as any).mcvId = 2;
+        relMission.addUnit(2);
+        relMission.addUnit(3);
+        const relRes = relMission._onAiUpdate({
+            difficulty: "brutal",
+            game: {
+                getCurrentTick: () => 8120,
+                getPlayerData: () => ({ name: "bot", startLocation: new Vector2(20, 20) }),
+                getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                    (rel === "self" ? [mcvDamaged, relEscort] : []).filter((u) => pred(u.rules)).map((u) => u.id),
+                getUnitData: (id: number) => [mcvDamaged, relEscort].find((u) => u.id === id),
+                getGameObjectData: (id: number) => [mcvDamaged, relEscort].find((u) => u.id === id),
+                getBuildingPlacementData: () => ({ foundation: { width: 4, height: 4 }, foundationCenter: new Vector2(2, 2) }),
+                canPlaceBuilding: () => true,
+                mapApi: { getRealMapSize: () => ({ width: 80, height: 50 }), getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }), isVisibleTile: () => true, isPassableTile: () => true },
+            },
+            actionBatcher: new ActionBatcher(),
+            player: { name: "bot", actions: { orderUnits: () => {} }, production: { getQueueData: () => ({ items: [] }) } },
+        } as any);
+        expect(relRes.type).toBe("releaseUnits");
+        expect((relRes as any).unitIds).toEqual([3]);
+
+        // Factory donor-army guard: 6 donor tanks vs 6 distant visible enemy tanks retains all 6 in donorArmy
+        const relObjs: any[] = [
+            { id: 1, name: "NACNST", owner: "bot", type: ObjectType.Building, hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 20, ry: 20, z: 0 }, rules: { name: "NACNST", type: ObjectType.Building, constructionYard: true } },
+            { id: 2, name: "NAREFN", owner: "bot", type: ObjectType.Building, hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 16, ry: 22, z: 0 }, rules: { name: "NAREFN", type: ObjectType.Building, refinery: true } },
+            { id: 3, name: "NAREFN", owner: "bot", type: ObjectType.Building, hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 24, ry: 22, z: 0 }, rules: { name: "NAREFN", type: ObjectType.Building, refinery: true } },
+            { id: 4, name: "NAWEAP", owner: "bot", type: ObjectType.Building, hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 14, ry: 14, z: 0 }, rules: { name: "NAWEAP", type: ObjectType.Building, weaponsFactory: true } },
+            ...[10, 11, 12, 13].map((id) => ({ id, name: "HARV", owner: "bot", type: ObjectType.Vehicle, hitPoints: 1000, maxHitPoints: 1000, tile: { rx: 20, ry: 22, z: 0 }, rules: { name: "HARV", type: ObjectType.Vehicle, harvester: true } })),
+            ...[20, 21, 22, 23, 24, 25].map((id) => ({ id, name: "HTNK", owner: "bot", type: ObjectType.Vehicle, hitPoints: 400, maxHitPoints: 400, tile: { rx: 24, ry: 20, z: 0 }, rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true } })),
+        ];
+        const relEnObjs: any[] = [301, 302, 303, 304, 305, 306].map((id, i) => ({
+            id,
+            name: "HTNK",
+            owner: "enemy",
+            type: ObjectType.Vehicle,
+            hitPoints: 400,
+            maxHitPoints: 400,
+            tile: { rx: 90 + (i % 2), ry: 20 + Math.floor(i / 2), z: 0 },
+            rules: { name: "HTNK", type: ObjectType.Vehicle, isSelectableCombatant: true },
+        }));
+        const relPatch = [{ tile: { rx: 20, ry: 44, z: 0 }, ore: 0, gems: 55 }];
+        const relFactoryGame: any = {
+            getCurrentTick: () => 8200,
+            getPlayers: () => ["bot", "enemy"],
+            areAlliedPlayers: () => false,
+            getPlayerData: (n: string) => ({
+                name: n,
+                isCombatant: true,
+                country: { name: "Russians" },
+                credits: 1600,
+                startLocation: n === "bot" ? new Vector2(20, 20) : new Vector2(90, 20),
+            }),
+            getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                (rel === "enemy" ? relEnObjs : relObjs).filter((u) => pred(u.rules)).map((u) => u.id),
+            getUnitData: (id: number) => [...relObjs, ...relEnObjs].find((o) => o.id === id),
+            getGameObjectData: (id: number) => [...relObjs, ...relEnObjs].find((o) => o.id === id),
+            getUnitsInArea: () => [],
+            getBuildingPlacementData: () => ({ foundation: { width: 4, height: 4 }, foundationCenter: new Vector2(2, 2) }),
+            canPlaceBuilding: () => true,
+            mapApi: {
+                getRealMapSize: () => ({ width: 110, height: 60 }),
+                getStartingLocations: () => [new Vector2(20, 20), new Vector2(90, 20)],
+                getTile: (rx: number, ry: number) => (rx >= 0 && ry >= 0 && rx < 110 && ry < 60 ? { rx, ry, z: 0, landType: 0 } : undefined),
+                getTilesInRect: (r: any) => Array.from({ length: r.width * r.height }, (_, k) => ({ rx: r.x + (k % r.width), ry: r.y + Math.floor(k / r.width), z: 0, landType: 0 })),
+                isVisibleTile: () => true,
+                isPassableTile: () => true,
+                getAllTilesResourceData: () => relPatch,
+                getTileResourceData: (t: any) => relPatch.find((r) => r.tile.rx === t?.rx && r.tile.ry === t?.ry),
+                findPath: (_s: any, start: any, end: any) => [start, end],
+            },
+        };
+        const donorIds6 = [20, 21, 22, 23, 24, 25];
+        const donorRemoveMock = mock((id: number) => {
+            const idx = donorIds6.indexOf(id);
+            if (idx >= 0) donorIds6.splice(idx, 1);
+        });
+        const relFactory = new McvRelocateMissionFactory();
+        const relCtrl = new MissionController(() => {});
+        relFactory.maybeCreateMissions(
+            {
+                difficulty: "brutal",
+                game: relFactoryGame,
+                player: { name: "bot", production: { getQueueData: () => ({ status: QueueStatus.Idle, items: [] }) } },
+                matchAwareness: { getHostilesNearPoint2d: () => [] },
+            } as any,
+            relCtrl,
+            () => {},
+            { getUnitIds: () => donorIds6, removeUnit: donorRemoveMock } as any,
+        );
+        expect(relCtrl.getMissions()).toHaveLength(1);
+        expect(donorRemoveMock).toHaveBeenCalledTimes(0);
+        expect(donorIds6).toHaveLength(6);
+    });
+
+    test("imminent-shooter committedDamage and mid-reload target hold avoid target thrashing", () => {
+        const makeRhino = (
+            id: number,
+            owner: string,
+            rx: number,
+            ry: number,
+            hp = 400,
+            cooldownTicks = 0,
+            attackState: any = AttackState.Idle,
+            dmg = 90,
+        ): any => ({
+            id,
+            name: "HTNK",
+            owner,
+            type: ObjectType.Vehicle,
+            tile: { rx, ry, z: 0 },
+            tileElevation: 0,
+            zone: ZoneType.Ground,
+            hitPoints: hp,
+            maxHitPoints: 400,
+            canMove: true,
+            isIdle: true,
+            isFiring: attackState === AttackState.Firing,
+            attackState,
+            rules: {
+                name: "HTNK",
+                armor: 1,
+                type: ObjectType.Vehicle,
+                isSelectableCombatant: true,
+                speedType: SpeedType.Track,
+                movementZone: MovementZone.Normal,
+                primary: "120mm",
+            },
+            primaryWeapon: {
+                maxRange: 5,
+                minRange: 0,
+                cooldownTicks,
+                rules: { name: "120mm", damage: dmg, rof: 60, burst: 1 },
+                projectileRules: { isAntiGround: true },
+                warheadRules: { verses: new Map([[0, 1], [1, 1]]) },
+            },
+        });
+
+        // 1. Reloading low-ID tanks (cooldown=50) must NOT steal committedDamage slots from a loaded high-ID tank (cooldown=0)
+        const reload1 = makeRhino(101, "bot", 20, 20, 400, 50);
+        const reload2 = makeRhino(102, "bot", 20, 21, 400, 50);
+        const loadedHighId = makeRhino(105, "bot", 20, 22, 400, 0);
+        const woundedEnemy = makeRhino(201, "enemy", 24, 21, 130, 0);
+        const healthyEnemy = makeRhino(202, "enemy", 24, 20, 400, 0);
+        const runSquadStep = (ownUnits: any[], enemyUnits: any[], existingSquad?: CombatSquad, tick = 6000) => {
+            const all = [...ownUnits, ...enemyUnits];
+            const cmds: any[][] = [];
+            const batcher = new ActionBatcher();
+            const squad = existingSquad ?? new CombatSquad(new Vector2(20, 21), new Vector2(24, 21), 20);
+            const g: any = {
+                getCurrentTick: () => tick,
+                getPlayerData: () => ({ name: "bot", startLocation: new Vector2(10, 21) }),
+                getUnitData: (id: number) => all.find((u) => u.id === id),
+                getVisibleUnits: (_n: string, rel: string, pred = (_r: any) => true) =>
+                    (rel === "enemy" ? enemyUnits : ownUnits).filter((u) => pred(u.rules)).map((u) => u.id),
+                mapApi: { getTile: (rx: number, ry: number) => ({ rx, ry, z: 0 }), isPassableTile: () => true, isVisibleTile: () => true },
+            };
+            squad.onAiUpdate(
+                {
+                    game: g,
+                    actionBatcher: batcher,
+                    difficulty: "brutal",
+                    player: { name: "bot" },
+                    matchAwareness: { getHostilesNearPoint: () => enemyUnits.map((u) => ({ unitId: u.id })) },
+                } as any,
+                {
+                    getUnitIds: () => ownUnits.map((u) => u.id),
+                    getUnitsMatchingByRule: () => ownUnits.map((u) => u.id),
+                    getCenterOfMass: () => new Vector2(20, 21),
+                    getMaxDistanceToCenterOfMass: () => 1,
+                    getUniqueName: () => "fieldArmy",
+                } as any,
+                () => {},
+            );
+            batcher.resolve({ orderUnits: (...args: any[]) => cmds.push(args) } as any, g.mapApi);
+            return { cmds, squad };
+        };
+
+        const r1 = runSquadStep([reload1, reload2, loadedHighId], [woundedEnemy, healthyEnemy], undefined, 6000);
+        expect(r1.cmds.some((c) => c[0].includes(105) && c[1] === OrderType.Attack && c[2] === 201)).toBe(true);
+
+        // 2. Firing-burst tank (previous Attack on wounded 90hp enemy) still credits committedDamage so a loaded teammate rolls fire
+        const burstLeader = makeRhino(301, "bot", 20, 20, 400, 0, AttackState.Idle, 100);
+        const targetA = makeRhino(401, "enemy", 24, 20, 90, 0);
+        const targetB = makeRhino(402, "enemy", 24, 21, 400, 0);
+        const burstRun1 = runSquadStep([burstLeader], [targetA, targetB], undefined, 6100);
+        expect(burstRun1.cmds).toEqual([[[301], OrderType.Attack, 401]]);
+
+        burstLeader.attackState = AttackState.Firing;
+        burstLeader.isFiring = true;
+        const loadedTeammate = makeRhino(302, "bot", 20, 21, 400, 0, AttackState.Idle, 100);
+        const burstRun2 = runSquadStep([burstLeader, loadedTeammate], [targetA, targetB], burstRun1.squad, 6106);
+        expect(burstRun2.cmds.some((c) => c[0].includes(302) && c[1] === OrderType.Attack && c[2] === 402)).toBe(true);
+
+        // 3. Reloading core tank (cooldown=45) holds its living in-range previous Attack target, and retargets when it dies
+        const holdShooter = makeRhino(501, "bot", 20, 20, 400, 0);
+        const firstEnemy = makeRhino(601, "enemy", 24, 20, 310, 0);
+        const lowerHpLater = makeRhino(602, "enemy", 24, 21, 130, 0);
+        const holdStep1 = runSquadStep([holdShooter], [firstEnemy], undefined, 6200);
+        expect(holdStep1.cmds).toEqual([[[501], OrderType.Attack, 601]]);
+
+        holdShooter.primaryWeapon.cooldownTicks = 45;
+        holdShooter.isIdle = false;
+        const holdStep2 = runSquadStep([holdShooter], [firstEnemy, lowerHpLater], holdStep1.squad, 6206);
+        expect(holdStep2.cmds.some((c) => c[2] === 602)).toBe(false);
+
+        const holdStep3 = runSquadStep([holdShooter], [lowerHpLater], holdStep1.squad, 6212);
+        expect(holdStep3.cmds).toEqual([[[501], OrderType.Attack, 602]]);
+
+        // 4. Reloading MTNKs preserve a 1-damage focusLock seed on HTNK across reload cycles without accumulating -340 overkill
+        const makeGrizzly = (id: number, rx: number, ry: number, cd = 0) => {
+            const base = makeRhino(id, "bot", rx, ry, 300, cd, AttackState.Idle, 65);
+            return {
+                ...base,
+                name: "MTNK",
+                maxHitPoints: 300,
+                rules: { ...base.rules, name: "MTNK", primary: "105mm" },
+            };
+        };
+        const focusRhino = makeRhino(701, "enemy", 24, 21, 335, 0);
+        const closerRhino = makeRhino(702, "enemy", 24, 20, 400, 0);
+
+        const reloadSeeders = [1, 2, 3, 4, 5].map((idx) => makeGrizzly(710 + idx, 20, 21, 0));
+        const seedStep = runSquadStep(reloadSeeders, [focusRhino], undefined, 6300);
+        expect(seedStep.cmds.some((c) => c[2] === 701)).toBe(true);
+
+        for (const seeder of reloadSeeders) {
+            seeder.primaryWeapon.cooldownTicks = 45;
+            seeder.isIdle = false;
+        }
+        const loadedGrizzly1 = makeGrizzly(720, 20, 20, 0);
+        const oneSeederStep = runSquadStep(
+            [reloadSeeders[0], loadedGrizzly1],
+            [focusRhino, closerRhino],
+            seedStep.squad,
+            6306,
+        );
+        expect(oneSeederStep.cmds.some((c) => c[0].includes(720) && c[2] === 701)).toBe(true);
+        expect(oneSeederStep.cmds.some((c) => c[0].includes(720) && c[2] === 702)).toBe(false);
+
+        const loadedGrizzly5 = makeGrizzly(721, 20, 20, 0);
+        const fiveSeedersStep = runSquadStep(
+            [...reloadSeeders, loadedGrizzly5],
+            [focusRhino, closerRhino],
+            seedStep.squad,
+            6312,
+        );
+        expect(fiveSeedersStep.cmds.some((c) => c[0].includes(721) && c[2] === 701)).toBe(true);
+        expect(fiveSeedersStep.cmds.some((c) => c[0].includes(721) && c[2] === 702)).toBe(false);
     });
 });

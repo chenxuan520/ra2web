@@ -1,11 +1,12 @@
-import { GameApi, OrderType, QueueStatus, QueueType, SpeedType, UnitData, Vector2 } from "../../../../game-api";
+import { GameApi, ObjectType, OrderType, QueueStatus, QueueType, SpeedType, UnitData, Vector2 } from "../../../../game-api";
 import { MissionContext, SupabotContext } from "../../common/context";
 import { DebugLogger } from "../../common/utils";
 import { BatchableAction } from "../actionBatcher";
-import { Mission, MissionAction, disbandMission, noop, requestUnits, requestSpecificUnits } from "../mission";
+import { Mission, MissionAction, disbandMission, noop, releaseUnits, requestUnits, requestSpecificUnits } from "../mission";
 import { MissionController } from "../missionController";
 import { sampleBattlefieldAt } from "../../common/battlefieldField";
 import { getEnemyMovementSummary } from "../../common/enemyIntel";
+import { evaluateOpponentDoctrine } from "../../common/opponentDoctrine";
 import { canDeployConYard4x4, evaluateMcvRelocationPlan, McvRelocationPlan } from "../../common/utilityEngine";
 import { isSovietCountry } from "../../../strategy/basicInfantryBudget";
 import { findBaseThreat } from "./strategicTargets";
@@ -176,8 +177,12 @@ export class McvRelocateMission extends Mission<string> {
             this.deployTries = 0;
         }
 
-        // Command escort tanks to stay 3 tiles ahead of the MCV
+        // Command escort tanks to stay 3 tiles ahead of the MCV; release immediately if threatened
         const escorts = this.getUnits(game).filter((u) => ESCORT_TANKS.has(u.name) && u.hitPoints > 0);
+        if (escorts.length > 0 && (this.stage === "emergencyDeploy" || findBaseThreat(context))) {
+            this.escortIds = [];
+            return releaseUnits(escorts.map((u) => u.id));
+        }
         if (escorts.length > 0 && tick % 18 === 0) {
             for (const [idx, e] of escorts.entries()) {
                 const offset = idx % 2 === 0 ? 2 : -2;
@@ -339,10 +344,18 @@ export class McvRelocateMissionFactory {
             )
             .sort((a, b) => posOf(a).distanceTo(originPos) - posOf(b).distanceTo(originPos) || a.id - b.id);
 
+        const knownEnemyTanks = Math.max(
+            game.getVisibleUnits(
+                player.name,
+                "enemy",
+                (r) => r.type === ObjectType.Vehicle && r.isSelectableCombatant && !r.harvester,
+            ).length,
+            game.getPlayers ? evaluateOpponentDoctrine(game, player.name).enemyTankCount : 0,
+        );
         const chosenEscorts: number[] = [];
         for (const cand of escorts) {
             if (donorIds.has(cand.id)) {
-                if ((donorArmy?.getUnitIds().length ?? 0) <= 5) continue;
+                if ((donorArmy?.getUnitIds().length ?? 0) <= Math.max(5, knownEnemyTanks)) continue;
                 donorArmy?.removeUnit(cand.id);
             }
             chosenEscorts.push(cand.id);

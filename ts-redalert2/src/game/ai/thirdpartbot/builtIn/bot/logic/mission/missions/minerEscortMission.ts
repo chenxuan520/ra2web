@@ -527,6 +527,19 @@ export class MinerEscortMission extends Mission {
                 if (assignedOther.has(cand.id)) continue;
                 if (donor && donorIds.has(cand.id)) {
                     if (donor.getUnitIds().length <= 2) continue;
+                    const nearbyOtherEnemyArmor = !sharedRaid
+                        ? enemies.filter(
+                              (e) =>
+                                  e.id !== raidAlert.raider.id &&
+                                  !e.rules.harvester &&
+                                  e.name !== "DRON" &&
+                                  e.name !== "TERROR" &&
+                                  (e.type as any) === ObjectType.Vehicle &&
+                                  e.rules.isSelectableCombatant &&
+                                  posOf(e).distanceTo(posOf(cand)) <= 12,
+                          ).length
+                        : 0;
+                    if (nearbyOtherEnemyArmor >= 2) continue;
                     if (preserveFront && CORE_TANK_NAMES.has(cand.name)) {
                         if (remainingCore <= frontFloor) continue;
                         remainingCore--;

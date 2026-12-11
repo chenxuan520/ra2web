@@ -242,7 +242,15 @@ export function shouldHoldGrizzlyRazorBrawl(armor: UnitData[], enemies: UnitData
 
     const ownFactories = game.getVisibleUnits(playerName, "self", (r) => r.weaponsFactory).length;
     let effectiveEnemyTanks = knownRhinos;
+    const inActiveTankContact =
+        visRhinos > 0 &&
+        enemies.some(
+            (e) =>
+                (e.name === enemyTankName || e.name === "APOC") &&
+                armedOurs.some((u) => Math.hypot(u.tile.rx - e.tile.rx, u.tile.ry - e.tile.ry) <= 14),
+        );
     if (
+        !inActiveTankContact &&
         enemySameSide &&
         doc.enemyBaseCenter &&
         armedOurs.length < 8 &&

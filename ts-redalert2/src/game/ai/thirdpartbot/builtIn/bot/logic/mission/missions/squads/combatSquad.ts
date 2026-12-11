@@ -258,7 +258,11 @@ export class CombatSquad implements Squad {
                     ? marchDistances[marchers.length - 1] - MARCH_CONVOY_TAIL : undefined;
                 const giCoverDistance = marchCohesion && giInterception
                     ? this.getGiSupportDistance(context, units, giInterception.target, giInterception.enemies) : undefined;
-                const observations = (brutal ? [...units].sort((a, b) => a.id - b.id) : units).map(unit => {
+                const readyRank = (u: UnitData) =>
+                    isFiringBurst(u) ? -1 : (u.primaryWeapon?.cooldownTicks ?? 0);
+                const observations = (
+                    brutal ? [...units].sort((a, b) => readyRank(a) - readyRank(b) || a.id - b.id) : units
+                ).map(unit => {
                     // Each unit scans its own flank; a distant short-range leader must not blind artillery or AA.
                     const localHostiles = brutal ? matchAwareness.getHostilesNearPoint(unit.tile.rx, unit.tile.ry,
                         Math.max(ATTACK_SCAN_AREA, unit.primaryWeapon?.maxRange ?? 0, unit.secondaryWeapon?.maxRange ?? 0))
@@ -302,6 +306,32 @@ export class CombatSquad implements Squad {
                     ? getDisguisedMiragesNear(game, context.player.name, centerOfMass, ATTACK_SCAN_AREA + 10)
                     : [];
                 const disguisedMirageIdSet = new Set(disguisedMirages.map((m) => m.id));
+                if (brutal) {
+                    // Preserve focusLock (+58) across reload cycles for multi-shot matchups (e.g. MTNK vs HTNK) without triggering -340 overkill.
+                    for (const { unit, hostiles } of observations) {
+                        if (!CORE_TANK_NAMES.has(unit.name) || (unit.primaryWeapon?.cooldownTicks ?? 0) <= 12) {
+                            continue;
+                        }
+                        const prevOrder = this.lastOrderGiven[unit.id];
+                        if (prevOrder?.orderType !== OrderType.Attack || prevOrder.targetId === undefined) {
+                            continue;
+                        }
+                        const prevTarget = hostiles.find((t) => t.id === prevOrder.targetId);
+                        if (!prevTarget || prevTarget.hitPoints <= 0 || disguisedMirageIdSet.has(prevTarget.id)) {
+                            continue;
+                        }
+                        const w = getCombatWeapon(unit, prevTarget, true, game);
+                        if (!w) {
+                            continue;
+                        }
+                        const dist = new Vector2(unit.tile.rx, unit.tile.ry).distanceTo(
+                            new Vector2(prevTarget.tile.rx, prevTarget.tile.ry),
+                        );
+                        if (dist <= w.range + 1.5 && !committedDamage.has(prevTarget.id)) {
+                            committedDamage.set(prevTarget.id, 1);
+                        }
+                    }
+                }
                 for (const { unit, hostiles, localHostiles } of observations) {
                     const reaction = infection?.get(unit.id);
                     const previous = this.lastOrderGiven[unit.id];
@@ -355,6 +385,18 @@ export class CombatSquad implements Squad {
                     if (brutal && isFiringBurst(unit)) {
                         if (captureDefense?.deployedGiOnly && captureDefense.threats.length) {
                             this.handleCaptureThreat(context, unit, captureDefense, tick, true);
+                        }
+                        if (previous?.orderType === OrderType.Attack && previous.targetId !== undefined) {
+                            const prevTarget = hostiles.find((h) => h.id === previous.targetId);
+                            if (prevTarget) {
+                                const prevWeapon = getCombatWeapon(unit, prevTarget, true, game);
+                                if (prevWeapon?.damageKnown) {
+                                    committedDamage.set(
+                                        prevTarget.id,
+                                        (committedDamage.get(prevTarget.id) ?? 0) + prevWeapon.damage,
+                                    );
+                                }
+                            }
                         }
                         continue;
                     }
@@ -458,9 +500,23 @@ export class CombatSquad implements Squad {
                         return weapon && distance <= weapon.range && distance >= (weapon.weapon.minRange ?? 0);
                     }) : brutal && this.protectAir ? hostiles.filter(target => isAirAttackApproachSafe(unit, target, hostiles, game)) : hostiles;
                     // Filter null weights before maxBy: it returns an element even when all weights are null.
-                    const bestUnit = brutal
-                        ? chooseTacticalTarget(unit, availableTargets, committedDamage, this.lastOrderGiven[unit.id]?.targetId, game)
-                        : maxBy(hostiles.filter(target => getAttackWeight(unit, target) !== null), target => getAttackWeight(unit, target));
+                    const prevReloadTarget =
+                        brutal &&
+                        CORE_TANK_NAMES.has(unit.name) &&
+                        (unit.primaryWeapon?.cooldownTicks ?? 0) > 15 &&
+                        previous?.orderType === OrderType.Attack &&
+                        previous.targetId !== undefined
+                            ? availableTargets.find((t) => {
+                                  if (t.id !== previous.targetId) return false;
+                                  const w = getCombatWeapon(unit, t, true, game);
+                                  return !!w && ownPoint.distanceTo(new Vector2(t.tile.rx, t.tile.ry)) <= w.range + 1.0;
+                              })
+                            : undefined;
+                    const bestUnit = prevReloadTarget
+                        ? prevReloadTarget
+                        : brutal
+                          ? chooseTacticalTarget(unit, availableTargets, committedDamage, this.lastOrderGiven[unit.id]?.targetId, game)
+                          : maxBy(hostiles.filter(target => getAttackWeight(unit, target) !== null), target => getAttackWeight(unit, target));
 
                     // 1.006 Disguised Mirage Tank `OrderType.ForceAttack` (`AI规则 §1.2 #1 & §5.3`):
                     if (
@@ -550,13 +606,15 @@ export class CombatSquad implements Squad {
                                 weapon.range,
                             );
                             if (shieldSlot && ownPoint.distanceTo(shieldSlot) > 1.2) {
+                                const cooldown = weapon.weapon?.cooldownTicks ?? 0;
+                                const enemyAtBunker = distToBest < 4.0;
                                 const canStepBehind =
-                                    distToBest > weapon.range ||
-                                    (weapon.weapon?.cooldownTicks ?? 0) > 8 ||
-                                    distToBest < shieldSlot.distanceTo(targetLocation) - 1.2;
+                                    !enemyAtBunker &&
+                                    (distToBest > weapon.range ||
+                                        (cooldown >= 22 && distToBest < shieldSlot.distanceTo(targetLocation) - 1.5));
                                 if (canStepBehind) {
                                     this.submitActionIfNew(actionBatcher, BatchableAction.toPoint(unit.id, OrderType.Move, shieldSlot), unit, tick);
-                                    this.maneuverUntil.set(unit.id, tick + 18);
+                                    this.maneuverUntil.set(unit.id, tick + 10);
                                     continue;
                                 }
                             }
@@ -575,7 +633,8 @@ export class CombatSquad implements Squad {
                         const action = manageAttackMicro(unit, bestUnit);
                         this.submitActionIfNew(actionBatcher, action, unit, tick);
                         if (brutal && action.orderType === OrderType.Attack && weapon?.damageKnown &&
-                            distToBest <= weapon.range + 2.5) {
+                            (weapon.weapon?.cooldownTicks ?? 0) <= 12 &&
+                            distToBest <= weapon.range + 1.0) {
                             committedDamage.set(bestUnit.id, (committedDamage.get(bestUnit.id) ?? 0) + weapon.damage);
                         }
                         this.debugLastTarget = `Unit ${bestUnit.id.toString()}`;
