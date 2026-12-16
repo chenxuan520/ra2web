@@ -1,0 +1,143 @@
+name: Publish Backend Docker Image
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "pvpgn-server/**"
+      - "ts-redalert2/server/**"
+      - "ts-redalert2/src/network/online/OnlineProtocol.ts"
+      - "ts-redalert2/src/network/online/roomConfigSignature.ts"
+      - "ts-redalert2/src/game/order/OrderType.ts"
+      - "deploy/start.ts"
+      - "deploy/healthcheck.ts"
+      - "Dockerfile.backend"
+      - ".github/workflows/backend-image.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: backend-docker-image
+  cancel-in-progress: true
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build backend image (local smoke test)
+        run: docker build -f Dockerfile.backend -t ra2web-backend:smoke .
+
+      - name: Smoke test backend container (/healthz, 404 static, /ws Origin guard)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CID="ra2web-backend-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() { docker rm -f "$CID" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "$CID" \
+            -p 127.0.0.1::8080 \
+            -e PUBLIC_ORIGIN="https://ra2.androidftp.top,https://localhost:4000" \
+            ra2web-backend:smoke
+
+          PORT="$(docker port "$CID" 8080/tcp | awk -F: '{print $NF}')"
+          READY=false
+          for _ in $(seq 1 30); do
+            if BODY="$(curl -fsS "http://127.0.0.1:${PORT}/healthz" 2>/dev/null)"; then
+              echo "healthz: ${BODY}"
+              if [ "$BODY" = '{"ok":true,"pvpgn":true}' ]; then
+                READY=true
+                break
+              fi
+            fi
+            sleep 1
+          done
+          if [ "$READY" != "true" ]; then
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+
+          STATIC_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/")"
+          [ "$STATIC_CODE" = "404" ] || { echo "Expected 404 on /, got $STATIC_CODE" >&2; exit 1; }
+
+          FORBIDDEN_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' "http://127.0.0.1:${PORT}/ws")"
+          [ "$FORBIDDEN_CODE" = "403" ] || { echo "Expected 403 on bad Origin, got $FORBIDDEN_CODE" >&2; exit 1; }
+
+          ALLOWED_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://ra2.androidftp.top' "http://127.0.0.1:${PORT}/ws")"
+          [ "$ALLOWED_CODE" = "426" ] || { echo "Expected 426 on allowed Origin without WS upgrade, got $ALLOWED_CODE" >&2; exit 1; }
+
+  publish:
+    needs: smoke-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Detect Docker Hub credentials
+        id: dockerhub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "repo=docker.io/${DOCKERHUB_USERNAME}/ra2web-backend" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN not configured on this repo; publishing to GHCR only. Add both secrets to also push Docker Hub."
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: steps.dockerhub.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/${{ github.repository_owner }}/ra2web-backend
+            ${{ steps.dockerhub.outputs.enabled == 'true' && steps.dockerhub.outputs.repo || '' }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push multi-arch backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.backend
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=ra2web-backend
+          cache-to: type=gha,mode=max,scope=ra2web-backend

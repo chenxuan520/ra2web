@@ -1,0 +1,21 @@
+name: ra2web-backend
+services:
+  backend:
+    # 可按需改为 docker.io/chenxuan520/ra2web-backend:latest 或本地构建（docker compose -f compose.backend.yaml up -d --build）
+    image: "${RA2WEB_BACKEND_IMAGE:-ghcr.io/chenxuan520/ra2web-backend:latest}"
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    ports:
+      - "${RA2WEB_BIND:-127.0.0.1}:${RA2WEB_PORT:-8080}:8080"
+    environment:
+      BACKEND_ONLY: "true"
+      # 多个允许跨域连接 /ws 的前端域名可用英文逗号分隔
+      PUBLIC_ORIGIN: "${RA2WEB_PUBLIC_ORIGIN:-https://ra2.androidftp.top}"
+    volumes:
+      - pvpgn-data:/data
+    restart: unless-stopped
+    stop_grace_period: 20s
+
+volumes:
+  pvpgn-data:

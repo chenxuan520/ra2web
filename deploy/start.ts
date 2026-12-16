@@ -126,12 +126,17 @@ async function prepareConfig(): Promise<string> {
     return configPath;
 }
 
+const backendOnly = process.env.BACKEND_ONLY === 'true';
+const gatewayEntry = resolve(process.env.GATEWAY_ENTRY ?? join(appDir, 'server/index.ts'));
+
 await mkdir(dataDir, { recursive: true });
-await prepareAssets();
+if (!backendOnly) {
+    await prepareAssets();
+}
 const configPath = await prepareConfig();
 children.push(
     { process: Bun.spawn([join(pvpgnPrefix, 'sbin/bnetd'), '-f', '-c', configPath], { stdout: 'inherit', stderr: 'inherit' }), signal: 'SIGQUIT' },
-    { process: Bun.spawn([process.execPath, join(appDir, 'server/index.ts')], {
+    { process: Bun.spawn([process.execPath, gatewayEntry], {
         cwd: appDir,
         env: { ...process.env, ASSET_DIR: assetDir, PVPGN_HOST: '127.0.0.1' },
         stdout: 'inherit',
@@ -141,4 +146,8 @@ children.push(
 for (const child of children) {
     void child.process.exited.then(code => stop(code || 1));
 }
-console.info(`RA2WEB 已启动：前端与联机服务共用端口 ${process.env.HTTP_PORT ?? '8080'}。`);
+console.info(
+    backendOnly
+        ? `RA2WEB 纯后端联机服务已启动：监听端口 ${process.env.HTTP_PORT ?? '8080'}（仅提供 /ws 与 /healthz）。`
+        : `RA2WEB 已启动：前端与联机服务共用端口 ${process.env.HTTP_PORT ?? '8080'}。`
+);

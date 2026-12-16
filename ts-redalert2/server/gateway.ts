@@ -51,6 +51,7 @@ export interface GatewayOptions {
     pvpgnPort?: number;
     staticDir?: string;
     assetDir?: string;
+    backendOnly?: boolean;
     timeoutMs?: number;
     publicOrigin?: string;
     tls?: { cert: string; key: string };
@@ -145,10 +146,13 @@ export function createGateway(options: GatewayOptions = {}) {
     const host = options.pvpgnHost ?? process.env.PVPGN_HOST ?? '127.0.0.1';
     const port = options.pvpgnPort ?? Number(process.env.PVPGN_PORT ?? 4005);
     const timeoutMs = options.timeoutMs ?? 10000;
+    const backendOnly = options.backendOnly ?? process.env.BACKEND_ONLY === 'true';
     const staticDir = resolve(options.staticDir ?? process.env.STATIC_DIR ?? 'dist');
     const assetDir = options.assetDir ?? process.env.ASSET_DIR;
     const configuredOrigin = options.publicOrigin ?? process.env.PUBLIC_ORIGIN;
-    const publicOrigin = configuredOrigin ? new URL(configuredOrigin).origin : undefined;
+    const allowedOrigins = configuredOrigin
+        ? new Set(configuredOrigin.split(',').map(item => item.trim()).filter(Boolean).map(item => new URL(item).origin))
+        : undefined;
     const clients = new Set<Client>();
     const identities = new Map<string, Client>();
     const reserved = new Map<string, Client>();
@@ -483,7 +487,7 @@ export function createGateway(options: GatewayOptions = {}) {
     }
 
     async function health(): Promise<boolean> {
-        if (!await Bun.file(join(staticDir, 'index.html')).exists()) return false;
+        if (!backendOnly && !await Bun.file(join(staticDir, 'index.html')).exists()) return false;
         return new Promise<boolean>(resolveHealth => {
             const socket = createConnection({ host, port });
             const timer = setTimeout(() => done(false), Math.min(timeoutMs, 3000));
@@ -506,11 +510,17 @@ export function createGateway(options: GatewayOptions = {}) {
             }
             if (url.pathname === '/ws') {
                 const origin = request.headers.get('origin');
-                if (origin && origin !== (publicOrigin ?? url.origin)) return new Response('Forbidden', { status: 403 });
+                if (origin) {
+                    const allowed = allowedOrigins && allowedOrigins.size > 0 ? allowedOrigins.has(origin) : origin === url.origin;
+                    if (!allowed) return new Response('Forbidden', { status: 403 });
+                }
                 if (clients.size >= 256) return new Response('Busy', { status: 503 });
                 const client: Client = { channel: lobby, pendingNames: [], list: [], queue: Promise.resolve(), queued: 0, queuedBytes: 0, rateStarted: Date.now(), rateCount: 0, chatTimes: [], closed: false, ip: server.requestIP(request)?.address ?? 'unknown' };
                 if (server.upgrade(request, { data: client })) return;
                 return new Response('WebSocket required', { status: 426 });
+            }
+            if (backendOnly) {
+                return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
             }
             if (!['GET', 'HEAD'].includes(request.method)) return new Response('Method not allowed', { status: 405 });
             try {

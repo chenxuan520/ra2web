@@ -677,3 +677,43 @@ const prefix = process.env.PVPGN_TEST_PREFIX;
         finally { reloaded.destroy(); }
     }, 20000);
 });
+
+describe('backend-only gateway mode', () => {
+    test('serves /healthz without static files, blocks static routes, and enforces comma-separated publicOrigin list', async () => {
+        const fakePvpgn = createServer(socket => socket.end());
+        await new Promise<void>(resolveListen => fakePvpgn.listen(0, '127.0.0.1', resolveListen));
+        const pvpgnPort = (fakePvpgn.address() as { port: number }).port;
+        const missingStaticDir = join(tmpdir(), `ra2web-nonexistent-${Date.now()}`);
+        const gateway = createGateway({
+            hostname: '127.0.0.1',
+            port: 0,
+            pvpgnHost: '127.0.0.1',
+            pvpgnPort,
+            staticDir: missingStaticDir,
+            backendOnly: true,
+            publicOrigin: 'https://ra2.androidftp.top, https://localhost:4000',
+        });
+        try {
+            const base = `http://127.0.0.1:${gateway.server.port}`;
+            const healthRes = await fetch(`${base}/healthz`);
+            expect(healthRes.status).toBe(200);
+            expect(await healthRes.json()).toEqual({ ok: true, pvpgn: true });
+
+            const staticRes = await fetch(`${base}/`);
+            expect(staticRes.status).toBe(404);
+
+            const blockedWs = await fetch(`${base}/ws`, { headers: { Origin: 'https://evil.example' } });
+            expect(blockedWs.status).toBe(403);
+
+            const allowedWs1 = await fetch(`${base}/ws`, { headers: { Origin: 'https://ra2.androidftp.top' } });
+            expect(allowedWs1.status).toBe(426);
+
+            const allowedWs2 = await fetch(`${base}/ws`, { headers: { Origin: 'https://localhost:4000' } });
+            expect(allowedWs2.status).toBe(426);
+        }
+        finally {
+            await gateway.stop();
+            await new Promise<void>(resolveClose => fakePvpgn.close(() => resolveClose()));
+        }
+    });
+});
