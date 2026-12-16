@@ -38,6 +38,8 @@ export class OnlineSession implements LanRoomTransport, LanMatchTransport {
     public readonly onLog = new EventDispatcher<this, LanMeshLogEntry>();
     public readonly onLaunch = new EventDispatcher<this, LanLaunchDescriptor>();
 
+    constructor(private readonly wsUrl?: string) {}
+
     getSelf(): OnlineIdentity {
         return this.identity ? { ...this.identity } : { id: '', name: '' };
     }
@@ -238,7 +240,8 @@ export class OnlineSession implements LanRoomTransport, LanMatchTransport {
     private connect(): Promise<void> {
         return new Promise((resolve, reject) => {
             this.rejectConnect = reject;
-            const socket = this.socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
+            const wsEndpoint = this.wsUrl || `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`;
+            const socket = this.socket = new WebSocket(wsEndpoint);
             this.connectTimer = setTimeout(() => this.fail(new Error('在线连接超时，请检查 WebSocket 网关及 PvPGN。')), REQUEST_TIMEOUT);
             socket.onopen = () => {
                 clearTimeout(this.connectTimer);

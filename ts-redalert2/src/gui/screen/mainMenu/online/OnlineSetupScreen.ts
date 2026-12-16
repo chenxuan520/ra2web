@@ -164,7 +164,8 @@ export class OnlineSetupScreen extends MainMenuScreen {
         private readonly gameModes: PregameDependencies[4],
         private readonly localPrefs: PregameDependencies[5],
         _messageBoxApi: unknown,
-        private readonly mapDir?: RoomDependencies[3]
+        private readonly mapDir?: RoomDependencies[3],
+        private readonly onlineWsUrl?: string
     ) {
         super();
         this.title = '在线对战';
@@ -244,7 +245,7 @@ export class OnlineSetupScreen extends MainMenuScreen {
     }
 
     private createSessions(): void {
-        this.session = new OnlineSession();
+        this.session = new OnlineSession(this.onlineWsUrl);
         this.pregameController = this.createPregameController();
         this.session.onAppMessage.subscribe(this.handleRoomAppMessage);
         this.roomSession = new LanRoomSession(this.session, this.gameModes, {

@@ -221,7 +221,9 @@ export class MainMenuRootScreen extends RootScreen {
             catch (error) {
                 console.error("[MainMenuRootScreen] Couldn't get map dir for LAN setup", error);
             }
-            screen = new screenClass(this.rootController, this.strings, this.jsxRenderer, rules, mapFileLoader, mapList, gameModes, this.localPrefs, this.messageBoxApi, mapDir);
+            screen = screenType === MainMenuScreenType.OnlineSetup
+                ? new screenClass(this.rootController, this.strings, this.jsxRenderer, rules, mapFileLoader, mapList, gameModes, this.localPrefs, this.messageBoxApi, mapDir, this.config.onlineWsUrl)
+                : new screenClass(this.rootController, this.strings, this.jsxRenderer, rules, mapFileLoader, mapList, gameModes, this.localPrefs, this.messageBoxApi, mapDir);
         }
         else if (screenType === MainMenuScreenType.Home) {
             screen = new screenClass(this.strings, this.messageBoxApi, this.appVersion, false, false, this.fullScreen);

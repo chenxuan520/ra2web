@@ -6,15 +6,39 @@ import { DownloadError } from '../../network/HttpRequest';
 import type { CancellationToken } from '@puzzl/core/lib/async/cancellation';
 import { RealFileSystemDir } from '../../data/vfs/RealFileSystemDir';
 import type { RealFileSystem } from '../../data/vfs/RealFileSystem';
+export interface CdnChunkSpec {
+    parts: string[];
+    encoding?: 'gzip';
+}
 interface CdnManifest {
     version: number;
     format: string;
     checksums: {
         [fileName: string]: number;
     };
+    chunks?: {
+        [fileName: string]: CdnChunkSpec;
+    };
 }
 interface CdnFetchOptions {
     onProgress?: (loadedBytesDelta: number, totalLength?: number) => void;
+}
+async function gunzipBytes(compressed: Uint8Array): Promise<ArrayBuffer> {
+    if (typeof DecompressionStream === 'undefined') {
+        throw new DownloadError('Current browser does not support DecompressionStream("gzip").');
+    }
+    try {
+        const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(compressed);
+                controller.close();
+            },
+        }).pipeThrough(new DecompressionStream('gzip') as any);
+        return await new Response(stream).arrayBuffer();
+    }
+    catch (error: any) {
+        throw new DownloadError(`Failed to decompress gzipped resource: ${error?.message ?? error}`, { cause: error });
+    }
 }
 export class CdnResourceLoader extends ResourceLoader {
     private static readonly cachePrefix = "cdncache_";
@@ -71,14 +95,52 @@ export class CdnResourceLoader extends ResourceLoader {
                 console.error(`Couldn't read file "${cacheFileName}" from local CDN cache`, cacheReadError);
             }
         }
-        let urlToFetch = url;
-        if (expectedChecksum !== undefined) {
-            urlToFetch += (urlToFetch.includes("?") ? "&" : "?") + "h=" + expectedChecksum.toString(16);
+        const chunkSpec = this.cdnManifest.chunks?.[fileName];
+        let networkDataBuffer: ArrayBuffer;
+        let urlForError = url;
+        if (chunkSpec && chunkSpec.parts.length > 0) {
+            const pathPart = url.split("?")[0];
+            const dirPrefix = pathPart.substring(0, pathPart.lastIndexOf('/') + 1);
+            const cacheSuffix = expectedChecksum !== undefined ? `?h=${expectedChecksum.toString(16)}` : '';
+            let reportedBytes = 0;
+            const partBuffers = await Promise.all(chunkSpec.parts.map((partName) => {
+                const partUrl = dirPrefix + partName + cacheSuffix;
+                return super.fetchResource(partUrl, cancellationToken, options ? {
+                    onProgress: (delta) => {
+                        reportedBytes += delta;
+                        options.onProgress?.(delta);
+                    },
+                } : undefined);
+            }));
+            const totalPartBytes = partBuffers.reduce((sum, buf) => sum + buf.byteLength, 0);
+            const merged = new Uint8Array(totalPartBytes);
+            let offset = 0;
+            for (const buf of partBuffers) {
+                merged.set(new Uint8Array(buf), offset);
+                offset += buf.byteLength;
+            }
+            if (chunkSpec.encoding === 'gzip') {
+                networkDataBuffer = await gunzipBytes(merged);
+            }
+            else {
+                networkDataBuffer = merged.buffer;
+            }
+            if (options?.onProgress && networkDataBuffer.byteLength > reportedBytes) {
+                options.onProgress(networkDataBuffer.byteLength - reportedBytes, networkDataBuffer.byteLength);
+            }
+            urlForError = dirPrefix + chunkSpec.parts[0] + cacheSuffix;
         }
-        const networkDataBuffer = await super.fetchResource(urlToFetch, cancellationToken, options);
+        else {
+            let urlToFetch = url;
+            if (expectedChecksum !== undefined) {
+                urlToFetch += (urlToFetch.includes("?") ? "&" : "?") + "h=" + expectedChecksum.toString(16);
+            }
+            urlForError = urlToFetch;
+            networkDataBuffer = await super.fetchResource(urlToFetch, cancellationToken, options);
+        }
         const networkDataUint8 = new Uint8Array(networkDataBuffer);
         if (expectedChecksum !== undefined && Crc32.calculateCrc(networkDataUint8) !== expectedChecksum) {
-            throw new DownloadError(`Checksum mismatch for URL "${urlToFetch}"`);
+            throw new DownloadError(`Checksum mismatch for URL "${urlForError}"`);
         }
         if (this.cacheDir && expectedChecksum !== undefined && fileName.endsWith(".mix")) {
             try {

@@ -83,6 +83,10 @@ export class Config {
         const url = this.generalData.getString("modsBaseUrl");
         return url === "" ? undefined : url;
     }
+    get onlineWsUrl(): string | undefined {
+        const url = this.generalData.getString("onlineWsUrl").trim();
+        return url.length > 0 ? url : undefined;
+    }
     get devMode(): boolean {
         return this.generalData.getBool("dev");
     }

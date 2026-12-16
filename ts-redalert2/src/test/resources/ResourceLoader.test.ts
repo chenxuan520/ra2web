@@ -58,4 +58,60 @@ describe('CDN resource downloads', () => {
         mockDownload([new TextEncoder().encode('<html>not a MIX</html>')], 'text/html');
         await expect(new ResourceLoader('https://resources.invalid/').loadBinary('missing.mix')).rejects.toThrow('invalid mime type');
     });
+
+    test('decompresses and reassembles chunked gzipped MIX resources while preserving CRC validation', async () => {
+        const raw = new TextEncoder().encode('RED_ALERT_2_MIX_PAYLOAD_'.repeat(128));
+        const compressed = Bun.gzipSync(raw);
+        const splitAt = Math.floor(compressed.length / 2);
+        const part0 = compressed.subarray(0, splitAt);
+        const part1 = compressed.subarray(splitAt);
+        const crc = Crc32.calculateCrc(raw);
+        const urls: string[] = [];
+        const impl = Object.assign(async (input: string | URL | Request) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            urls.push(url);
+            const payload = url.includes('.part0') ? part0 : part1;
+            return new Response(payload, {
+                headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(payload.byteLength) },
+            });
+        }, { preconnect: globalThis.fetch.preconnect });
+        const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(impl);
+        restores.push(() => fetchSpy.mockRestore());
+
+        const manifest = {
+            version: 2,
+            format: 'mix',
+            checksums: { 'build-gen.mix': crc },
+            chunks: {
+                'build-gen.mix': {
+                    encoding: 'gzip' as const,
+                    parts: ['build-gen.mix.gz.part0', 'build-gen.mix.gz.part1'],
+                },
+            },
+        };
+        const loader = new CdnResourceLoader('https://resources.invalid/', manifest);
+        let reported = 0;
+        const result = new Uint8Array(await loader.loadBinary('build-gen.mix', undefined, { onProgress: delta => { reported += delta; } }));
+        expect(result).toEqual(raw);
+        expect(reported).toBe(raw.byteLength);
+        expect(urls).toEqual([
+            `https://resources.invalid/build-gen.mix.gz.part0?h=${crc.toString(16)}`,
+            `https://resources.invalid/build-gen.mix.gz.part1?h=${crc.toString(16)}`,
+        ]);
+
+        const corruptLoader = new CdnResourceLoader('https://resources.invalid/', {
+            ...manifest,
+            checksums: { 'build-gen.mix': crc ^ 1 },
+        });
+        await expect(corruptLoader.loadBinary('build-gen.mix')).rejects.toThrow('Checksum mismatch');
+
+        mockDownload([new Uint8Array([0, 1, 2, 3])]);
+        const invalidGzipLoader = new CdnResourceLoader('https://resources.invalid/', {
+            version: 2,
+            format: 'mix',
+            checksums: { 'bad.mix': crc },
+            chunks: { 'bad.mix': { encoding: 'gzip', parts: ['bad.mix.0.zpart'] } },
+        });
+        await expect(invalidGzipLoader.loadBinary('bad.mix')).rejects.toThrow('Failed to decompress gzipped resource');
+    });
 });
