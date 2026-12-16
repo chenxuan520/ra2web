@@ -1,7 +1,8 @@
 FROM debian:bookworm-slim AS pvpgn-build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake zlib1g-dev && rm -rf /var/lib/apt/lists/*
 COPY pvpgn-server /src/pvpgn
-RUN cmake -S /src/pvpgn -B /build -DCMAKE_INSTALL_PREFIX=/opt/pvpgn -DWITH_D2CS=OFF -DWITH_D2DBS=OFF -DWITH_LUA=OFF \
+RUN sed -i 's/ -march=sandybridge -mtune=sandybridge//g' /src/pvpgn/CMakeLists.txt \
+ && cmake -S /src/pvpgn -B /build -DCMAKE_INSTALL_PREFIX=/opt/pvpgn -DWITH_D2CS=OFF -DWITH_D2DBS=OFF -DWITH_LUA=OFF \
  && cmake --build /build --parallel 4 \
  && ctest --test-dir /build --output-on-failure \
  && cmake --install /build
