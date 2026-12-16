@@ -8,8 +8,9 @@
 | --- | --- |
 | `ts-redalert2/` | React、TypeScript、Three.js 客户端及 Bun 联机网关 |
 | `pvpgn-server/` | PvPGN 服务端源码 |
-| `deploy/` | 容器启动和健康检查脚本 |
-| `Dockerfile`、`compose.yaml` | 完整服务的构建与部署配置 |
+| `deploy/` | 容器启动、健康检查及 EdgeOne 静态分片部署脚本（`deploy/edgeone/`） |
+| `Dockerfile`、`compose.yaml` | 前后端一体服务的构建与部署配置 |
+| `Dockerfile.backend`、`compose.backend.yaml` | 纯后端联机镜像（PvPGN + `/ws` 网关，零前端与资源依赖） |
 
 ## 初始化开发环境
 
@@ -62,6 +63,76 @@ Compose 可通过环境变量配置：
 | `RA2WEB_PUBLIC_ORIGIN` | 空 | 反向代理部署时浏览器访问的 HTTPS Origin |
 
 公网部署需要 HTTPS/WSS，反向代理需支持 `/ws` WebSocket 升级并保留 COOP/COEP 响应头。更多联机说明见 [客户端文档](ts-redalert2/README.md#docker-联机部署)。
+
+## 前后端分离部署（静态 CDN 前端 + 纯后端联机镜像）
+
+可将大体积静态资源与前端托管在静态 CDN / EdgeOne，自己的轻量 ECS 只跑极轻的纯后端联机容器（仅 `bnetd` + `/ws` 网关，约 100–150 MB 内存、每局仅需几十 KB/s 带宽，无需拉源码或本地编译）。
+
+### 1. 服务器启动纯后端容器
+
+GitHub Actions（`.github/workflows/backend-image.yml`）已自动构建并公开推送 `linux/amd64` + `linux/arm64` 多架构纯后端镜像：
+
+- Docker Hub：`chenxuan520/ra2web-backend:latest`
+- GHCR：`ghcr.io/chenxuan520/ra2web-backend:latest`
+
+在服务器上直接运行（二选一）：
+
+```bash
+# 方式 A：单条 docker run（无需任何配置文件）
+docker run -d --name ra2web-backend --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -e PUBLIC_ORIGIN="https://ra2.androidftp.top" \
+  -v ra2web-pvpgn-data:/data \
+  chenxuan520/ra2web-backend:latest
+
+# 方式 B：使用 compose.backend.yaml
+RA2WEB_BACKEND_IMAGE=chenxuan520/ra2web-backend:latest \
+RA2WEB_PUBLIC_ORIGIN="https://ra2.androidftp.top" \
+  docker compose -f compose.backend.yaml up -d
+```
+
+- `PUBLIC_ORIGIN` 支持用英文逗号分隔多个允许跨域连接 `/ws` 的前端域名（如 `https://ra2.androidftp.top,https://localhost:4000`）。
+- 仅开放 `/ws` 与 `/healthz`，其余静态路径一律返回 `404`。启动后执行 `curl http://127.0.0.1:8080/healthz` 返回 `{"ok":true,"pvpgn":true}` 即就绪。
+
+### 2. Nginx 配置 HTTPS / WSS 反代
+
+浏览器要求 HTTPS 页面必须连接 `wss://`，在服务器 Nginx 上为联机域名（例如 `ra2ws.example.com`）添加反代：
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name ra2ws.example.com;
+    # ssl_certificate / ssl_certificate_key 按你服务器现有证书配置
+
+    location = /ws {
+        proxy_pass http://127.0.0.1:8080/ws;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location = /healthz {
+        proxy_pass http://127.0.0.1:8080/healthz;
+    }
+}
+```
+
+### 3. 前端部署到 EdgeOne Makers 并连通联机服
+
+`deploy/edgeone/deploy.sh` 会自动编译前端、将 21 个 `.mix` 资源用 `gzip -9` 压缩并按 ≤ 18 MiB 切分为 `.zpart` 分片（整站约 186 MB，满足 EdgeOne 单文件 ≤ 25 MB 限制），同时配置 `COOP/COEP` 响应头；浏览器首次下载解压后自动校验 CRC32 并写入本地缓存。
+
+```bash
+# 纯单机版部署
+bash deploy/edgeone/deploy.sh
+
+# 接入已部署好的后端联机大厅（写入 dist/config.ini 的 onlineWsUrl）
+RA2_ONLINE_WS_URL=wss://ra2ws.example.com/ws bash deploy/edgeone/deploy.sh
+```
 
 ## 提交修改
 
